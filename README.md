@@ -3,7 +3,88 @@
 > A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the GitHub release with its assets, publishes to package registries, and renders Homebrew and Scoop files.
 > Rust
 
-**Status: in development.** No release exists. A feature that this file calls "planned" does not work yet.
+**Status: in development.** A feature that this file calls "planned" does not work yet. The [releases](https://github.com/ExaDev/sendforth/releases) say what is out.
+
+## Install
+
+| | |
+|---|---|
+| Homebrew | `brew tap exadev/sendforth https://github.com/ExaDev/sendforth && brew install exadev/sendforth/sendforth` |
+| Scoop | `scoop bucket add sendforth https://github.com/ExaDev/sendforth && scoop install sendforth/sendforth` |
+| GitHub Actions | `- uses: ExaDev/sendforth@v0` |
+| Debian, Fedora and Alpine | The `.deb`, `.rpm` and `.apk` files of a [release](https://github.com/ExaDev/sendforth/releases). They are not signed. |
+| Any other | The archive for your platform from a [release](https://github.com/ExaDev/sendforth/releases). |
+
+## Use
+
+```sh
+sendforth init    # write a configuration file, converted from the one for semantic-release if you have one
+sendforth plan    # show the next versions and why; changes nothing
+sendforth check   # find what would make the release fail
+sendforth         # do the same in a terminal interface
+```
+
+`sendforth help` lists every command. Each one takes `--json` for output that a program reads and `--dry-run` to say what it would do.
+
+`sendforth mcp` is an MCP server with the same operations, for an agent. It refuses to release a plan that it has not shown first.
+
+### In a workflow
+
+`plan` writes a file, and every later step reads it. Each step looks at what exists already, so a run that failed can be run again. A step does nothing when there is nothing to release.
+
+```yaml
+on:
+  push:
+    branches: [main]
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ExaDev/sendforth@v0
+      - run: sendforth plan --output plan.json
+      - run: sendforth release --plan plan.json    # tag, and draft the release
+      - run: sendforth finalise --plan plan.json   # add checksums, and make it public
+```
+
+A repository that builds binaries names its targets under `build` in the configuration. `plan --github-output` then gives the workflow a matrix with a runner for each, `build` compiles one, and `upload` attaches the files. [This repository's own workflow](.github/workflows/release.yml) does all of it.
+
+### Versions
+
+sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
+
+A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
+
+### Configuration
+
+No file is needed. sendforth reads the first of these that it finds:
+
+1. The key `sendforth` in `package.json`, `tool.sendforth` in `pyproject.toml`, or `workspace.metadata.sendforth` or `package.metadata.sendforth` in `Cargo.toml`.
+2. `.sendforthrc`, then `.config/sendforthrc`, each also with an extension.
+3. `.sendforth.config` and then `sendforth.config`, with an extension.
+4. `sendforth.json`, `.jsonc`, `.yaml`, `.yml` or `.toml`.
+
+The extensions are `json`, `jsonc`, `yaml`, `yml`, `toml`, `js`, `ts`, `cjs`, `mjs`, `cts` and `mts`, in that order. Node 22.18 or later, Deno or Bun evaluates a script. `--config -` reads JSON from standard input, for any other language.
+
+```toml
+#:schema https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json
+
+[versioning.types]
+docs = "patch"
+
+[build.demo]
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[taps.formula.demo]
+```
+
+The [schema](https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json) describes every setting and its default, and `sendforth config` shows the ones in force.
 
 ## Comparison
 
@@ -11,13 +92,13 @@ Each cell links to the page or source line it rests on, for the version in the c
 
 |  | semantic-release 26.0.3 | knope 0.24.0 | monochange 0.27.0 | GoReleaser 2.20.7 (free edition) | JReleaser 1.27.0 | cocogitto 7.0.0 | sendforth |
 |---|---|---|---|---|---|---|---|
-| Picks the version from commits | [Yes](https://github.com/semantic-release/semantic-release/blob/v26.0.3/README.md?plain=1#L58) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Concepts/conventional-commits.mdx?plain=1#L47) | [No, from change files](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/06-release-planning.md?plain=1#L242) | [No, you push the tag](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/resources/limitations/semver.md?plain=1#L7) | [No, you set it](https://jreleaser.org/guide/latest/reference/project.html) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/guide/bump.md) | planned |
-| Your own release rules | [Yes](https://github.com/semantic-release/commit-analyzer/blob/v14.0.0/README.md) | [Footers only; other types never release](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Concepts/conventional-commits.mdx?plain=1#L53) | [Change file types](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/04-configuration.md) | [No](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/resources/limitations/semver.md?plain=1#L7) | [No](https://jreleaser.org/guide/latest/reference/project.html) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md?plain=1#L62) | planned |
-| GitHub release with assets | [Yes](https://github.com/semantic-release/github/blob/v13.0.2/README.md?plain=1#L14) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps/release.md?plain=1#L32) | [Release yes, assets from your own workflow](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/08-github-automation.md?plain=1#L256) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/publish/scm) | [Yes](https://jreleaser.org/guide/latest/reference/release/index.html) | [No, through another action](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/ci_cd/action.md?plain=1#L109) | planned |
-| Builds binaries | [No](https://semantic-release.org/foundation/plugins/) | [No](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps) | [No](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/08-github-automation.md?plain=1#L256) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/builds/builders/_index.md?plain=1#L13) | [Java images; archives for the rest](https://jreleaser.org/guide/latest/reference/assemble/index.html) | [No](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | planned |
-| Homebrew and Scoop | [Not in the default plugins](https://semantic-release.org/foundation/plugins/) | [No](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps) | [No](https://github.com/monochange/monochange/blob/v0.27.0/readme.md?plain=1#L105) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/publish/scoop.md) | [Yes](https://jreleaser.org/guide/latest/reference/packagers/index.html) | [No](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | planned |
+| Picks the version from commits | [Yes](https://github.com/semantic-release/semantic-release/blob/v26.0.3/README.md?plain=1#L58) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Concepts/conventional-commits.mdx?plain=1#L47) | [No, from change files](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/06-release-planning.md?plain=1#L242) | [No, you push the tag](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/resources/limitations/semver.md?plain=1#L7) | [No, you set it](https://jreleaser.org/guide/latest/reference/project.html) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/guide/bump.md) | [Yes](#versions) |
+| Your own release rules | [Yes](https://github.com/semantic-release/commit-analyzer/blob/v14.0.0/README.md) | [Footers only; other types never release](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Concepts/conventional-commits.mdx?plain=1#L53) | [Change file types](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/04-configuration.md) | [No](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/resources/limitations/semver.md?plain=1#L7) | [No](https://jreleaser.org/guide/latest/reference/project.html) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md?plain=1#L62) | [Yes](#versions) |
+| GitHub release with assets | [Yes](https://github.com/semantic-release/github/blob/v13.0.2/README.md?plain=1#L14) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps/release.md?plain=1#L32) | [Release yes, assets from your own workflow](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/08-github-automation.md?plain=1#L256) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/publish/scm) | [Yes](https://jreleaser.org/guide/latest/reference/release/index.html) | [No, through another action](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/ci_cd/action.md?plain=1#L109) | [Yes](#in-a-workflow) |
+| Builds binaries | [No](https://semantic-release.org/foundation/plugins/) | [No](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps) | [No](https://github.com/monochange/monochange/blob/v0.27.0/docs/src/guide/08-github-automation.md?plain=1#L256) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/builds/builders/_index.md?plain=1#L13) | [Java images; archives for the rest](https://jreleaser.org/guide/latest/reference/assemble/index.html) | [No](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | [Yes: Rust, Go and Python wheels, on your runners](crates/sendforth/src/building.rs) |
+| Homebrew and Scoop | [Not in the default plugins](https://semantic-release.org/foundation/plugins/) | [No](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps) | [No](https://github.com/monochange/monochange/blob/v0.27.0/readme.md?plain=1#L105) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/publish/scoop.md) | [Yes](https://jreleaser.org/guide/latest/reference/packagers/index.html) | [No](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | [Yes](crates/sendforth/src/tapping.rs) |
 | Publishes to crates.io, PyPI and npm | [npm; others need plugins](https://semantic-release.org/foundation/plugins/) | [No, through your own commands](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/recipes/1-preview-releases-with-pull-requests.md?plain=1#L319) | [Yes](https://github.com/monochange/monochange/blob/v0.27.0/readme.md?plain=1#L119) | [Through your own commands](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/builds/builders/rust.md?plain=1#L121); [npm is Pro only](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization/publish/npm.md?plain=1#L9) | [No, Maven only](https://jreleaser.org/guide/latest/reference/deploy/index.html) | [No, through hooks](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | planned |
-| Runs without Node | [No](https://github.com/semantic-release/semantic-release/blob/v26.0.3/package.json#L73) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/installation.mdx) | [Yes, but npm publishing runs npm or pnpm](https://github.com/monochange/monochange/blob/v0.27.0/crates/monochange_publish/src/lib.rs#L3945) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/go.mod) | [Yes, on Java or as a native image](https://github.com/jreleaser/jreleaser/blob/v1.27.0/jreleaser.yml#L254) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/Cargo.toml) | planned |
+| Runs without Node | [No](https://github.com/semantic-release/semantic-release/blob/v26.0.3/package.json#L73) | [Yes](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/installation.mdx) | [Yes, but npm publishing runs npm or pnpm](https://github.com/monochange/monochange/blob/v0.27.0/crates/monochange_publish/src/lib.rs#L3945) | [Yes](https://github.com/goreleaser/goreleaser/blob/v2.20.7/go.mod) | [Yes, on Java or as a native image](https://github.com/jreleaser/jreleaser/blob/v1.27.0/jreleaser.yml#L254) | [Yes](https://github.com/cocogitto/cocogitto/blob/7.0.0/Cargo.toml) | [Yes, but a JavaScript or TypeScript configuration needs a runtime](#configuration) |
 | Generates libraries for other languages | [No](https://github.com/semantic-release/semantic-release/blob/v26.0.3/README.md?plain=1#L45) | [No](https://github.com/knope-dev/knope/blob/knope/v0.24.0/docs/src/content/docs/reference/Config%20File/Steps) | [No](https://github.com/monochange/monochange/blob/v0.27.0/readme.md?plain=1#L105) | [No](https://github.com/goreleaser/goreleaser/blob/v2.20.7/www/content/customization) | [No](https://jreleaser.org/guide/latest/reference/assemble/index.html) | [No](https://github.com/cocogitto/cocogitto/blob/7.0.0/website/reference/config.md) | planned |
 
 ### What sendforth does not do
