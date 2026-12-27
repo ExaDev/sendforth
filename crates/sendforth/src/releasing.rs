@@ -1,0 +1,406 @@
+//! The operations that write a plan's versions, commit them, tag them and make the forge's releases.
+
+use crate::forge::{Content, Proposal};
+use crate::git::Git;
+use crate::operation::{Context, Effect, Operation};
+use crate::steps::{Report, Session};
+use anyhow::{Context as _, Result, bail, ensure};
+use clap::Args;
+use schemars::JsonSchema;
+use semver::Version;
+use sendforth_core::config::{Checksums, CommitMode, CommitPer, Ecosystem, MovingTag};
+use sendforth_core::manifest::Files;
+use sendforth_core::plan::{Plan, Release};
+use sendforth_core::unit::Unit;
+use sendforth_core::{changelog, filter, manifest, notes, rewrite};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// What the steps that carry out a plan take.
+#[derive(Clone, Debug, Args, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepInput {
+    /// The plan file that `plan --output` wrote. The step refuses to run when the branch has moved since.
+    #[arg(long, value_name = "FILE")]
+    plan: PathBuf,
+}
+
+impl StepInput {
+    /// The plan file.
+    #[must_use]
+    pub fn plan(&self) -> &Path {
+        &self.plan
+    }
+}
+
+/// The files that a rewrite needs, as they are in the working tree.
+fn working_files(git: &Git, plan: &Plan) -> Result<Files> {
+    let listing = git.run(["ls-files", "-z"], &[])?;
+    let mut files = Files::new();
+    for path in listing.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let path = String::from_utf8_lossy(path).into_owned();
+        let full = git.directory().join(&path);
+        let is_file = std::fs::symlink_metadata(&full).is_ok_and(|details| details.is_file());
+        let text = if is_file && rewrite::reads(&plan.config, &path) {
+            Some(std::fs::read_to_string(&full).with_context(|| format!("{path} cannot be read"))?)
+        } else {
+            None
+        };
+        files.insert(path, text);
+    }
+    Ok(files)
+}
+
+/// The changelog files for `units`, each with its new text.
+fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<String, String>> {
+    let Some(settings) = &plan.config.changelog else { return Ok(BTreeMap::new()) };
+    let mut written: BTreeMap<String, String> = BTreeMap::new();
+    for unit in units {
+        let directory = match unit.releases.as_slice() {
+            [release] => release.package.directory.as_str(),
+            _ => "",
+        };
+        let path = manifest::join(directory, &settings.file).with_context(|| format!("`{}` is outside the repository", settings.file))?;
+        let existing = match written.remove(&path) {
+            Some(text) => Some(text),
+            None => match std::fs::read_to_string(git.directory().join(&path)) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).with_context(|| format!("{path} cannot be read")),
+            },
+        };
+        let text = changelog::add(settings, plan, unit, existing.as_deref());
+        written.insert(path, text);
+    }
+    Ok(written)
+}
+
+/// The files in the working tree that differ from the last commit and that the release may commit.
+fn committable(git: &Git, plan: &Plan, written: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let extra = filter::globs(plan.config.commit.files.iter().map(String::as_str))?;
+    let untracked = git.run(["ls-files", "--others", "--exclude-standard", "-z"], &[])?;
+    let untracked =
+        untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| String::from_utf8_lossy(path).into_owned());
+    let mut paths = git.changed()?;
+    paths.extend(untracked);
+    paths.retain(|path| written.contains(path) || extra.is_match(path));
+    Ok(paths)
+}
+
+/// Writes the versions of these units into the manifests of the working tree, runs the hook after them, and returns the files that now differ from the last commit or, in a dry run, would.
+fn write_units(session: &mut Session, units: &[Unit<'_>]) -> Result<BTreeSet<String>> {
+    let (git, plan) = (session.git.clone(), session.plan.clone());
+    let releases: Vec<&Release> = units.iter().flat_map(|unit| unit.releases.iter().copied()).collect();
+    let mut files = working_files(&git, &plan)?;
+    // An earlier step may have written some of them already, so the last commit says which files the release changes.
+    let mut committed = files.clone();
+    for path in git.changed()?.into_iter().filter(|path| rewrite::reads(&plan.config, path)) {
+        let text = git.run(["cat-file", "blob", &format!("HEAD:{path}")], &[]).ok();
+        committed.insert(path, text.map(|text| String::from_utf8_lossy(&text).into_owned()));
+    }
+    let written = rewrite::rewrite(&plan, &releases, &mut committed)?.into_iter().collect();
+    for path in rewrite::rewrite(&plan, &releases, &mut files)? {
+        let text = files.get(&path).cloned().flatten().unwrap_or_default();
+        session.report.act(format!("write the new versions into {path}"), || Ok(std::fs::write(git.directory().join(&path), text)?))?;
+    }
+    session.hooks("prepared", &plan.config.hooks.prepared)?;
+    Ok(written)
+}
+
+/// Writes every version of the plan into the manifests, for a build.
+pub(crate) fn write_manifests(session: &mut Session) -> Result<()> {
+    let plan = session.plan.clone();
+    write_units(session, &plan.units()).map(|_| ())
+}
+
+/// Writes the versions of the units with these tags and their changelogs into the working tree, runs the hooks around them, and returns the files it wrote.
+fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let (git, plan) = (session.git.clone(), session.plan.clone());
+    let units: Vec<Unit<'_>> = plan.units().into_iter().filter(|unit| tags.contains(unit.tag)).collect();
+    let mut written = write_units(session, &units)?;
+    for (path, text) in changelogs(&git, &plan, &units)? {
+        let full = git.directory().join(&path);
+        if std::fs::read_to_string(&full).is_ok_and(|existing| existing == text) {
+            // An earlier step wrote it, or the last commit has it.
+            let committed = git.run(["cat-file", "blob", &format!("HEAD:{path}")], &[]);
+            written.extend((committed.ok().as_deref() != Some(text.as_bytes())).then_some(path));
+            continue;
+        }
+        session.report.act(format!("add the new section to {path}"), || {
+            if let Some(directory) = full.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
+            Ok(std::fs::write(&full, text)?)
+        })?;
+        written.insert(path);
+    }
+    session.hooks("before_commit", &plan.config.hooks.before_commit)?;
+    Ok(written)
+}
+
+fn all_tags(plan: &Plan) -> BTreeSet<String> {
+    plan.units().iter().map(|unit| unit.tag.to_owned()).collect()
+}
+
+/// Writes versions.
+#[derive(Debug)]
+pub struct Prepare;
+
+impl Operation for Prepare {
+    const NAME: &'static str = "prepare";
+    const ABOUT: &'static str = "Write the planned versions and changelogs into the working tree";
+    const EFFECT: Effect = Effect::Local;
+    type Input = StepInput;
+    type Output = Report;
+
+    fn run(input: StepInput, context: &Context) -> Result<Report> {
+        let mut session = Session::open(context, &input.plan)?;
+        session.check_head()?;
+        let tags = all_tags(&session.plan);
+        write_versions(&mut session, &tags)?;
+        Ok(session.report)
+    }
+}
+
+/// Commits, tags and drafts the release.
+#[derive(Debug)]
+pub struct MakeRelease;
+
+impl Operation for MakeRelease {
+    const NAME: &'static str = "release";
+    const ABOUT: &'static str = "Commit and tag the planned versions, and draft their releases";
+    const EFFECT: Effect = Effect::Remote;
+    type Input = StepInput;
+    type Output = Report;
+
+    fn run(input: StepInput, context: &Context) -> Result<Report> {
+        Session::open(context, &input.plan)?.guard(Self::NAME, |session| {
+            if session.plan.releases.is_empty() {
+                return Ok(());
+            }
+            let forge = if session.plan.config.release.enabled || session.plan.config.commit.mode == CommitMode::PullRequest {
+                let forge = session.forge()?;
+                forge.check_access()?;
+                Some(forge)
+            } else {
+                None
+            };
+            if !tag(session)? {
+                return Ok(());
+            }
+            let plan = session.plan.clone();
+            for unit in plan.units().iter().filter(|_| plan.config.release.enabled) {
+                let Some(forge) = &forge else { continue };
+                if unit.releases.iter().all(|release| release.package.private) {
+                    continue;
+                }
+                let content = content(&plan, unit)?;
+                let there = if session.report.dry_run { None } else { forge.find(unit.tag)? };
+                match there {
+                    Some(release) => session.report.already(format!("make the release {} ({})", unit.tag, release.url)),
+                    None => {
+                        let draft = plan.config.release.draft;
+                        let kind = if draft { "draft" } else { "publish" };
+                        session.report.act(format!("{kind} the release {}", unit.tag), || forge.create(&content, draft))?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// What the forge's release of `unit` says.
+pub(crate) fn content(plan: &Plan, unit: &Unit<'_>) -> Result<Content> {
+    let version = unit.version.to_string();
+    let title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
+    // The newest release of a repository that releases several things is the last one in the plan, which nothing else in it depends on.
+    let latest = plan.units().last().is_some_and(|last| last.tag == unit.tag);
+    Ok(Content {
+        tag: unit.tag.to_owned(),
+        title,
+        body: notes::document(plan, unit).to_string(),
+        prerelease: !unit.version.pre.is_empty(),
+        latest,
+    })
+}
+
+/// Makes and pushes the tags, with the release commit where there is one. Returns whether the tags exist now, which they do not when the release was only proposed.
+fn tag(session: &mut Session) -> Result<bool> {
+    let plan = session.plan.clone();
+    let git = session.git.clone();
+    let branch = session.branch()?.to_owned();
+    let branch_reference = format!("refs/heads/{branch}");
+    let tags = all_tags(&plan);
+    let references: Vec<String> = tags.iter().map(|tag| format!("refs/tags/{tag}")).chain([branch_reference.clone()]).collect();
+    let remote = git.remote("origin", &references).context("the remote `origin` cannot be asked for its branches and tags")?;
+
+    let (there, missing): (Vec<&String>, Vec<&String>) = tags.iter().partition(|tag| remote.contains_key(&format!("refs/tags/{tag}")));
+    if missing.is_empty() {
+        for tag in there {
+            let commit = remote.get(&format!("refs/tags/{tag}")).cloned().unwrap_or_default();
+            check_descends(&git, &commit, &plan.head).with_context(|| format!("the tag {tag} exists and is not this release"))?;
+            session.report.already(format!("push the tag {tag}"));
+        }
+        return Ok(true);
+    }
+    if !there.is_empty() {
+        // sendforth pushes all of a plan's tags in one transaction, so something else made these.
+        let names = there.iter().map(|tag| tag.as_str()).collect::<Vec<_>>().join(", ");
+        bail!("the tags {names} exist already and the others of this plan do not; run `sendforth plan` again to release the rest");
+    }
+    let tip = remote.get(&branch_reference).with_context(|| format!("the remote has no branch `{branch}`"))?;
+    ensure!(
+        *tip == plan.head,
+        "the branch {branch} has moved from {} to {tip} since the plan was made; a run for the newer commit releases everything",
+        plan.head
+    );
+    session.check_head()?;
+
+    let author = session.author();
+    let settings = &plan.config.commit;
+    let mut parent = plan.head.clone();
+    let mut commits: BTreeMap<String, String> = BTreeMap::new();
+    if settings.mode == CommitMode::TagOnly {
+        session.hooks("before_tag", &plan.config.hooks.before_tag)?;
+        commits.extend(tags.iter().map(|tag| (tag.clone(), parent.clone())));
+    } else {
+        let batches: Vec<BTreeSet<String>> = match settings.per {
+            CommitPer::Run => vec![tags.clone()],
+            CommitPer::Package => plan.units().iter().map(|unit| BTreeSet::from([unit.tag.to_owned()])).collect(),
+        };
+        for batch in batches {
+            let written = write_versions(session, &batch)?;
+            let paths = if session.report.dry_run { written.clone() } else { committable(&git, &plan, &written)? };
+            // Everything the release would write is in the commit already, so the tag goes on it as it is.
+            if !paths.is_empty() {
+                let message = message(&plan, &batch)?;
+                let made = session.report.act(format!("commit {} as `{message}`", listed(&paths)), || {
+                    let commit = git.commit_files(&parent, &paths, &message, &author)?;
+                    // The working tree already holds these files, so moving to the commit changes only what git compares them with.
+                    if settings.per == CommitPer::Package {
+                        git.run(["reset", "--quiet", "--soft", &commit], &[])?;
+                    }
+                    Ok(commit)
+                })?;
+                parent = made.unwrap_or(parent);
+            } else if settings.mode == CommitMode::PullRequest && !holds_versions(&plan) {
+                bail!(
+                    "the `pull-request` mode has nothing to propose: no file of this repository holds a version, and `changelog` is not set"
+                );
+            }
+            commits.extend(batch.into_iter().map(|tag| (tag, parent.clone())));
+        }
+        if settings.mode == CommitMode::PullRequest && (session.report.dry_run || parent != plan.head) {
+            propose(session, &branch, &parent, &tags)?;
+            return Ok(false);
+        }
+        session.hooks("before_tag", &plan.config.hooks.before_tag)?;
+    }
+
+    let names = tags.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    session.report.act(format!("push the tags {names}"), || {
+        // The branch is in the push even when it does not move, so that one which has moved meanwhile stops the tags too.
+        let tip = if settings.mode == CommitMode::Detached { &plan.head } else { &parent };
+        let mut updates = vec![format!("{tip}:{branch_reference}")];
+        for (tag, commit) in &commits {
+            git.tag(tag, commit, &author)?;
+            updates.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
+        }
+        git.push("origin", &updates)
+    })?;
+    Ok(true)
+}
+
+/// Whether any file holds a version that a release would change.
+fn holds_versions(plan: &Plan) -> bool {
+    plan.config.changelog.is_some()
+        || plan.releases.iter().any(|release| release.package.version_file.is_some() && release.package.ecosystem != Ecosystem::Go)
+        || plan.config.packages.values().any(|settings| !settings.version_files.is_empty())
+}
+
+/// The newest version of the unit's package among the remote's tags, prereleases left out.
+pub(crate) fn newest_released(git: &Git, unit: &Unit<'_>) -> Result<Option<Version>> {
+    let package = unit.releases.first().map(|release| &release.package).context("a release has no package")?;
+    let tags = git.text(["ls-remote", "--tags", "--refs", "origin"])?;
+    let versions = tags.lines().filter_map(|line| package.tag.parse(&package.tag_name, line.split_once("\trefs/tags/")?.1));
+    Ok(versions.filter(|version| version.pre.is_empty()).max())
+}
+
+/// Checks that `commit` is the planned commit or a release commit made on it.
+fn check_descends(git: &Git, commit: &str, head: &str) -> Result<()> {
+    if git.commit_of(commit).is_none() {
+        git.run(["fetch", "--quiet", "--no-tags", "origin", commit], &[])?;
+    }
+    git.run(["merge-base", "--is-ancestor", head, commit], &[])
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("it is at {commit}, which was not made from {head}"))
+}
+
+/// The commit message for the units with these tags.
+fn message(plan: &Plan, tags: &BTreeSet<String>) -> Result<String> {
+    let all = plan.units();
+    let releases = if let [only] = all.as_slice() {
+        only.version.to_string()
+    } else {
+        all.iter()
+            .filter(|unit| tags.contains(unit.tag))
+            .map(|unit| format!("{} {}", unit.name, unit.version))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(plan.config.commit.message.render(&[("releases", &releases)])?)
+}
+
+fn listed(paths: &BTreeSet<String>) -> String {
+    paths.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
+/// Pushes the release commit to its own branch and opens the pull request, or brings the open one up to date.
+fn propose(session: &mut Session, base: &str, commit: &str, tags: &BTreeSet<String>) -> Result<()> {
+    let plan = session.plan.clone();
+    let settings = &plan.config.commit;
+    let head = settings.pull_request_branch.clone();
+    ensure!(head != base, "`commit.pull_request_branch` is the branch releases are made from");
+    let git = session.git.clone();
+    session.report.act(format!("push the branch {head}"), || {
+        // Only sendforth writes this branch, and it is made afresh from the newest plan each time.
+        git.run(["push", "--force", "--quiet", "origin", &format!("{commit}:refs/heads/{head}")], &[])
+    })?;
+    let mut body = String::from("Merging this releases:\n");
+    for unit in plan.units() {
+        body.push_str(&format!("\n# {}\n\n{}", unit.tag, notes::document(&plan, &unit)));
+    }
+    let proposal = Proposal { head, base: base.to_owned(), title: message(&plan, tags)?, body, labels: settings.labels.clone() };
+    let forge = session.forge()?;
+    let page = session.report.act("open or update the release's pull request", || forge.propose(&proposal))?;
+    if let (Some(page), Some(step)) = (page, session.report.steps.last_mut()) {
+        step.action = format!("{} ({page})", step.action);
+    }
+    Ok(())
+}
+
+/// The tags of each release that move along with it, with the page each gets.
+pub(crate) fn moving_tags(plan: &Plan, unit: &Unit<'_>) -> Vec<(MovingTag, String)> {
+    let [first, ..] = unit.releases.as_slice() else { return Vec::new() };
+    let kinds = match &plan.config.release.moving_tags {
+        Some(kinds) => kinds.clone(),
+        None if first.package.ecosystem == Ecosystem::Action => vec![MovingTag::Major],
+        None => Vec::new(),
+    };
+    // A prerelease is for those who ask for it by name.
+    if !unit.version.pre.is_empty() {
+        return Vec::new();
+    }
+    let name = |kind| match kind {
+        MovingTag::Major => unit.version.major.to_string(),
+        MovingTag::Minor => format!("{}.{}", unit.version.major, unit.version.minor),
+    };
+    kinds.into_iter().map(|kind| (kind, first.package.tag.fill(&first.package.tag_name, &name(kind)))).collect()
+}
+
+/// Whether the release has a file with every checksum.
+pub(crate) const fn has_list(checksums: Checksums) -> bool {
+    matches!(checksums, Checksums::One | Checksums::Both)
+}

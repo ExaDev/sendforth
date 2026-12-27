@@ -1,0 +1,22 @@
+[package]
+name = "sendforth"
+
+[cargo.command_args]
+build = ["--features", "bindings"]
+pack = ["--features", "bindings"]
+generate = ["--features", "bindings"]
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.python]
+enabled = true
+
+[targets.java]
+package = "dev.exa.sendforth"
+
+[targets.java.jvm]
+enabled = true

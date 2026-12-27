@@ -1,0 +1,23 @@
+[package]
+name = "packaging"
+description = "Writes the files that sendforth's own release carries and nobody edits"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+sendforth.workspace = true
+sendforth-core.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

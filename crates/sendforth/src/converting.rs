@@ -1,0 +1,354 @@
+//! The operation that gives a repository its configuration, from the one it has for semantic-release where there is one.
+
+use crate::configuration::{evaluate, parse_plain};
+use crate::operation::{Context, Effect, Operation};
+use crate::steps::Report;
+use anyhow::{Context as _, Result, bail};
+use clap::Args;
+use schemars::JsonSchema;
+use sendforth_core::config::{Config, SCRIPT_EXTENSIONS, file_names};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+
+/// The file that `init` writes.
+const FILE: &str = "sendforth.config.toml";
+
+/// Writes a configuration.
+#[derive(Debug)]
+pub struct Init;
+
+/// What `init` takes.
+#[derive(Clone, Debug, Default, Args, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InitInput {
+    /// The semantic-release configuration to convert. Found by itself when it has one of semantic-release's own file names.
+    #[arg(long, value_name = "FILE")]
+    from: Option<PathBuf>,
+}
+
+impl Operation for Init {
+    const NAME: &'static str = "init";
+    const ABOUT: &'static str = "Write a configuration file, converting the one for semantic-release if there is one";
+    const EFFECT: Effect = Effect::Local;
+    type Input = InitInput;
+    type Output = Report;
+
+    fn run(input: InitInput, context: &Context) -> Result<Report> {
+        let git = context.git()?;
+        let root = git.directory();
+        if let Some(existing) = file_names().into_iter().find(|name| root.join(name).exists()) {
+            bail!("the repository has a configuration already, in {existing}");
+        }
+        let mut report = Report { dry_run: context.dry_run, ..Report::default() };
+        let settings = match input.from.or_else(|| find(root)) {
+            Some(path) => {
+                let source = read(&path)?.with_context(|| format!("{} holds no semantic-release configuration", path.display()))?;
+                let name = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                report
+                    .notes
+                    .push(format!("{name} is no longer used; remove it, and semantic-release and its plugins, once a release has worked"));
+                let converted = convert(&source, &mut report.notes);
+                // What the loader would refuse must not be written.
+                serde_path_to_error::deserialize::<_, Config>(&converted).with_context(|| format!("{name} cannot be converted"))?;
+                converted
+            }
+            None => json!({}),
+        };
+        let schema = format!("https://github.com/ExaDev/sendforth/releases/download/v{}/sendforth.schema.json", env!("CARGO_PKG_VERSION"));
+        let text = format!("#:schema {schema}\n\n{}", toml::to_string(&settings)?);
+        report.act(format!("write {FILE}"), || Ok(std::fs::write(root.join(FILE), text)?))?;
+        Ok(report)
+    }
+}
+
+/// The first file that semantic-release would read.
+fn find(root: &Path) -> Option<PathBuf> {
+    let extensions = ["json", "yaml", "yml"].iter().chain(SCRIPT_EXTENSIONS);
+    let names = [".releaserc".to_owned()].into_iter().chain(extensions.map(|extension| format!(".releaserc.{extension}")));
+    let names = names.chain(SCRIPT_EXTENSIONS.iter().map(|extension| format!("release.config.{extension}")));
+    let manifest = root.join("package.json");
+    if read(&manifest).ok().flatten().is_some() {
+        return Some(manifest);
+    }
+    names.map(|name| root.join(name)).find(|path| path.is_file())
+}
+
+fn read(path: &Path) -> Result<Option<Value>> {
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+    if SCRIPT_EXTENSIONS.contains(&extension) {
+        return evaluate(path).map(Some);
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("{} cannot be read", path.display()))?;
+    let value = parse_plain(&text).with_context(|| path.display().to_string())?;
+    let is_manifest = path.file_name().is_some_and(|name| name == "package.json");
+    Ok(if is_manifest { value.get("release").cloned() } else { Some(value) }.filter(Value::is_object))
+}
+
+/// Sets a value below tables that are made as needed.
+fn set(settings: &mut Value, path: &[&str], value: Value) {
+    let Some((name, tables)) = path.split_last() else { return };
+    let mut place = settings;
+    for table in tables {
+        let Some(fields) = place.as_object_mut() else { return };
+        place = fields.entry(*table).or_insert_with(|| Value::Object(Map::new()));
+    }
+    if let Some(fields) = place.as_object_mut() {
+        fields.insert((*name).to_owned(), value);
+    }
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(values) => {
+            values.iter().filter_map(|value| value.as_str().or_else(|| value.get("path")?.as_str())).map(str::to_owned).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A level as sendforth names it, or `None` for one of semantic-release's prerelease levels, which channels replace.
+fn level(value: &Value) -> Option<&str> {
+    match value {
+        Value::Bool(false) | Value::Null => Some("none"),
+        Value::String(level) => Some(level.as_str()).filter(|level| ["patch", "minor", "major"].contains(level)),
+        _ => None,
+    }
+}
+
+/// The configuration that does what this semantic-release configuration does. What has no counterpart goes into `notes`.
+#[must_use]
+pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
+    // What semantic-release does without being told: it leaves 0.x on the first breaking change, starts at 1.0.0 and counts every commit.
+    let mut settings = json!({
+        "versioning": { "first_release": "1.0.0", "initial_development": { "major": "major" } },
+        "user_facing": { "enabled": false },
+        "release": { "enabled": false },
+    });
+    if let Some(format) = source["tagFormat"].as_str() {
+        set(&mut settings, &["tag"], format.replace("${version}", "{version}").into());
+    }
+    match &source["branches"] {
+        Value::Null => {}
+        Value::String(_) => {}
+        Value::Array(branches) if branches.len() < 2 && branches.iter().all(Value::is_string) => {}
+        _ => notes.push("`branches` names several release branches or a prerelease channel; set those up by hand".to_owned()),
+    }
+    let defaults = json!([
+        "@semantic-release/commit-analyzer",
+        "@semantic-release/release-notes-generator",
+        "@semantic-release/npm",
+        "@semantic-release/github"
+    ]);
+    let plugins = source.get("plugins").unwrap_or(&defaults);
+    for plugin in plugins.as_array().into_iter().flatten() {
+        let (name, options) = match plugin {
+            Value::Array(parts) => (parts.first(), parts.get(1).cloned().unwrap_or(Value::Null)),
+            name => (Some(name), Value::Null),
+        };
+        let Some(name) = name.and_then(Value::as_str) else {
+            notes.push("a plugin written in the configuration itself is not converted; what it did can be a command in `hooks`".to_owned());
+            continue;
+        };
+        match name {
+            "@semantic-release/commit-analyzer" => analyzer(&mut settings, &options, notes),
+            "@semantic-release/release-notes-generator" => generator(&mut settings, &options),
+            "@semantic-release/changelog" => {
+                set(&mut settings, &["changelog", "file"], options.get("changelogFile").cloned().unwrap_or_else(|| "CHANGELOG.md".into()));
+                if let Some(title) = options.get("changelogTitle") {
+                    set(&mut settings, &["changelog", "title"], title.clone());
+                }
+            }
+            "@semantic-release/git" => git(&mut settings, &options),
+            "@semantic-release/github" => github(&mut settings, &options),
+            "@semantic-release/npm" => {}
+            "@semantic-release/exec" => exec(&mut settings, &options, notes),
+            _ if name.contains("user-facing") => {
+                set(&mut settings, &["user_facing", "enabled"], true.into());
+                for (theirs, ours) in [("include", "include"), ("exclude", "exclude")] {
+                    if let Some(globs) = options.get(theirs) {
+                        set(&mut settings, &["user_facing", ours], strings(globs).into());
+                    }
+                }
+                analyzer(&mut settings, &options, notes);
+            }
+            // Finding the packages of a repository and what depends on what is sendforth's own work.
+            _ if name.contains("workspace") => {}
+            _ => notes.push(format!("the plugin `{name}` is not converted; what it did can be a command in `hooks`")),
+        }
+    }
+    settings
+}
+
+fn analyzer(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
+    let mut rules: Vec<(usize, Value)> = Vec::new();
+    for rule in options["releaseRules"].as_array().into_iter().flatten() {
+        let Some(release) = level(&rule["release"]) else {
+            notes.push(format!("the release rule {rule} is not converted"));
+            continue;
+        };
+        let known = rule
+            .as_object()
+            .is_some_and(|fields| fields.keys().all(|key| ["type", "scope", "breaking", "release"].contains(&key.as_str())));
+        match (known, rule["type"].as_str(), rule["scope"].as_str(), rule["breaking"].as_bool()) {
+            (true, Some(kind), None, None) => set(settings, &["versioning", "types", kind], release.into()),
+            (true, None, None, Some(true)) => set(settings, &["versioning", "breaking"], release.into()),
+            (true, ..) => {
+                let rank = ["major", "minor", "patch"].iter().position(|level| *level == release).unwrap_or(3);
+                rules.push((
+                    rank,
+                    rule.as_object()
+                        .map(|fields| {
+                            let mut fields = fields.clone();
+                            fields.insert("release".to_owned(), release.into());
+                            Value::Object(fields)
+                        })
+                        .unwrap_or_default(),
+                ));
+            }
+            _ => notes.push(format!("the release rule {rule} is not converted")),
+        }
+    }
+    // Of the rules that match a commit, semantic-release takes the highest and sendforth the first.
+    rules.sort_by_key(|(rank, _)| *rank);
+    if !rules.is_empty() {
+        set(settings, &["versioning", "rules"], rules.into_iter().map(|(_, rule)| rule).collect());
+    }
+    let keywords = options.pointer("/parserOpts/noteKeywords").map(strings).unwrap_or_default();
+    if !keywords.is_empty() {
+        set(settings, &["commits", "breaking_keywords"], keywords.into());
+    }
+    if options["parserOpts"].get("headerPattern").is_some() {
+        notes.push("`parserOpts.headerPattern` is not converted; write it as `commits.header_pattern`, with named groups".to_owned());
+    }
+}
+
+fn generator(settings: &mut Value, options: &Value) {
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    for entry in options.pointer("/presetConfig/types").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(kind), Some(title)) = (entry["type"].as_str(), entry["section"].as_str()) else { continue };
+        if entry["hidden"] == true {
+            continue;
+        }
+        match sections.iter_mut().find(|(known, _)| known == title) {
+            Some((_, kinds)) => kinds.push(kind.to_owned()),
+            None => sections.push((title.to_owned(), vec![kind.to_owned()])),
+        }
+    }
+    if !sections.is_empty() {
+        let sections = sections.into_iter().map(|(title, types)| json!({ "title": title, "types": types })).collect();
+        set(settings, &["notes", "sections"], sections);
+    }
+}
+
+fn git(settings: &mut Value, options: &Value) {
+    set(settings, &["commit", "mode"], "commit".into());
+    if let Some(message) = options["message"].as_str() {
+        let subject = message.split("\n\n").next().unwrap_or(message);
+        set(settings, &["commit", "message"], subject.replace("${nextRelease.version}", "{releases}").into());
+    }
+    // sendforth commits the manifests, the lockfiles and the changelog by itself.
+    let own = [
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "pyproject.toml",
+        "uv.lock",
+        "CHANGELOG.md",
+    ];
+    let files: Vec<String> =
+        strings(&options["assets"]).into_iter().filter(|file| !own.iter().any(|name| file.rsplit('/').next() == Some(name))).collect();
+    if !files.is_empty() {
+        set(settings, &["commit", "files"], files.into());
+    }
+}
+
+fn github(settings: &mut Value, options: &Value) {
+    set(settings, &["release", "enabled"], true.into());
+    let assets = strings(&options["assets"]);
+    if !assets.is_empty() {
+        set(settings, &["release", "assets"], assets.into());
+    }
+    set(settings, &["release", "comment"], (options["successComment"] != false).into());
+    let labels = match options.get("releasedLabels") {
+        None => vec!["released".to_owned()],
+        Some(labels) => strings(labels).into_iter().filter(|label| !label.contains("<%")).collect(),
+    };
+    if !labels.is_empty() {
+        set(settings, &["release", "labels"], labels.into());
+    }
+    set(settings, &["release", "failure_issue"], (options["failComment"] != false && options["failTitle"] != false).into());
+}
+
+fn exec(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
+    let mut hooks: Vec<(&str, Vec<String>)> = Vec::new();
+    for (command, hook) in [("prepareCmd", "prepared"), ("publishCmd", "released"), ("successCmd", "released"), ("failCmd", "failed")] {
+        let Some(line) = options[command].as_str() else { continue };
+        let line = line.replace("${nextRelease.version}", "$SENDFORTH_VERSION").replace("${nextRelease.gitTag}", "$SENDFORTH_TAG");
+        if line.contains("${") || line.contains("<%") {
+            notes.push(format!("`{command}` uses more than the version and the tag; look at `hooks.{hook}`, which gets the rest from the file in SENDFORTH_PLAN"));
+        }
+        match hooks.iter_mut().find(|(name, _)| *name == hook) {
+            Some((_, lines)) => lines.push(line),
+            None => hooks.push((hook, vec![line])),
+        }
+    }
+    for (hook, lines) in hooks {
+        set(settings, &["hooks", hook], lines.into());
+    }
+    for (command, _) in options.as_object().into_iter().flatten() {
+        if command.ends_with("Cmd") && !["prepareCmd", "publishCmd", "successCmd", "failCmd"].contains(&command.as_str()) {
+            notes.push(format!("`{command}` is not converted; run it as a step of the workflow, after `sendforth plan`"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_semantic_release_configuration_keeps_its_meaning() {
+        let source = json!({
+            "branches": ["main", { "name": "next", "prerelease": true }],
+            "tagFormat": "x@${version}",
+            "plugins": [
+                ["@semantic-release/commit-analyzer", { "releaseRules": [
+                    { "type": "docs", "release": "patch" }, { "type": "feat", "release": false }, { "breaking": true, "release": "minor" },
+                    { "type": "fix", "scope": "ci", "release": false }, { "scope": "api", "release": "minor" }
+                ] }],
+                ["@semantic-release/release-notes-generator", { "presetConfig": { "types": [
+                    { "type": "docs", "section": "Other" }, { "type": "ci", "section": "Other" }, { "type": "x", "section": "X", "hidden": true }
+                ] } }],
+                ["@semantic-release/changelog", { "changelogTitle": "# C" }],
+                ["@semantic-release/git", { "assets": ["package.json", "dist/x.js"], "message": "chore: ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}" }],
+                ["@semantic-release/github", { "assets": [{ "path": "dist/*.zip", "label": "z" }], "successComment": false }],
+                ["@semantic-release/exec", { "prepareCmd": "make V=${nextRelease.version}", "publishCmd": "p", "successCmd": "s", "verifyReleaseCmd": "v" }],
+                "semantic-release-other"
+            ]
+        });
+        let mut notes = Vec::new();
+        let config: Config = serde_json::from_value(convert(&source, &mut notes)).unwrap();
+        let expected: Config = serde_json::from_value(json!({
+            "tag": "x@{version}",
+            "versioning": {
+                "types": { "docs": "patch", "feat": "none" }, "breaking": "minor", "first_release": "1.0.0", "initial_development": { "major": "major" },
+                "rules": [{ "scope": "api", "release": "minor" }, { "type": "fix", "scope": "ci", "release": "none" }]
+            },
+            "user_facing": { "enabled": false },
+            "notes": { "sections": [{ "title": "Other", "types": ["docs", "ci"] }] },
+            "changelog": { "title": "# C" },
+            "commit": { "mode": "commit", "message": "chore: {releases} [skip ci]", "files": ["dist/x.js"] },
+            "release": { "assets": ["dist/*.zip"], "labels": ["released"], "failure_issue": true },
+            "hooks": { "prepared": ["make V=$SENDFORTH_VERSION"], "released": ["p", "s"] }
+        }))
+        .unwrap();
+        assert_eq!(config, expected);
+        let about = |text: &str| notes.iter().any(|note| note.contains(text));
+        assert!(about("branches") && about("verifyReleaseCmd") && about("semantic-release-other") && notes.len() == 3, "{notes:?}");
+    }
+}

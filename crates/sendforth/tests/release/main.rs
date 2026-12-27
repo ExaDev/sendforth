@@ -1,0 +1,449 @@
+//! Whole releases, made by the program on real repositories with a stand-in for GitHub.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    missing_docs,
+    reason = "a failed step in a fixture is a failed test"
+)]
+
+mod github;
+
+use github::GitHub;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+/// A repository cloned from `o/demo`, which git finds in a directory while it believes to talk to github.com.
+struct Demo {
+    directory: TempDir,
+    github: GitHub,
+}
+
+const LOCK: &str = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.2.0\"\n";
+const MANIFEST: &str =
+    "[package]\nname = \"demo\"\nversion = \"1.2.0\"\nedition = \"2021\"\ndescription = \"A demo.\"\nlicense = \"MIT\"\n";
+
+impl Demo {
+    fn new() -> Self {
+        let demo = Self { directory: tempfile::tempdir().unwrap(), github: GitHub::start() };
+        let remotes = demo.directory.path().join("remotes").display().to_string().replace('\\', "/");
+        let settings = [
+            "[user]\nname = T\nemail = t@example.com\n",
+            "[init]\ndefaultBranch = main\n[core]\nautocrlf = false\n[commit]\ngpgSign = false\n[tag]\ngpgSign = false\n",
+            &format!("[url \"file://{}{remotes}/\"]\ninsteadOf = https://github.com/\n", if remotes.starts_with('/') { "" } else { "/" }),
+        ];
+        std::fs::write(demo.directory.path().join("gitconfig"), settings.concat()).unwrap();
+        demo.remote("demo");
+        std::fs::create_dir(demo.path()).unwrap();
+        demo.git(&["init", "--quiet"]);
+        demo.git(&["remote", "add", "origin", "https://github.com/o/demo.git"]);
+        demo
+    }
+
+    /// A crate released at 1.2.0, with a feature since that closes issue 3.
+    fn released(configuration: &str) -> Self {
+        let demo = Self::new();
+        demo.commit(
+            "feat: start",
+            &[
+                ("Cargo.toml", MANIFEST),
+                ("Cargo.lock", LOCK),
+                ("src/main.rs", "fn main() {\n    println!(\"demo {}\", env!(\"CARGO_PKG_VERSION\"));\n}\n"),
+                ("LICENSE", "MIT\n"),
+                (".gitignore", "/target\n/dist\n/plan.json\n"),
+                ("sendforth.toml", configuration),
+            ],
+        );
+        demo.git(&["tag", "v1.2.0"]);
+        demo.commit("feat: add a thing (#3)", &[("src/thing.rs", "")]);
+        demo.git(&["push", "--quiet", "origin", "main", "v1.2.0"]);
+        demo.github
+            .state()
+            .issues
+            .push(json!({"number": 3, "title": "A thing", "html_url": "", "state": "closed", "comments": [], "labels": []}));
+        demo
+    }
+
+    /// Makes an empty repository on the stand-in for github.com, and returns its directory.
+    fn remote(&self, name: &str) -> PathBuf {
+        let path = self.directory.path().join("remotes/o").join(format!("{name}.git"));
+        std::fs::create_dir_all(&path).unwrap();
+        self.git_in(&path, &["init", "--quiet", "--bare"]);
+        path
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.path().join("demo")
+    }
+
+    fn command(&self, program: &str, directory: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(directory).env("GIT_CONFIG_GLOBAL", self.directory.path().join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
+        for name in ["GITHUB_ACTIONS", "GITHUB_SERVER_URL", "GITHUB_REF_NAME", "GITHUB_OUTPUT", "GH_TOKEN", "SENDFORTH_TAP_TOKEN"] {
+            command.env_remove(name);
+        }
+        command.env("GITHUB_API_URL", &self.github.url).env("GITHUB_TOKEN", "t0ken");
+        command
+    }
+
+    fn git_in(&self, directory: &Path, arguments: &[&str]) -> String {
+        let output = self.command("git", directory).args(arguments).output().unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn git(&self, arguments: &[&str]) -> String {
+        self.git_in(&self.path(), arguments)
+    }
+
+    /// Runs git in the remote repository `o/demo`.
+    fn there(&self, arguments: &[&str]) -> String {
+        self.git_in(&self.directory.path().join("remotes/o/demo.git"), arguments)
+    }
+
+    fn commit(&self, message: &str, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = self.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            self.git(&["add", "--", name]);
+        }
+        self.git(&["commit", "--quiet", "--allow-empty", "--message", message]);
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_sendforth"), &self.path()).args(arguments).output().unwrap()
+    }
+
+    fn ok(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn error(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stdout));
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    /// Runs a step of the plan.
+    fn step(&self, name: &str) -> String {
+        self.ok(&[name, "--plan", "plan.json"])
+    }
+
+    fn plan(&self) -> Value {
+        self.ok(&["plan", "--output", "plan.json"]);
+        serde_json::from_str(&std::fs::read_to_string(self.path().join("plan.json")).unwrap()).unwrap()
+    }
+
+    /// A clean checkout of the remote's branch, as the next CI job has it. The plan stays.
+    fn sync(&self) {
+        self.git(&["fetch", "--quiet", "--tags", "--force", "origin"]);
+        self.git(&["reset", "--quiet", "--hard", "origin/main"]);
+    }
+}
+
+/// The target this test runs on.
+fn host() -> String {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines().find_map(|line| line.strip_prefix("host: ")).unwrap().to_owned()
+}
+
+#[test]
+fn a_release_goes_from_plan_to_tap_and_a_second_run_changes_nothing() {
+    let target = host();
+    let (tap, tap_file) = if cfg!(windows) { ("scoop", "bucket/demo.json") } else { ("formula", "Formula/demo.rb") };
+    let demo = Demo::released(&format!(
+        "[build.demo]\ntargets = ['{target}']\n[build.demo.archive]\nfiles = ['LICENSE']\n[release]\nchecksums = 'both'\ncomment = true\nlabels = ['released']\nfailure_issue = true\n[taps.{tap}.demo]\n[taps.{tap}.demo.listing]\nrepository = 'o/tap'\n"
+    ));
+    let tap = demo.remote("tap");
+    let seed = demo.git_in(&tap, &["commit-tree", "-m", "start", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"]);
+    demo.git_in(&tap, &["update-ref", "refs/heads/main", &seed]);
+    let plan = demo.plan();
+    assert_eq!(plan["jobs"][0]["target"], target.as_str());
+
+    let archive = format!("demo-v1.3.0-{target}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    assert!(demo.path().join("dist").join(&archive).is_file());
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    assert_eq!(demo.there(&["rev-parse", "v1.3.0^{commit}"]), plan["head"].as_str().unwrap());
+    assert_eq!(demo.github.release("v1.3.0")["draft"], true);
+    // Without its files the release stays a draft, and nothing points users at it.
+    assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains(&archive));
+    assert!(demo.error(&["tap", "--plan", "plan.json"]).contains("is not public"));
+    assert_eq!(demo.github.state().issues.iter().filter(|issue| issue["state"] == "open").count(), 1);
+
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    demo.step("finalise");
+    demo.step("tap");
+    let release = demo.github.release("v1.3.0");
+    assert_eq!((&release["draft"], &release["make_latest"]), (&json!(false), &json!("true")));
+    assert!(release["body"].as_str().unwrap().contains("add a thing"));
+    assert_eq!(demo.github.assets("v1.3.0"), ["SHA256SUMS".to_owned(), archive.clone(), format!("{archive}.sha256")]);
+    let sums = String::from_utf8(demo.github.file("v1.3.0", "SHA256SUMS")).unwrap();
+    assert_eq!(sums.as_bytes(), demo.github.file("v1.3.0", &format!("{archive}.sha256")));
+    let digest = sums.split(' ').next().unwrap();
+    let written = demo.git_in(&tap, &["show", &format!("main:{tap_file}")]);
+    assert!(written.contains(digest) && written.contains(&format!("releases/download/v1.3.0/{archive}")), "{written}");
+    {
+        let state = demo.github.state();
+        assert_eq!((state.issues[0]["comments"].as_array().unwrap().len(), &state.issues[0]["labels"]), (1, &json!(["released"])));
+        assert!(state.issues.iter().all(|issue| issue["state"] == "closed"), "the failure issue is closed by the release that works");
+    }
+
+    // The program in the archive has the new version.
+    let unpacked = demo.directory.path().join("unpacked");
+    std::fs::create_dir(&unpacked).unwrap();
+    std::fs::write(unpacked.join(&archive), demo.github.file("v1.3.0", &archive)).unwrap();
+    // The bsdtar of macOS and Windows reads zip files too.
+    assert!(Command::new("tar").current_dir(&unpacked).args(["-xf", &archive]).status().unwrap().success());
+    let inside = unpacked.join(format!("demo-v1.3.0-{target}"));
+    assert!(inside.join("LICENSE").is_file());
+    assert_eq!(Command::new(inside.join("demo")).output().unwrap().stdout.trim_ascii(), b"demo 1.3.0");
+
+    let before = (demo.there(&["for-each-ref"]), demo.git_in(&tap, &["for-each-ref"]), demo.github.release("v1.3.0"));
+    demo.github.state().changes.clear();
+    for arguments in [
+        &["release", "--plan", "plan.json"][..],
+        &["upload", "--plan", "plan.json", "dist"],
+        &["finalise", "--plan", "plan.json"],
+        &["tap", "--plan", "plan.json"],
+    ] {
+        demo.ok(arguments);
+    }
+    assert_eq!(before, (demo.there(&["for-each-ref"]), demo.git_in(&tap, &["for-each-ref"]), demo.github.release("v1.3.0")));
+    let labelled = "POST /repos/o/demo/issues/3/labels";
+    assert!(demo.github.state().changes.iter().all(|change| change == labelled), "{:?}", demo.github.state().changes);
+    demo.sync();
+    assert_eq!(demo.plan()["releases"], json!([]));
+}
+
+#[test]
+fn a_dry_run_of_every_step_changes_nothing() {
+    let target = host();
+    let demo = Demo::released(&format!("[build.demo]\ntargets = ['{target}']\n[commit]\nmode = 'commit'\n[changelog]\n"));
+    demo.plan();
+    let before = (demo.there(&["for-each-ref"]), demo.git(&["status", "--porcelain"]));
+    assert!(demo.ok(&["prepare", "--plan", "plan.json", "--dry-run"]).contains("would write the new versions into Cargo.toml"));
+    assert!(demo.ok(&["build", "--plan", "plan.json", "--target", &target, "--dry-run"]).contains("would compile"));
+    assert!(demo.ok(&["release", "--plan", "plan.json", "--dry-run"]).contains("would push the tags v1.3.0"));
+    demo.ok(&["finalise", "--plan", "plan.json", "--dry-run"]);
+    demo.ok(&["tap", "--plan", "plan.json", "--dry-run"]);
+    assert_eq!(before, (demo.there(&["for-each-ref"]), demo.git(&["status", "--porcelain"])));
+    assert_eq!(demo.github.state().changes, Vec::<String>::new());
+    assert!(!demo.path().join("dist").exists());
+}
+
+#[test]
+fn the_release_commit_and_its_tag_arrive_together() {
+    let demo = Demo::released(
+        "[commit]\nmode = 'commit'\nfiles = ['bundle.js']\n[changelog]\n[hooks]\nprepared = ['echo built > bundle.js']\nbefore_commit = ['echo formatted >> CHANGELOG.md']\n",
+    );
+    demo.plan();
+    demo.step("prepare");
+    demo.step("release");
+    let tip = demo.there(&["rev-parse", "main"]);
+    assert_eq!(demo.there(&["rev-parse", "v1.3.0^{commit}"]), tip);
+    assert_eq!(demo.there(&["log", "-1", "--format=%s", "main"]), "chore(release): 1.3.0 [skip ci]");
+    assert_eq!(demo.there(&["diff", "--name-only", "main~1", "main"]), "CHANGELOG.md\nCargo.lock\nCargo.toml\nbundle.js");
+    let changelog = demo.there(&["show", "main:CHANGELOG.md"]);
+    assert!(changelog.starts_with("# Changelog\n") && changelog.contains("add a thing") && changelog.contains("formatted"), "{changelog}");
+    // The same plan again finds its tag, which is on a commit made from the planned one.
+    assert!(demo.step("release").contains("already done: push the tag v1.3.0"));
+    demo.sync();
+    assert_eq!(demo.plan()["releases"], json!([]));
+}
+
+#[test]
+fn a_branch_that_moved_stops_the_release_before_and_during_the_push() {
+    for mode in ["tag-only", "commit"] {
+        // The hook runs after the first check, so the push itself has to notice.
+        let demo = Demo::released(&format!("[commit]\nmode = '{mode}'\n[hooks]\nbefore_tag = ['git push --quiet origin newer:main']\n"));
+        demo.plan();
+        demo.git(&["switch", "--quiet", "--create", "newer"]);
+        demo.commit("fix: meanwhile", &[("src/meanwhile.rs", "")]);
+        demo.git(&["switch", "--quiet", "main"]);
+        demo.error(&["release", "--plan", "plan.json"]);
+        assert_eq!(demo.there(&["tag", "--list"]), "v1.2.0", "{mode}");
+        assert_eq!(demo.there(&["log", "-1", "--format=%s", "main"]), "fix: meanwhile");
+        demo.git(&["reset", "--quiet", "--hard"]);
+        assert!(demo.error(&["release", "--plan", "plan.json"]).contains("the branch main has moved"));
+        assert_eq!(demo.github.state().releases, Vec::<Value>::new());
+    }
+}
+
+#[test]
+fn a_tag_that_is_not_this_release_is_never_taken_for_it() {
+    let demo = Demo::released("");
+    demo.plan();
+    demo.git(&["push", "--quiet", "origin", "v1.2.0^{commit}:refs/tags/v1.3.0"]);
+    assert!(demo.error(&["release", "--plan", "plan.json"]).contains("the tag v1.3.0 exists and is not this release"));
+}
+
+/// Two packages, both with a change since their release.
+fn two(configuration: &str) -> Demo {
+    let demo = Demo::new();
+    let manifest = |name: &str| format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\"\n}}\n");
+    demo.commit(
+        "feat: start",
+        &[
+            ("a/package.json", &manifest("a")),
+            ("b/package.json", &manifest("b")),
+            ("sendforth.toml", configuration),
+            (".gitignore", "/plan.json\n"),
+        ],
+    );
+    demo.git(&["tag", "a-v1.0.0"]);
+    demo.git(&["tag", "b-v1.0.0"]);
+    demo.commit("feat: one", &[("a/x.js", "")]);
+    demo.commit("fix: two", &[("b/x.js", "")]);
+    demo.git(&["push", "--quiet", "origin", "main", "--tags"]);
+    demo
+}
+
+#[test]
+fn a_run_can_make_one_commit_for_each_package() {
+    let demo = two("[commit]\nmode = 'commit'\nper = 'package'\n[changelog]\n");
+    demo.plan();
+    demo.step("release");
+    assert_eq!(demo.there(&["log", "-2", "--format=%s", "main"]), "chore(release): b 1.0.1 [skip ci]\nchore(release): a 1.1.0 [skip ci]");
+    assert_eq!(demo.there(&["diff", "--name-only", "main~1", "main"]), "b/CHANGELOG.md\nb/package.json");
+    assert_eq!(demo.there(&["rev-parse", "a-v1.1.0^{commit}"]), demo.there(&["rev-parse", "main~1"]));
+    assert_eq!(demo.there(&["rev-parse", "b-v1.0.1^{commit}"]), demo.there(&["rev-parse", "main"]));
+    let latest: Vec<Value> = demo.github.state().releases.iter().map(|release| release["tag_name"].clone()).collect();
+    assert_eq!(latest, [json!("b-v1.0.1"), json!("a-v1.1.0")]);
+}
+
+#[test]
+fn a_plan_whose_tags_exist_in_part_is_made_again() {
+    let demo = two("");
+    demo.plan();
+    demo.git(&["push", "--quiet", "origin", "main:refs/tags/a-v1.1.0"]);
+    assert!(demo.error(&["release", "--plan", "plan.json"]).contains("run `sendforth plan` again"));
+    demo.sync();
+    let plan = demo.plan();
+    assert_eq!((plan["releases"].as_array().unwrap().len(), &plan["releases"][0]["tag"]), (1, &json!("b-v1.0.1")));
+}
+
+#[test]
+fn a_detached_release_leaves_the_branch_alone() {
+    let demo = Demo::released("[commit]\nmode = 'detached'\n");
+    let head = demo.plan()["head"].clone();
+    demo.step("release");
+    assert_eq!(demo.there(&["rev-parse", "main"]), head.as_str().unwrap());
+    assert_eq!(demo.there(&["rev-parse", "v1.3.0~1"]), head.as_str().unwrap());
+    assert!(demo.there(&["show", "v1.3.0:Cargo.toml"]).contains("1.3.0"));
+    demo.commit("fix: next", &[("src/next.rs", "")]);
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    assert_eq!(demo.plan()["releases"][0]["version"], "1.3.1");
+}
+
+#[test]
+fn a_release_can_wait_for_its_pull_request_to_merge() {
+    let demo = Demo::released("[commit]\nmode = 'pull-request'\nlabels = ['release']\n");
+    let before = demo.there(&["rev-parse", "main"]);
+    demo.plan();
+    demo.step("release");
+    assert_eq!((demo.there(&["rev-parse", "main"]), demo.there(&["tag", "--list"])), (before, "v1.2.0".to_owned()));
+    {
+        let state = demo.github.state();
+        assert_eq!(
+            (state.pulls.len(), &state.pulls[0]["title"], &state.pulls[0]["head"]),
+            (1, &json!("chore(release): 1.3.0 [skip ci]"), &json!("sendforth/release"))
+        );
+        assert!(state.pulls[0]["body"].as_str().unwrap().contains("add a thing"));
+        assert_eq!(state.releases.len(), 0);
+    }
+    // More work arrives, and the same pull request follows it.
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.commit("feat!: change it", &[("src/more.rs", "")]);
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    demo.plan();
+    demo.step("release");
+    assert_eq!(
+        demo.github.state().pulls.iter().map(|pull| pull["title"].clone()).collect::<Vec<_>>(),
+        [json!("chore(release): 2.0.0 [skip ci]")]
+    );
+    // It merges, and the next run tags the merged commit.
+    demo.there(&["update-ref", "refs/heads/main", "refs/heads/sendforth/release"]);
+    demo.sync();
+    let plan = demo.plan();
+    demo.step("release");
+    assert_eq!(demo.there(&["rev-parse", "v2.0.0^{commit}"]), plan["head"].as_str().unwrap());
+    assert_eq!(demo.github.state().releases.len(), 1);
+}
+
+#[test]
+fn a_failure_runs_its_hooks_and_is_reported_once_per_cause() {
+    let demo =
+        Demo::released("[release]\nfailure_issue = true\n[hooks]\nbefore_tag = ['exit 3']\nfailed = ['git config demo.failed yes']\n");
+    demo.plan();
+    for _ in 0..2 {
+        assert!(demo.error(&["release", "--plan", "plan.json"]).contains("`exit 3` failed"));
+    }
+    assert_eq!(demo.git(&["config", "demo.failed"]), "yes");
+    let state = demo.github.state();
+    let open: Vec<&Value> = state.issues.iter().filter(|issue| issue["state"] == "open").collect();
+    assert_eq!((open.len(), open[0]["title"].as_str()), (1, Some("The release is failing")));
+    assert_eq!((state.releases.len(), demo.there(&["tag", "--list"]).as_str()), (0, "v1.2.0"));
+}
+
+#[test]
+fn an_actions_major_tag_moves_forward_and_never_back() {
+    let demo = Demo::new();
+    demo.commit(
+        "feat: start",
+        &[
+            ("action.yml", "name: x\nruns: {using: composite, steps: []}\n"),
+            ("sendforth.toml", "[release]\nmoving_tags = ['major', 'minor']\n"),
+            (".gitignore", "/plan*.json\n"),
+        ],
+    );
+    demo.git(&["tag", "v1.0.0"]);
+    demo.git(&["tag", "v1"]);
+    demo.commit("feat: more", &[("run.sh", "")]);
+    demo.git(&["push", "--quiet", "origin", "main", "--tags"]);
+    demo.plan();
+    std::fs::copy(demo.path().join("plan.json"), demo.path().join("plan-old.json")).unwrap();
+    demo.step("release");
+    demo.step("finalise");
+    let first = demo.there(&["rev-parse", "v1.1.0^{commit}"]);
+    assert_eq!((demo.there(&["rev-parse", "v1^{commit}"]), demo.there(&["rev-parse", "v1.1^{commit}"])), (first.clone(), first.clone()));
+    let page = demo.github.release("v1");
+    assert_eq!((&page["make_latest"], &page["draft"]), (&json!("false"), &json!(false)));
+
+    demo.commit("feat: yet more", &[("run.sh", "true")]);
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    demo.git(&["fetch", "--quiet", "--tags", "--force", "origin"]);
+    demo.plan();
+    demo.step("release");
+    demo.step("finalise");
+    let second = demo.there(&["rev-parse", "v1.2.0^{commit}"]);
+    // The older plan is finished again, and its major tag stays where the newer release put it.
+    demo.ok(&["finalise", "--plan", "plan-old.json"]);
+    assert_eq!((demo.there(&["rev-parse", "v1^{commit}"]), demo.there(&["rev-parse", "v1.1^{commit}"])), (second, first));
+    assert!(demo.github.release("v1")["name"].as_str().unwrap().contains("v1.2.0"));
+}
+
+#[test]
+fn the_plan_sets_the_outputs_of_a_workflow_step() {
+    let target = host();
+    let demo = Demo::released(&format!("[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n"));
+    let file = demo.directory.path().join("outputs");
+    let outputs = |directory: &Path| {
+        std::fs::write(&file, "").unwrap();
+        let mut command = demo.command(env!("CARGO_BIN_EXE_sendforth"), directory);
+        assert!(command.args(["plan", "--github-output"]).env("GITHUB_OUTPUT", &file).output().unwrap().status.success());
+        std::fs::read_to_string(&file).unwrap()
+    };
+    let matrix = json!({"include": [{"build": "demo", "target": target, "runner": "own"}]});
+    assert_eq!(outputs(&demo.path()), format!("release=true\nbuild=true\nmatrix={matrix}\ntag=v1.3.0\nversion=1.3.0\n"));
+    demo.git(&["tag", "v1.3.0"]);
+    assert_eq!(outputs(&demo.path()), "release=false\nbuild=false\nmatrix={\"include\":[]}\n");
+}

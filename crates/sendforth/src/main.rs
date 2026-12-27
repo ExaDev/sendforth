@@ -1,3 +1,7 @@
 //! The `sendforth` command.
 
-fn main() {}
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    sendforth::cli::main(std::env::args_os())
+}

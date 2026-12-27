@@ -1,0 +1,171 @@
+//! What the steps that carry out a plan share: reading it, checking that it still holds, and recording what is done.
+
+use crate::forge::{self, Forge};
+use crate::git::{Author, Git};
+use crate::hooks;
+use crate::operation::Context;
+use anyhow::{Context as _, Result, bail, ensure};
+use schemars::JsonSchema;
+use sendforth_core::plan::{FORMAT, Plan};
+use serde::{Deserialize, Serialize};
+use std::fmt::{self, Display, Formatter};
+use std::path::Path;
+
+/// What a step did, or would do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    /// Whether this was a dry run, which changes nothing.
+    pub dry_run: bool,
+    /// What was done, in order.
+    pub steps: Vec<Step>,
+    /// What a person should know or still has to do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// One thing that a step did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Step {
+    /// What it is.
+    pub action: String,
+    /// What became of it.
+    pub outcome: StepOutcome,
+}
+
+/// What became of one thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepOutcome {
+    /// It was done now.
+    Done,
+    /// It had been done before.
+    Already,
+    /// It would be done without `--dry-run`.
+    Planned,
+}
+
+impl Report {
+    /// Does `action` unless this is a dry run, and records it either way. Returns `None` for a dry run.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the action does.
+    pub fn act<T>(&mut self, action: impl Into<String>, work: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        let action = action.into();
+        let result = if self.dry_run { None } else { Some(work().with_context(|| format!("could not {action}"))?) };
+        let outcome = if self.dry_run { StepOutcome::Planned } else { StepOutcome::Done };
+        self.steps.push(Step { action, outcome });
+        Ok(result)
+    }
+
+    /// Records something that needs no doing, because it was done before.
+    pub fn already(&mut self, action: impl Into<String>) {
+        self.steps.push(Step { action: action.into(), outcome: StepOutcome::Already });
+    }
+}
+
+impl Display for Report {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        if self.steps.is_empty() {
+            writeln!(formatter, "Nothing to do.")?;
+        }
+        self.steps.iter().try_for_each(|step| match step.outcome {
+            StepOutcome::Done => writeln!(formatter, "done: {}", step.action),
+            StepOutcome::Already => writeln!(formatter, "already done: {}", step.action),
+            StepOutcome::Planned => writeln!(formatter, "would {}", step.action),
+        })?;
+        self.notes.iter().try_for_each(|note| writeln!(formatter, "note: {note}"))
+    }
+}
+
+/// Reads a plan file.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read, or another version of sendforth wrote it in a format this one does not know.
+pub fn read_plan(path: &Path) -> Result<Plan> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("{} cannot be read; `sendforth plan --output` writes one", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not a plan", path.display()))?;
+    let format = value.get("format").and_then(serde_json::Value::as_u64);
+    ensure!(format == Some(u64::from(FORMAT)), "{} has a format that this version of sendforth does not know", path.display());
+    serde_path_to_error::deserialize(value).with_context(|| format!("{} is not a plan", path.display()))
+}
+
+/// A plan on its way to being carried out.
+pub(crate) struct Session {
+    pub git: Git,
+    pub plan: Plan,
+    pub report: Report,
+    plan_file: std::path::PathBuf,
+}
+
+impl Session {
+    /// Opens the repository of `context` with the plan at `path`.
+    pub fn open(context: &Context, path: &Path) -> Result<Self> {
+        let git = context.git()?;
+        let plan = read_plan(path)?;
+        let plan_file = std::path::absolute(path)?;
+        Ok(Self { git, plan, report: Report { dry_run: context.dry_run, ..Report::default() }, plan_file })
+    }
+
+    /// The forge that hosts the repository.
+    pub fn forge(&self) -> Result<Box<dyn Forge>> {
+        let url = self.plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
+        forge::open(url)
+    }
+
+    /// The branch that releases are made from.
+    pub fn branch(&self) -> Result<&str> {
+        let branch = self.plan.config.commit.branch.as_deref().or(self.plan.branch.as_deref());
+        branch.context("this checkout is on no branch; set `commit.branch` to the one releases are made from")
+    }
+
+    /// Who the release's commits and tags are by.
+    pub fn author(&self) -> Author {
+        let settings = &self.plan.config.commit;
+        Author::choose(&self.git, settings.author_name.as_deref(), settings.author_email.as_deref())
+    }
+
+    /// Runs hooks, or records them in a dry run.
+    pub fn hooks(&mut self, name: &str, commands: &[String]) -> Result<()> {
+        for command in commands {
+            let (git, plan, file) = (&self.git, &self.plan, &self.plan_file);
+            self.report.act(format!("run the {name} hook `{command}`"), || hooks::run(git.directory(), command, plan, file, None))?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the checkout is at the planned commit.
+    pub fn check_head(&self) -> Result<()> {
+        let head = self.git.commit_of("HEAD").context("the repository has no commit")?;
+        ensure!(head == self.plan.head, "this checkout is at {head}, and the plan is for {}; check that commit out", self.plan.head);
+        Ok(())
+    }
+
+    /// Does `work`. When it fails, runs the failure hooks and opens the failure issue, and then fails with the reason `work` gave.
+    pub fn guard(mut self, step: &str, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Report> {
+        let Err(error) = work(&mut self) else { return Ok(self.report) };
+        if self.report.dry_run {
+            return Err(error);
+        }
+        let reason = format!("{error:#}");
+        let mut also = Vec::new();
+        for command in &self.plan.config.hooks.failed {
+            also.extend(hooks::run(self.git.directory(), command, &self.plan, &self.plan_file, Some(&reason)).err());
+        }
+        if self.plan.config.release.failure_issue {
+            let tags = self.plan.units().iter().map(|unit| unit.tag.to_owned()).collect::<Vec<_>>().join(", ");
+            let text = format!("`sendforth {step}` failed while releasing {tags} from {}:\n\n```text\n{reason}\n```\n", self.plan.head);
+            also.extend(self.forge().and_then(|forge| forge.report(FAILURE_TITLE, &text)).err());
+        }
+        if also.is_empty() {
+            return Err(error);
+        }
+        let also = also.iter().map(|error| format!("{error:#}")).collect::<Vec<_>>().join("; ");
+        bail!("{reason} (and reporting it failed: {also})")
+    }
+}
+
+/// The title of the issue that says a release failed.
+pub(crate) const FAILURE_TITLE: &str = "The release is failing";

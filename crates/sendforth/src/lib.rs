@@ -1,0 +1,28 @@
+//! Everything `sendforth` does, for its command line, its other front ends and other languages.
+
+#[cfg(feature = "bindings")]
+boltffi::scaffolding!();
+
+#[cfg(feature = "bindings")]
+mod bindings;
+
+pub mod assets;
+pub mod building;
+pub mod checking;
+pub mod cli;
+pub mod configuration;
+pub mod converting;
+pub mod digest;
+pub mod following;
+pub mod forge;
+pub mod git;
+pub mod hooks;
+pub mod http;
+mod linux;
+pub mod mcp;
+pub mod operation;
+pub mod planning;
+pub mod releasing;
+pub mod steps;
+pub mod tapping;
+pub mod tui;
