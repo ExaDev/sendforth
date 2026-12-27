@@ -1,0 +1,19 @@
+[package]
+name = "sendforth"
+description = "Release your repository: versions from commits, tags, GitHub releases, registries, Homebrew and Scoop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sendforth-core.workspace = true
+
+[dev-dependencies]
+serde-saphyr = "3.2"
+serde_json.workspace = true
