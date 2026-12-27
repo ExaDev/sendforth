@@ -19,6 +19,11 @@ pub struct TagFormat(String);
 pub struct TagFormatError(String);
 
 impl TagFormat {
+    /// A format that the caller knows holds `{version}` once.
+    pub(crate) fn known(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+
     /// The format as configured.
     #[must_use]
     pub fn as_str(&self) -> &str {
