@@ -2,13 +2,15 @@
 
 use crate::config::{Notes, Order, Section};
 use crate::filter;
-use crate::plan::{Cause, Entry, Plan, Release};
+use crate::plan::{Cause, Entry, Plan};
+use crate::unit::Unit;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 /// The notes of one release, before they are written in any format.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Document {
     /// Markdown placed before the first section.
@@ -20,6 +22,7 @@ pub struct Document {
 }
 
 /// One heading and what is under it.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Part {
     /// The heading.
@@ -29,6 +32,7 @@ pub struct Part {
 }
 
 /// Lines that belong together.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Lines {
     /// The scope they share.
@@ -38,6 +42,7 @@ pub struct Lines {
 }
 
 /// One change.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Line {
     /// The commit's scope, unless the group already shows it.
@@ -51,6 +56,7 @@ pub struct Line {
 }
 
 /// A link.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Link {
     /// The text.
@@ -59,12 +65,18 @@ pub struct Link {
     pub url: Option<String>,
 }
 
-/// Builds the notes of `release`, which is one of `plan`'s.
+/// Builds the notes of `unit`, which is one of `plan`'s.
 #[must_use]
-pub fn document(plan: &Plan, release: &Release) -> Document {
+pub fn document(plan: &Plan, unit: &Unit<'_>) -> Document {
+    document_with(plan, unit, &plan.config.notes.sections)
+}
+
+/// Builds the notes of `unit` with these sections in place of the configured ones.
+#[must_use]
+pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Document {
     let settings = &plan.config.notes;
     let url = plan.url.as_deref();
-    let mut commits: Vec<&Entry> = release.commits.iter().collect();
+    let mut commits: Vec<&Entry> = unit.commits();
     match settings.order {
         Order::Newest => {}
         Order::Oldest => commits.reverse(),
@@ -72,9 +84,9 @@ pub fn document(plan: &Plan, release: &Release) -> Document {
     }
     let mut sections = Vec::new();
     let breaking = commits.iter().filter_map(|entry| Some((*entry, entry.message.breaking.clone()?)));
-    sections.extend(part(settings, settings.breaking_title.clone(), breaking.map(|(entry, text)| (entry, text)).collect(), url));
+    sections.extend(part(settings, settings.breaking_title.clone(), breaking.collect(), url));
     let mut left = commits;
-    for section in &settings.sections {
+    for section in layout {
         let (inside, rest) = left.into_iter().partition(|entry| holds(section, entry));
         left = rest;
         let inside: Vec<&Entry> = inside;
@@ -85,18 +97,22 @@ pub fn document(plan: &Plan, release: &Release) -> Document {
             url,
         ));
     }
-    let updated: Vec<Line> = release
-        .causes
+    let dependencies: BTreeSet<&String> = unit
+        .releases
         .iter()
-        .filter_map(|cause| {
-            if let Cause::Dependency { package } = cause { plan.releases.iter().find(|other| other.package.id == *package) } else { None }
-        })
+        .flat_map(|release| &release.causes)
+        .filter_map(|cause| if let Cause::Dependency { package } = cause { Some(package) } else { None })
+        .collect();
+    let updated: Vec<Line> = dependencies
+        .into_iter()
+        .filter_map(|package| plan.releases.iter().find(|other| other.package.id == *package))
+        .filter(|other| other.tag != unit.tag)
         .map(|other| Line { scope: None, text: format!("{} {}", other.package.name, other.version), commit: None, references: Vec::new() })
         .collect();
     if !updated.is_empty() {
         sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![Lines { scope: None, lines: updated }] });
     }
-    let compare = url.zip(release.previous.as_ref()).map(|(url, previous)| format!("{url}/compare/{}...{}", previous.tag, release.tag));
+    let compare = url.zip(unit.previous()).map(|(url, previous)| format!("{url}/compare/{previous}...{}", unit.tag));
     Document { preamble: settings.preamble.clone(), sections, compare }
 }
 
@@ -161,6 +177,25 @@ impl Display for Line {
 /// Markdown whose headings start at the second level, so that it fits under a release's title.
 impl Display for Document {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.write(formatter, 2)
+    }
+}
+
+impl Document {
+    /// Markdown whose headings start at this level.
+    #[must_use]
+    pub fn markdown(&self, level: usize) -> String {
+        struct At<'a>(&'a Document, usize);
+        impl Display for At<'_> {
+            fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                self.0.write(formatter, self.1)
+            }
+        }
+        At(self, level).to_string()
+    }
+
+    fn write(&self, formatter: &mut Formatter<'_>, level: usize) -> fmt::Result {
+        let heading = "#".repeat(level);
         let mut first = true;
         let mut gap = |formatter: &mut Formatter<'_>| if std::mem::take(&mut first) { Ok(()) } else { writeln!(formatter) };
         if let Some(preamble) = &self.preamble {
@@ -169,11 +204,11 @@ impl Display for Document {
         }
         for section in &self.sections {
             gap(formatter)?;
-            writeln!(formatter, "## {}", section.title)?;
+            writeln!(formatter, "{heading} {}", section.title)?;
             for group in &section.groups {
                 gap(formatter)?;
                 if let Some(scope) = &group.scope {
-                    writeln!(formatter, "### {scope}\n")?;
+                    writeln!(formatter, "{heading}# {scope}\n")?;
                 }
                 group.lines.iter().try_for_each(|line| line.fmt(formatter))?;
             }

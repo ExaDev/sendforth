@@ -11,6 +11,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+mod steps;
+pub use steps::*;
+
 /// The file extensions of formats that hold data, in the order the search tries them.
 pub const DATA_EXTENSIONS: &[&str] = &["json", "jsonc", "yaml", "yml", "toml"];
 
@@ -34,6 +37,7 @@ pub fn file_names() -> Vec<String> {
 }
 
 /// The whole configuration. Every setting has a default, so an empty file is valid.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(title = "sendforth configuration")]
@@ -70,9 +74,24 @@ pub struct Config {
     /// The tag format of every package that sets none. Defaults to `v{version}` when the repository releases one thing and `{name}-v{version}` when it releases several, with `{name}--v{version}` for a Claude Code plugin and `<directory>/v{version}` for a Go module below the root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<TagFormat>,
+    /// The release commit.
+    pub commit: CommitBack,
+    /// The changelog files. None when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<Changelog>,
+    /// Commands to run at points of a release.
+    pub hooks: Hooks,
+    /// What to compile, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub build: BTreeMap<String, Build>,
+    /// The release on the forge.
+    pub release: ForgeRelease,
+    /// The package manager files to write for each release.
+    pub taps: Taps,
 }
 
 /// A configuration to build on.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Preset {
@@ -83,6 +102,7 @@ pub enum Preset {
 }
 
 /// A configuration file in another repository.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryPreset {
@@ -96,14 +116,15 @@ pub struct RepositoryPreset {
 }
 
 /// How commits turn into versions.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Versioning {
     /// What each commit type releases. Added to the defaults: `feat` releases a minor version; `fix`, `perf` and `revert` release a patch. The type `*` stands for every type that neither this table nor the defaults name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub types: BTreeMap<String, Release>,
+    pub types: BTreeMap<String, Level>,
     /// What a breaking change releases.
-    pub breaking: Breaking,
+    pub breaking: Level,
     /// Exceptions, tried in order before `types` and `breaking`. The first that matches a commit decides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ReleaseRule>,
@@ -113,10 +134,23 @@ pub struct Versioning {
     pub first_release: FirstRelease,
 }
 
+impl Default for Versioning {
+    fn default() -> Self {
+        Self {
+            types: BTreeMap::new(),
+            breaking: Level::Major,
+            rules: Vec::new(),
+            initial_development: InitialDevelopment::default(),
+            first_release: FirstRelease::default(),
+        }
+    }
+}
+
 /// What a commit releases.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum Release {
+pub enum Level {
     /// Nothing.
     None,
     /// A patch version.
@@ -127,7 +161,7 @@ pub enum Release {
     Major,
 }
 
-impl Release {
+impl Level {
     /// The bump, or `None` for a commit that releases nothing.
     #[must_use]
     pub const fn bump(self) -> Option<Bump> {
@@ -140,18 +174,8 @@ impl Release {
     }
 }
 
-/// What a breaking change releases, whatever its type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct Breaking(pub Release);
-
-impl Default for Breaking {
-    fn default() -> Self {
-        Self(Release::Major)
-    }
-}
-
 /// An exception to what a commit type releases. A condition that is left out matches every commit.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRule {
@@ -165,13 +189,13 @@ pub struct ReleaseRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaking: Option<bool>,
     /// What a matching commit releases.
-    pub release: Release,
+    pub release: Level,
 }
 
 impl Versioning {
     /// What a commit with this type, scope and breaking mark releases.
     #[must_use]
-    pub fn release(&self, kind: &str, scope: Option<&str>, breaking: bool) -> Release {
+    pub fn release(&self, kind: &str, scope: Option<&str>, breaking: bool) -> Level {
         let exception = self.rules.iter().find(|rule| {
             rule.kind.as_deref().is_none_or(|wanted| wanted.eq_ignore_ascii_case(kind))
                 && rule.breaking.is_none_or(|wanted| wanted == breaking)
@@ -183,16 +207,17 @@ impl Versioning {
             return rule.release;
         }
         let by_type = self.types.get(kind).copied().or(match kind {
-            "feat" => Some(Release::Minor),
-            "fix" | "perf" | "revert" => Some(Release::Patch),
+            "feat" => Some(Level::Minor),
+            "fix" | "perf" | "revert" => Some(Level::Patch),
             _ => None,
         });
-        let by_type = by_type.or_else(|| self.types.get("*").copied()).unwrap_or(Release::None);
-        if breaking && self.breaking.0.bump() > by_type.bump() { self.breaking.0 } else { by_type }
+        let by_type = by_type.or_else(|| self.types.get("*").copied()).unwrap_or(Level::None);
+        if breaking && self.breaking.bump() > by_type.bump() { self.breaking } else { by_type }
     }
 }
 
 /// What each bump becomes while the version is below 1.0.0. A patch stays a patch.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct InitialDevelopment {
@@ -221,6 +246,7 @@ impl InitialDevelopment {
 }
 
 /// The version of a package that has never been released: `manifest`, `baseline`, or a version such as `1.0.0`.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FirstRelease {
     /// The version in the package's manifest, or 0.1.0 when it has none or holds 0.0.0.
@@ -268,6 +294,7 @@ impl JsonSchema for FirstRelease {
 }
 
 /// How commit messages are read.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CommitSettings {
@@ -276,15 +303,27 @@ pub struct CommitSettings {
     pub header_pattern: Option<String>,
     /// The words that, at the start of a line in the body and followed by a colon, mark a breaking change.
     pub breaking_keywords: Vec<String>,
+    /// The commit types that `check-message` accepts. Any type when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+    /// Globs of the scopes that `check-message` accepts. Any scope when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 impl Default for CommitSettings {
     fn default() -> Self {
-        Self { header_pattern: None, breaking_keywords: vec!["BREAKING CHANGE".to_owned(), "BREAKING-CHANGE".to_owned()] }
+        Self {
+            header_pattern: None,
+            breaking_keywords: vec!["BREAKING CHANGE".to_owned(), "BREAKING-CHANGE".to_owned()],
+            types: Vec::new(),
+            scopes: Vec::new(),
+        }
     }
 }
 
 /// Which changed files reach the people who use a package. A commit that changes none of them releases nothing.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UserFacing {
@@ -303,6 +342,7 @@ impl Default for UserFacing {
 }
 
 /// What the release notes hold.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Notes {
@@ -342,6 +382,7 @@ impl Default for Notes {
 }
 
 /// A heading in the release notes and the commits under it.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
@@ -355,6 +396,7 @@ pub struct Section {
 }
 
 /// The order of commits in a section of the release notes.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Order {
@@ -368,6 +410,7 @@ pub enum Order {
 }
 
 /// The settings of one package.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageSettings {
@@ -389,9 +432,13 @@ pub struct PackageSettings {
     /// Whether sendforth releases the package. `false` leaves out one that discovery finds; `true` keeps one whose manifest marks it private.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<bool>,
+    /// Files besides the manifest that hold the version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub version_files: Vec<VersionFile>,
 }
 
 /// A kind of package, which decides its manifest, its registry and the files that reach its users.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Ecosystem {
@@ -431,6 +478,7 @@ impl Ecosystem {
 }
 
 /// Packages that share versions. Members are package names, or globs of them.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Group {
@@ -467,6 +515,7 @@ impl Group {
 }
 
 /// A correction to one dependency between two packages.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DependencyRule {
@@ -480,6 +529,7 @@ pub struct DependencyRule {
 }
 
 /// How one package depends on another.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Relation {
@@ -531,17 +581,17 @@ mod tests {
     #[test]
     fn which_types_release_is_configurable() {
         let default = Versioning::default();
-        assert_eq!(default.release("feat", None, false), Release::Minor);
-        assert_eq!(default.release("chore", None, false), Release::None);
-        assert_eq!(default.release("chore", None, true), Release::Major);
+        assert_eq!(default.release("feat", None, false), Level::Minor);
+        assert_eq!(default.release("chore", None, false), Level::None);
+        assert_eq!(default.release("chore", None, true), Level::Major);
         let config = load(json!({"versioning": {"types": {"docs": "patch", "*": "patch", "perf": "none"}, "rules": [{"scope": "no-*", "release": "none"}, {"type": "feat", "breaking": true, "release": "minor"}]}})).unwrap();
         let rules = config.versioning;
-        assert_eq!(rules.release("docs", None, false), Release::Patch);
-        assert_eq!(rules.release("chore", None, false), Release::Patch);
-        assert_eq!(rules.release("feat", None, false), Release::Minor);
-        assert_eq!(rules.release("perf", None, false), Release::None);
-        assert_eq!(rules.release("fix", Some("no-release"), true), Release::None);
-        assert_eq!(rules.release("feat", None, true), Release::Minor);
+        assert_eq!(rules.release("docs", None, false), Level::Patch);
+        assert_eq!(rules.release("chore", None, false), Level::Patch);
+        assert_eq!(rules.release("feat", None, false), Level::Minor);
+        assert_eq!(rules.release("perf", None, false), Level::None);
+        assert_eq!(rules.release("fix", Some("no-release"), true), Level::None);
+        assert_eq!(rules.release("feat", None, true), Level::Minor);
     }
 
     #[test]

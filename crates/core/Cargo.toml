@@ -10,14 +10,22 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets BoltFFI carry the public types into other languages.
+bindings = ["dep:boltffi"]
+
 [dependencies]
+boltffi = { workspace = true, optional = true }
 git-conventional = "1.1"
 globset = "0.4"
+jsonc-parser.workspace = true
+quick-xml = "0.43"
 regex = "1"
 schemars.workspace = true
 semver.workspace = true
 serde.workspace = true
-serde-saphyr = "3.2"
+serde-saphyr.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }

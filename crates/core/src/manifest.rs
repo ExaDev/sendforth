@@ -56,12 +56,41 @@ pub struct Manifest {
     pub version: Option<Version>,
     /// The manifest the version is inherited from. Packages that share one always have one version.
     pub version_from: Option<String>,
+    /// The crate whose manifest declares the version, when that is another package's.
+    pub version_crate: Option<String>,
+    /// One sentence about it.
+    pub description: Option<String>,
+    /// Its licence, as an SPDX expression.
+    pub license: Option<String>,
     /// Whether the manifest keeps the package off its registry.
     pub private: bool,
     /// What the package is built from.
     pub references: BTreeSet<Reference>,
     /// The values it takes from files outside its directory.
     pub inherited: BTreeSet<Inherited>,
+}
+
+impl Manifest {
+    /// The manifest file, for a kind of package that has one.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        let name = match self.ecosystem {
+            Ecosystem::Cargo => "Cargo.toml",
+            Ecosystem::Npm => "package.json",
+            Ecosystem::Python => "pyproject.toml",
+            Ecosystem::Go => "go.mod",
+            Ecosystem::ClaudePlugin => ".claude-plugin/plugin.json",
+            Ecosystem::ClaudeMarketplace => ".claude-plugin/marketplace.json",
+            Ecosystem::Action | Ecosystem::Generic => return None,
+        };
+        join(&self.directory, name)
+    }
+
+    /// The file that declares the version.
+    #[must_use]
+    pub fn version_file(&self) -> Option<String> {
+        self.version_from.clone().or_else(|| self.file())
+    }
 }
 
 /// The directories that hold code nobody installs, in which a manifest is not a package.
@@ -102,8 +131,8 @@ pub fn read(files: &Files, repository: &str, ignore: &[String]) -> Result<Vec<Ma
         };
         found.extend(manifest);
     }
-    let has_action = found.iter().any(|manifest| manifest.ecosystem == Ecosystem::Action);
-    if !has_action && reader.has_reusable_workflow()? {
+    // Beside a package, a reusable workflow is that package's own automation. It is the product only where there is nothing else to release.
+    if found.iter().all(|manifest| manifest.private) && reader.has_reusable_workflow()? {
         found.push(reader.bare(Ecosystem::Action, ""));
     }
     Ok(found)
@@ -143,7 +172,7 @@ pub fn normalise_python(name: &str) -> String {
 }
 
 /// The name at the start of a Python requirement such as `httpx[http2]>=0.27`.
-fn requirement_name(requirement: &str) -> String {
+pub(crate) fn requirement_name(requirement: &str) -> String {
     let end = requirement
         .find(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')))
         .unwrap_or(requirement.len());
@@ -200,6 +229,9 @@ impl Reader<'_> {
             directory: directory.to_owned(),
             version: None,
             version_from: None,
+            version_crate: None,
+            description: None,
+            license: None,
             private: false,
             references: BTreeSet::new(),
             inherited: BTreeSet::new(),
@@ -258,6 +290,12 @@ impl Reader<'_> {
         if package.version_from.is_none() {
             package.version = version_of(text(&manifest, "/package/version"));
         }
+        let inherited = |key: &str| match manifest.pointer(&format!("/package/{key}")) {
+            Some(Value::Object(_)) => text(&workspace.as_ref()?.1, &format!("/workspace/package/{key}")),
+            value => value?.as_str(),
+        };
+        package.description = inherited("description").map(str::to_owned);
+        package.license = inherited("license").map(str::to_owned);
         let publish = match manifest.pointer("/package/publish") {
             Some(Value::Object(_)) => workspace.as_ref().and_then(|(_, root)| root.pointer("/workspace/package/publish")),
             other => other,
@@ -295,6 +333,8 @@ impl Reader<'_> {
         }
         package.private = manifest.get("private") == Some(&Value::Bool(true)) || manifest.get("name").is_none();
         package.version = version_of(text(&manifest, "/version"));
+        package.description = text(&manifest, "/description").map(str::to_owned);
+        package.license = text(&manifest, "/license").map(str::to_owned);
         for (name, range) in
             ["/dependencies", "/peerDependencies", "/optionalDependencies"].into_iter().flat_map(|kind| table(&manifest, kind))
         {
@@ -414,6 +454,8 @@ impl Reader<'_> {
         let directory = parent(path);
         let mut package = Manifest { name: name.to_owned(), ..self.bare(Ecosystem::Python, directory) };
         package.version = version_of(text(&manifest, "/project/version").or_else(|| text(&manifest, "/tool/poetry/version")));
+        package.description = text(&manifest, "/project/description").map(str::to_owned);
+        package.license = text(&manifest, "/project/license").or_else(|| text(&manifest, "/project/license/text")).map(str::to_owned);
         package.private = strings(&manifest, "/project/classifiers").any(|classifier| classifier.starts_with("Private ::"))
             || manifest.pointer("/tool/uv/package") == Some(&Value::Bool(false))
             || manifest.pointer("/tool/poetry/package-mode") == Some(&Value::Bool(false));
@@ -451,6 +493,8 @@ impl Reader<'_> {
             && let Some(built) = self.cargo(&join(built, "Cargo.toml").unwrap_or_default())?
         {
             package.version = built.version;
+            package.version_from = built.version_from.or_else(|| join(&built.directory, "Cargo.toml"));
+            package.version_crate = Some(built.name);
         }
         Ok(Some(package))
     }
