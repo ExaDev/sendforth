@@ -5,5 +5,10 @@
 pub mod commit;
 pub mod config;
 pub mod filter;
+pub mod history;
+pub mod manifest;
+pub mod notes;
+pub mod packages;
+pub mod plan;
 pub mod tag;
 pub mod version;

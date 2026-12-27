@@ -69,7 +69,7 @@ pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet,
         move |source| GlobError { pattern, source }
     };
     for pattern in patterns {
-        set.add(GlobBuilder::new(pattern).literal_separator(true).empty_alternates(true).build().map_err(failed(pattern))?);
+        set.add(GlobBuilder::new(pattern).literal_separator(true).build().map_err(failed(pattern))?);
     }
     set.build().map_err(failed("the whole list"))
 }
@@ -125,7 +125,7 @@ impl Filter {
 /// Whether the verdict on `path` depends on its content, so that a [`Change`] to it must carry the text.
 #[must_use]
 pub fn is_judged_by_content(path: &str) -> bool {
-    manifest_kind(path).is_some()
+    manifest_kind(path).is_some() || path.ends_with("pnpm-workspace.yaml")
 }
 
 #[derive(Clone, Copy)]
