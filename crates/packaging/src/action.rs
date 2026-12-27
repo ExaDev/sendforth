@@ -127,7 +127,9 @@ mod tests {
         assert!(script.contains(&arm), "{script}");
         assert!(script.contains("macOS-ARM64)") && script.contains("Windows-X64) archive=demo-v1.0.0-x86_64-pc-windows-msvc.zip"));
         assert!(script.contains("https://github.com/o/demo/releases/download/v1.0.0/$archive"));
-        let mut bash = Command::new("bash").arg("-n").stdin(Stdio::piped()).spawn().unwrap();
+        // The first `bash` that Windows finds is the one of its Linux subsystem; workflows run the one of Git.
+        let bash = if cfg!(windows) { r"C:\Program Files\Git\bin\bash.exe" } else { "bash" };
+        let mut bash = Command::new(bash).arg("-n").stdin(Stdio::piped()).spawn().unwrap();
         std::io::Write::write_all(&mut bash.stdin.take().unwrap(), script.as_bytes()).unwrap();
         assert!(bash.wait().unwrap().success());
     }
