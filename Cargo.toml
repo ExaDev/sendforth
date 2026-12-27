@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/sendforth"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ExaDev/sendforth"
+homepage = "https://github.com/ExaDev/sendforth"
+authors = ["ExaDev"]
+
+[workspace.lints.rust]
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+as_conversions = "deny"
+
+[workspace.dependencies]
+sendforth-core = { path = "crates/core", version = "0.0.0" }
+schemars = { version = "1.2", features = ["semver1"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1.2"
+toml_edit = "0.25"
+
+[profile.release]
+strip = true
+lto = "thin"
