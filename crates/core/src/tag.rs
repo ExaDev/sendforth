@@ -45,6 +45,21 @@ impl TagFormat {
     }
 }
 
+impl TagFormat {
+    /// The part of `tag` that stands where the version goes, whatever it holds.
+    pub(crate) fn shape<'a>(&self, name: &str, tag: &'a str) -> Option<&'a str> {
+        let filled = self.0.replace("{name}", name);
+        let (before, after) = filled.split_once("{version}")?;
+        tag.strip_prefix(before)?.strip_suffix(after)
+    }
+
+    /// The tag with `text` where the version goes, for a tag that names only part of a version.
+    #[must_use]
+    pub fn fill(&self, name: &str, text: &str) -> String {
+        self.0.replace("{name}", name).replace("{version}", text)
+    }
+}
+
 impl TryFrom<String> for TagFormat {
     type Error = TagFormatError;
 

@@ -11,7 +11,7 @@ fn notes(config: &str) -> String {
         .touch("feat(api)!: third\n\nBREAKING CHANGE: the old call is gone", "run.sh")
         .touch("chore: hidden", "run.sh")
         .plan(config);
-    document(&plan, &plan.releases[0]).to_string()
+    document(&plan, &plan.units()[0]).to_string()
 }
 
 fn id(number: u8) -> String {
@@ -48,5 +48,5 @@ fn a_dependency_release_names_what_was_updated() {
         .tag(&["a-v1.0.0", "b-v1.0.0"])
         .touch("fix: b", "b/index.js")
         .plan("");
-    assert!(document(&plan, &plan.releases[1]).to_string().starts_with("## Updated dependencies\n\n- b 1.0.1\n"));
+    assert!(document(&plan, &plan.units()[1]).to_string().starts_with("## Updated dependencies\n\n- b 1.0.1\n"));
 }

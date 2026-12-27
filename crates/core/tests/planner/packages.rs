@@ -241,3 +241,31 @@ fn plugins_go_modules_and_actions_are_packages() {
     let workflows = Fixture::new(&[(".github/workflows/reuse.yml", "on: workflow_call\njobs: {}")]).tag(&["v1.0.0"]);
     assert_eq!(workflows.commit("feat: a", &[(".github/workflows/reuse.yml", "on: [workflow_call]\njobs: {}")]).tags(""), ["v1.1.0"]);
 }
+
+#[test]
+fn a_reusable_workflow_beside_a_package_is_not_a_package() {
+    let files = [("Cargo.toml", "[package]\nname='a'\nversion='1.0.0'"), (".github/workflows/x.yml", "on: workflow_call\njobs: {}")];
+    assert_eq!(Fixture::new(&files).tag(&["v1.0.0"]).touch("feat: a", "src/lib.rs").tags(""), ["v1.1.0"]);
+}
+
+#[test]
+fn a_second_package_does_not_silently_restart_the_first_ones_versions() {
+    let one = Fixture::new(&[("a/Cargo.toml", "[package]\nname='a'\nversion='1.0.0'")]).tag(&["v1.4.0"]);
+    let two = one.commit("feat: b", &[("b/Cargo.toml", "[package]\nname='b'\nversion='0.1.0'")]).touch("fix: a", "a/src/lib.rs");
+    let error = two.try_plan("").unwrap_err().to_string();
+    assert!(error.contains("tagged like `v1.4.0`"), "{error}");
+    assert_eq!(two.tags("[groups.all]\nmode='fixed'\nmembers=['*']\ntag='v{version}'"), ["v1.5.0", "v1.5.0"]);
+    assert_eq!(two.tags("tag='{name}-v{version}'"), ["a-v1.0.0", "b-v0.1.0"]);
+}
+
+#[test]
+fn files_outside_every_package_belong_to_a_repository_that_releases_as_one() {
+    let config = "[groups.all]\nmode='fixed'\nmembers=['*']\ntag='v{version}'";
+    let start = || npm().tag(&["v3.0.0"]);
+    assert_eq!(start().touch("fix: a", "schemas/a.json").tags(config), ["v3.0.1"; 3]);
+    assert_eq!(start().touch("fix: a", "schemas/a.json").tags(""), [""; 0]);
+    let files = [("rust/Cargo.toml", "[package]\nname='a'\nversion='1.0.0'"), ("site/package.json", r#"{"name":"site","private":true}"#)];
+    let one = Fixture::new(&files).tag(&["v1.0.0"]);
+    assert_eq!(one.clone().touch("fix: a", "install.sh").tags(""), ["v1.0.1"]);
+    assert_eq!(one.touch("fix: a", "site/index.js").tags(""), [""; 0]);
+}

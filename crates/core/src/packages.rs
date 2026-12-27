@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A package that this repository releases.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Package {
     /// What identifies the package in configuration and in a plan: its name, or `<ecosystem>:<name>` when packages of several ecosystems share the name.
@@ -24,8 +25,18 @@ pub struct Package {
     pub ecosystem: Ecosystem,
     /// Its directory from the repository's root; empty for the root.
     pub directory: String,
+    /// Its manifest, for a kind of package that has one.
+    pub manifest: Option<String>,
     /// The version its manifest declares.
     pub version: Option<Version>,
+    /// The file that declares the version, which other packages may share.
+    pub version_file: Option<String>,
+    /// The crate whose manifest declares the version, when the package takes it from a crate it is built from.
+    pub version_crate: Option<String>,
+    /// One sentence about it, from its manifest.
+    pub description: Option<String>,
+    /// Its licence, as an SPDX expression, from its manifest.
+    pub license: Option<String>,
     /// Whether its manifest keeps it off its registry. It is versioned and tagged all the same.
     pub private: bool,
     /// What `{name}` stands for in its tags.
@@ -110,7 +121,7 @@ struct Sources {
 pub struct Packages {
     /// The packages, each after everything it depends on.
     pub ordered: Vec<Package>,
-    /// The groups by name, with their members' ids in place of globs. Includes one for each set of crates that inherit one workspace version.
+    /// The groups by name, with their members' ids in place of globs. Includes one for each set of packages that declare their version in one file, such as crates that inherit their workspace's.
     pub groups: BTreeMap<String, Group>,
     sources: BTreeMap<String, Sources>,
     /// Every directory that holds a manifest, so that a file belongs to the nearest one.
@@ -153,10 +164,10 @@ impl Packages {
                 }
             }
         }
-        set_tags(config, &mut packages, &groups)?;
+        let one_unit = set_tags(config, &mut packages, &groups)?;
         let sources = packages
             .iter()
-            .map(|package| Ok((package.id.clone(), selection.sources(config, package)?)))
+            .map(|package| Ok((package.id.clone(), selection.sources(config, package, one_unit)?)))
             .collect::<Result<_, GlobError>>()?;
         Ok(Self { ordered: order(packages)?, groups, sources, directories: selection.directories() })
     }
@@ -324,7 +335,12 @@ impl Selection {
                 published_name: manifest.name.clone(),
                 ecosystem: manifest.ecosystem,
                 directory: manifest.directory.clone(),
+                manifest: manifest.file(),
                 version: manifest.version.clone(),
+                version_file: manifest.version_file(),
+                version_crate: manifest.version_crate.clone(),
+                description: manifest.description.clone(),
+                license: manifest.license.clone(),
                 private: manifest.private,
                 tag_name: if id == name { name.clone() } else { format!("{}/{name}", manifest.ecosystem.as_str()) },
                 tag: default_tag(manifest.ecosystem, &manifest.directory, true),
@@ -415,23 +431,23 @@ impl Selection {
         if self.whole {
             BTreeSet::from([String::new()])
         } else {
-            self.manifests.iter().map(|manifest| manifest.directory.clone()).collect()
+            self.manifests.iter().map(|manifest| manifest.directory.clone()).chain([String::new()]).collect()
         }
     }
 
-    fn sources(&self, config: &Config, package: &Package) -> Result<Sources, GlobError> {
+    /// Which files belong to `package`. When the repository releases as `one_unit`, files at the root that no released package holds belong to every package: a script or a schema there can change what ships, and a missed release costs more than an extra patch.
+    fn sources(&self, config: &Config, package: &Package, one_unit: bool) -> Result<Sources, GlobError> {
         let Some(position) = self.position(&package.id) else { return Sources::nothing() };
         let settings = self.released.get(&position).map(|(.., settings)| settings.clone()).unwrap_or_default();
         let (inside, _) = self.reach(position);
         let inside: Vec<&Manifest> = inside.iter().filter_map(|index| self.manifests.get(*index)).collect();
         let releases = settings.user_facing.as_ref().unwrap_or(&config.user_facing);
         let notes = settings.user_facing.as_ref().or(config.notes.user_facing.as_ref()).unwrap_or(&config.user_facing);
+        let root_released =
+            self.released.keys().filter_map(|index| self.manifests.get(*index)).any(|manifest| manifest.directory.is_empty());
+        let root = (self.whole || (one_unit && !root_released)).then(String::new);
         Ok(Sources {
-            directories: if self.whole {
-                BTreeSet::from([String::new()])
-            } else {
-                inside.iter().map(|manifest| manifest.directory.clone()).collect()
-            },
+            directories: inside.iter().filter(|_| !self.whole).map(|manifest| manifest.directory.clone()).chain(root).collect(),
             globs: filter::globs(settings.sources.iter().map(String::as_str))?,
             inherited: inside.iter().flat_map(|manifest| manifest.inherited.iter().cloned()).collect(),
             releases: Filter::new(releases, package.ecosystem)?,
@@ -461,6 +477,9 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
         directory: directory.to_owned(),
         version: None,
         version_from: None,
+        version_crate: None,
+        description: None,
+        license: None,
         private: false,
         references: BTreeSet::new(),
         inherited: BTreeSet::new(),
@@ -526,7 +545,7 @@ impl Names {
     }
 }
 
-/// The configured groups with their members resolved, and a fixed group for each set of crates that inherit one version and are in no other group.
+/// The configured groups with their members resolved, and a fixed group for each set of packages that declare their version in one file and are in no other group.
 fn groups(config: &Config, repository: &str, selection: &Selection, names: &Names) -> Result<BTreeMap<String, Group>, PackagesError> {
     let mut groups = BTreeMap::new();
     for (name, group) in &config.groups {
@@ -546,16 +565,24 @@ fn groups(config: &Config, repository: &str, selection: &Selection, names: &Name
         .values()
         .flat_map(|group| group.members().iter().chain(if let Group::Follows { leader, .. } = group { Some(leader) } else { None }))
         .collect();
-    let mut inheriting: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut inheriting: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (index, (id, _, settings)) in &selection.released {
-        let version_from = selection.manifests.get(*index).and_then(|manifest| manifest.version_from.as_deref());
-        if let Some(file) = version_from.filter(|_| !grouped.contains(id) && settings.tag.is_none()) {
+        let version_file = selection.manifests.get(*index).and_then(Manifest::version_file);
+        if let Some(file) = version_file.filter(|_| !grouped.contains(id) && settings.tag.is_none()) {
             inheriting.entry(file).or_default().push(id.clone());
         }
     }
     for (file, members) in inheriting.into_iter().filter(|(_, members)| members.len() > 1) {
-        let directory = manifest::parent(file);
-        let name = if directory.is_empty() { repository.to_owned() } else { directory.to_owned() };
+        let directory = manifest::parent(&file);
+        // A file that one of them owns is that one's manifest, and gives the group its name.
+        let owner = selection.released.iter().find(|(index, (id, ..))| {
+            members.contains(id) && selection.manifests.get(**index).is_some_and(|manifest| manifest.version_from.is_none())
+        });
+        let name = match owner {
+            Some((_, (_, name, _))) => name.clone(),
+            None if directory.is_empty() => repository.to_owned(),
+            None => directory.to_owned(),
+        };
         let single = groups.is_empty() && members.len() == selection.released.len();
         let tag = config.tag.clone().unwrap_or_else(|| tag_format(if single { "v{version}" } else { "{name}-v{version}" }));
         groups.entry(name).or_insert(Group::Fixed { members, tag: Some(tag) });
@@ -579,8 +606,8 @@ fn default_tag(ecosystem: Ecosystem, directory: &str, alone: bool) -> TagFormat 
     }
 }
 
-/// Settles each package's tag format, and checks that no two packages write the same tag unless their group has one tag.
-fn set_tags(config: &Config, packages: &mut [Package], groups: &BTreeMap<String, Group>) -> Result<(), PackagesError> {
+/// Settles each package's tag format, says whether the repository releases as one unit, and checks that no two packages write the same tag unless their group has one tag.
+fn set_tags(config: &Config, packages: &mut [Package], groups: &BTreeMap<String, Group>) -> Result<bool, PackagesError> {
     let group_tag = |package: &Package| match package.group.as_ref().and_then(|group| Some((group, groups.get(group)?))) {
         Some((group, Group::Fixed { tag: Some(tag), .. })) => Some((group.clone(), tag.clone())),
         _ => None,
@@ -614,7 +641,7 @@ fn set_tags(config: &Config, packages: &mut [Package], groups: &BTreeMap<String,
         }
         taken.insert(example, (package.id.clone(), unit));
     }
-    Ok(())
+    Ok(units.len() == 1)
 }
 
 /// Puts every package after its dependencies, and otherwise in the order of their ids.

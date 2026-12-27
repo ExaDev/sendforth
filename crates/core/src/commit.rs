@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// One commit reachable from the head being planned.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Commit {
     /// The full object id.
@@ -23,6 +24,7 @@ pub struct Commit {
 }
 
 /// One path a commit changed.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Change {
     /// The path from the repository's root, `/`-separated.
@@ -36,6 +38,7 @@ pub struct Change {
 }
 
 /// A conventional commit message, taken apart.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     /// The type, lower-cased.
@@ -199,6 +202,7 @@ mod tests {
         let settings = CommitSettings {
             header_pattern: Some(r"^\[(?<type>\w+)\](?<breaking>!)? (?<description>.+)$".to_owned()),
             breaking_keywords: vec!["INCOMPATIBLE".to_owned()],
+            ..CommitSettings::default()
         };
         let parser = Parser::new(&settings).unwrap();
         assert_eq!(parser.parse("[fix] a thing").unwrap().kind, "fix");

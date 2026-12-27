@@ -1,10 +1,12 @@
 //! The release plan: which packages release, at which versions, and why.
 
+use crate::build::{self, BuildError, Job};
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
 use crate::config::{Config, FirstRelease, Group, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::manifest::Files;
 use crate::packages::{Package, Packages, PackagesError};
+use crate::tag::TagFormat;
 use crate::version::{self, Bump};
 use schemars::JsonSchema;
 use semver::Version;
@@ -15,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub const FORMAT: u32 = 1;
 
 /// A repository at the commit to release.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Repository {
     /// The repository's name, without its owner.
@@ -34,10 +37,11 @@ pub struct Repository {
     /// The details of at least the commits that [`unreleased`] names.
     pub commits: Vec<Commit>,
     /// The files at the head.
-    pub files: Files,
+    pub files: BTreeMap<String, Option<String>>,
 }
 
 /// What to release.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Plan {
     /// The version of this format.
@@ -56,13 +60,18 @@ pub struct Plan {
     pub releases: Vec<Release>,
     /// The packages that do not release.
     pub unchanged: Vec<Unchanged>,
+    /// What to compile, one entry for each CI job.
+    pub jobs: Vec<Job>,
     /// What a person should know before going ahead.
     pub warnings: Vec<String>,
+    /// The file the configuration was found in, from the repository's root. Absent when there is none.
+    pub config_file: Option<String>,
     /// The configuration the plan was made with. Later steps read this one, never the file.
     pub config: Config,
 }
 
 /// One package's release.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Release {
     /// The package.
@@ -82,6 +91,7 @@ pub struct Release {
 }
 
 /// Why a package releases.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Cause {
@@ -105,6 +115,7 @@ pub enum Cause {
 }
 
 /// A package that does not release.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Unchanged {
     /// The package's id.
@@ -114,6 +125,7 @@ pub struct Unchanged {
 }
 
 /// One commit in the notes.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Entry {
     /// The full object id.
@@ -135,6 +147,9 @@ pub enum PlanError {
     /// The commit settings are not usable.
     #[error(transparent)]
     Header(#[from] HeaderPatternError),
+    /// The builds cannot be planned.
+    #[error(transparent)]
+    Build(#[from] BuildError),
     /// A commit was not supplied.
     #[error(transparent)]
     Missing(#[from] MissingCommit),
@@ -147,6 +162,18 @@ pub enum PlanError {
         package: String,
         /// What such a tag looks like.
         example: String,
+    },
+    /// A package has no release under its tag format while the repository has releases under a plain one.
+    #[error(
+        "`{package}` has no tag like `{example}`, but this repository has releases tagged like `{found}` that belong to no package; set `tag` to the format they use, or list `{package}` under `packages` with its own `tag` if this is its first release"
+    )]
+    UnclaimedTags {
+        /// The package.
+        package: String,
+        /// What its tags look like.
+        example: String,
+        /// The newest unclaimed tag.
+        found: String,
     },
     /// The next version already has a tag that is not part of this history.
     #[error("`{package}` would be released as {tag}, but that tag already exists at {commit}, which is not in the history of {head}")]
@@ -207,6 +234,24 @@ impl State<'_> {
     }
 }
 
+/// The last release of every package, by id.
+///
+/// # Errors
+///
+/// Fails when the packages cannot be determined.
+pub fn last_releases(repository: &Repository, config: &Config) -> Result<Vec<(Package, Option<Released>)>, PlanError> {
+    let packages = Packages::find(config, &repository.name, &repository.files)?;
+    let history = History::new(&repository.head, &repository.graph, &repository.tags);
+    Ok(packages
+        .ordered
+        .into_iter()
+        .map(|package| {
+            let last = history.last_release(&package.tag_name, &package.tag, true);
+            (package, last)
+        })
+        .collect())
+}
+
 /// Plans the release of `repository`.
 ///
 /// # Errors
@@ -228,6 +273,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         states.insert(&package.id, State { package, last, bump, causes, commits: entries });
     }
     spread(&packages, &mut states);
+    check_unclaimed(config, &history, &states)?;
 
     let mut warnings = Vec::new();
     let versions = versions(config, &packages.groups, &states, &mut warnings)?;
@@ -240,7 +286,9 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         time: repository.time,
         releases: Vec::new(),
         unchanged: Vec::new(),
+        jobs: Vec::new(),
         warnings,
+        config_file: None,
         config: config.clone(),
     };
     for package in &packages.ordered {
@@ -268,7 +316,30 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             commits: state.commits,
         });
     }
+    let ids: Vec<(&str, &str)> = packages.ordered.iter().map(|package| (package.id.as_str(), package.name.as_str())).collect();
+    plan.jobs = build::jobs(config, &ids, &plan.releases)?;
     Ok(plan)
+}
+
+/// Refuses to start a package's versions afresh when the repository's plain version tags belong to nobody. That happens when a repository that released one thing gains a second package, which changes the default tag format.
+fn check_unclaimed(config: &Config, history: &History<'_>, states: &BTreeMap<&str, State<'_>>) -> Result<(), PlanError> {
+    let plain = TagFormat::known("v{version}");
+    if states.values().any(|state| state.package.tag == plain) {
+        return Ok(());
+    }
+    let Some(found) = history.last_release("", &plain, true) else { return Ok(()) };
+    let configured = |package: &Package| {
+        config.tag.is_some()
+            || config.packages.iter().any(|(key, settings)| settings.tag.is_some() && (*key == package.id || *key == package.name))
+    };
+    match states.values().find(|state| state.last.is_none() && state.bump.is_some() && !configured(state.package)) {
+        Some(state) => Err(PlanError::UnclaimedTags {
+            package: state.package.id.clone(),
+            example: state.package.tag.render(&state.package.tag_name, &Version::new(1, 0, 0)),
+            found: found.tag,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Leaves out every commit that a later one in the range undoes, together with the one that undoes it.

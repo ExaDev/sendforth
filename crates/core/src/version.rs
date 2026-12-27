@@ -6,6 +6,7 @@ use semver::{Prerelease, Version};
 use serde::{Deserialize, Serialize};
 
 /// How far a release moves the version. Ordered, so the largest of several bumps is their maximum.
+#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Bump {
@@ -38,6 +39,23 @@ pub fn apply(current: &Version, bump: Bump, initial: &InitialDevelopment) -> Ver
         Bump::Major => Version::new(release.major + 1, 0, 0),
         Bump::Minor => Version::new(release.major, release.minor + 1, 0),
         Bump::Patch => Version::new(release.major, release.minor, release.patch + 1),
+    }
+}
+
+/// The version as Python writes it: `1.0.0-beta.2` is `1.0.0b2`.
+#[must_use]
+pub fn python(version: &Version) -> String {
+    let release = format!("{}.{}.{}", version.major, version.minor, version.patch);
+    if version.pre.is_empty() {
+        return release;
+    }
+    let (channel, number) = version.pre.as_str().split_once('.').unwrap_or((version.pre.as_str(), "0"));
+    match channel {
+        "alpha" | "a" => format!("{release}a{number}"),
+        "beta" | "b" => format!("{release}b{number}"),
+        "rc" | "next" => format!("{release}rc{number}"),
+        // Python has three channels, and a development release is what sorts before all of them.
+        _ => format!("{release}.dev{number}"),
     }
 }
 

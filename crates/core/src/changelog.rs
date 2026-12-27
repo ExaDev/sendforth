@@ -1,0 +1,75 @@
+//! The changelog file, to which each release adds a section.
+
+use crate::config::Changelog;
+use crate::notes;
+use crate::plan::Plan;
+use crate::unit::Unit;
+
+/// The day a time falls on in UTC, as `2026-01-31`.
+#[must_use]
+pub fn date(seconds: i64) -> String {
+    // Days are counted from 0000-03-01, so that a leap day is the last of its year. The method is Howard Hinnant's `civil_from_days`.
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The changelog `existing` with the section of `unit` above the older ones. A changelog that already has the version is returned as it is.
+#[must_use]
+pub fn add(settings: &Changelog, plan: &Plan, unit: &Unit<'_>, existing: Option<&str>) -> String {
+    let existing = existing.unwrap_or_default();
+    let version = unit.version.to_string();
+    let heading = |line: &str| {
+        line.starts_with("## ")
+            && line
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+                .any(|word| word.trim_start_matches('v') == version)
+    };
+    if existing.lines().any(heading) {
+        return existing.to_owned();
+    }
+    let mut document = notes::document_with(plan, unit, settings.sections.as_deref().unwrap_or(&plan.config.notes.sections));
+    let title = match document.compare.take() {
+        Some(compare) => format!("## [{version}]({compare}) ({})", date(plan.time)),
+        None => format!("## {version} ({})", date(plan.time)),
+    };
+    document.preamble = None;
+    let body = document.markdown(3);
+    let section = if body.is_empty() { format!("{title}\n") } else { format!("{title}\n\n{body}") };
+    let start = existing.lines().scan(0, |at, line| {
+        let start = *at;
+        *at += line.len() + 1;
+        Some((start, line))
+    });
+    let first = start.into_iter().find(|(_, line)| line.starts_with("## ")).map(|(at, _)| at);
+    match first.and_then(|at| existing.split_at_checked(at)) {
+        Some((head, older)) => format!("{head}{section}\n{older}"),
+        None if existing.trim().is_empty() => format!("{}\n\n{section}", settings.title),
+        None => format!("{}\n\n{section}", existing.trim_end()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::date;
+
+    #[test]
+    fn a_time_falls_on_a_day() {
+        for (seconds, day) in [
+            (0, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (1_798_329_600, "2026-12-27"),
+            (1_798_761_599, "2026-12-31"),
+            (-1, "1969-12-31"),
+        ] {
+            assert_eq!(date(seconds), day);
+        }
+    }
+}

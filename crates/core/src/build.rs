@@ -1,0 +1,216 @@
+//! What the builds of a plan are and what their files are called.
+
+use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, LinuxFormat};
+use crate::pattern::UnknownPlaceholder;
+use crate::plan::{Plan, Release};
+use crate::target::{Os, Target, UnknownTarget};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// One build for one platform, which one CI job runs.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Job {
+    /// The build's name in the configuration.
+    pub build: String,
+    /// The Rust target triple.
+    pub target: String,
+    /// The label of the CI runner.
+    pub runner: String,
+}
+
+/// Why a build cannot be planned.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    /// A target is not known.
+    #[error("build.{build}: {source}")]
+    Target {
+        /// The build.
+        build: String,
+        /// The reason.
+        source: UnknownTarget,
+    },
+    /// A name holds an unknown placeholder.
+    #[error("build.{build}: {source}")]
+    Name {
+        /// The build.
+        build: String,
+        /// The reason.
+        source: UnknownPlaceholder,
+    },
+    /// Nothing says which package a build belongs to.
+    #[error("build.{build} belongs to no package: set its `package` to one of {packages}")]
+    Package {
+        /// The build.
+        build: String,
+        /// The packages there are.
+        packages: String,
+    },
+    /// The configuration has no build of this name.
+    #[error("there is no build named `{0}`")]
+    Unknown(String),
+}
+
+/// The id of the package that `name` builds, out of the packages `ids` by id and name.
+///
+/// # Errors
+///
+/// Fails when the build names no package and none has its name, unless there is only one.
+pub fn package_of(name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<String, BuildError> {
+    let wanted = build.package.as_deref().unwrap_or(name);
+    let found = ids.iter().find(|(id, _)| *id == wanted).or_else(|| ids.iter().find(|(_, known)| *known == wanted));
+    match (found, ids) {
+        (Some((id, _)), _) => Ok((*id).to_owned()),
+        (None, [(id, _)]) if build.package.is_none() => Ok((*id).to_owned()),
+        _ => Err(BuildError::Package { build: name.to_owned(), packages: ids.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ") }),
+    }
+}
+
+/// The jobs that build what `releases` need.
+///
+/// # Errors
+///
+/// Fails when a build has an unknown target or belongs to no package.
+pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release]) -> Result<Vec<Job>, BuildError> {
+    let mut jobs = Vec::new();
+    for (name, build) in &config.build {
+        let package = package_of(name, build, ids)?;
+        for entry in &build.targets {
+            let target = Target::parse(entry.triple()).map_err(|source| BuildError::Target { build: name.clone(), source })?;
+            let runner = match entry {
+                crate::config::BuildTarget::Detailed(detailed) => detailed.runner.clone(),
+                crate::config::BuildTarget::Triple(_) => None,
+            };
+            if releases.iter().any(|release| release.package.id == package) {
+                jobs.push(Job {
+                    build: name.clone(),
+                    target: target.triple.clone(),
+                    runner: runner.unwrap_or_else(|| target.runner().to_owned()),
+                });
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+/// One job with everything that decides its files.
+#[derive(Clone, Debug)]
+pub struct Prepared<'a> {
+    /// The build's name.
+    pub name: &'a str,
+    /// Its settings.
+    pub build: &'a Build,
+    /// The release it belongs to.
+    pub release: &'a Release,
+    /// The platform.
+    pub target: Target,
+    /// The archive's name without its extension, which is also the directory in it.
+    pub stem: String,
+    checksums: Checksums,
+}
+
+impl<'a> Prepared<'a> {
+    /// Finds the build `name` for `triple` in a plan.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the plan has no such build, or a name in it cannot be written.
+    pub fn new(plan: &'a Plan, name: &str, triple: &str) -> Result<Self, BuildError> {
+        let unknown = || BuildError::Unknown(name.to_owned());
+        let (name, build) = plan.config.build.get_key_value(name).ok_or_else(unknown)?;
+        let ids: Vec<(&str, &str)> = plan.packages().collect();
+        let package = package_of(name, build, &ids)?;
+        let release = plan.releases.iter().find(|release| release.package.id == package).ok_or_else(unknown)?;
+        let target = Target::parse(triple).map_err(|source| BuildError::Target { build: name.clone(), source })?;
+        let mut prepared = Self { name, build, release, target, stem: String::new(), checksums: plan.config.release.checksums };
+        prepared.stem = prepared.render(&build.archive.name)?;
+        Ok(prepared)
+    }
+
+    /// Fills a name's placeholders with this job's values.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name holds an unknown placeholder.
+    pub fn render(&self, pattern: &crate::pattern::Pattern) -> Result<String, BuildError> {
+        self.render_as(self.name, pattern)
+    }
+
+    fn render_as(&self, name: &str, pattern: &crate::pattern::Pattern) -> Result<String, BuildError> {
+        let version = self.release.version.to_string();
+        let values = [
+            ("name", name),
+            ("version", version.as_str()),
+            ("target", self.target.triple.as_str()),
+            ("os", self.target.os_name()),
+            ("arch", self.target.arch_name()),
+        ];
+        pattern.render(&values).map_err(|source| BuildError::Name { build: self.name.to_owned(), source })
+    }
+
+    /// The programs it makes, without their extension.
+    #[must_use]
+    pub fn programs(&self) -> Vec<&str> {
+        if self.build.binaries.is_empty() { vec![self.name] } else { self.build.binaries.iter().map(String::as_str).collect() }
+    }
+
+    /// The archive's format.
+    #[must_use]
+    pub fn format(&self) -> ArchiveFormat {
+        self.build.archive.format.unwrap_or(if self.target.os == Os::Windows { ArchiveFormat::Zip } else { ArchiveFormat::TarGz })
+    }
+
+    /// The archive's file name, or `None` when the build makes no archive.
+    #[must_use]
+    pub fn archive(&self) -> Option<String> {
+        if !matches!(self.build.kind, BuildKind::Cargo | BuildKind::Go) {
+            return None;
+        }
+        match self.format() {
+            ArchiveFormat::TarGz => Some(format!("{}.tar.gz", self.stem)),
+            ArchiveFormat::Zip => Some(format!("{}.zip", self.stem)),
+            ArchiveFormat::None => None,
+        }
+    }
+
+    /// The file name of a program that is an asset of its own.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the archive's name, which this is made from, holds an unknown placeholder.
+    pub fn bare(&self, program: &str) -> Result<String, BuildError> {
+        Ok(self.target.program(&self.render_as(program, &self.build.archive.name)?))
+    }
+
+    /// The Linux packages it makes, by format and file name.
+    #[must_use]
+    pub fn linux_packages(&self) -> Vec<(LinuxFormat, String)> {
+        let Some(settings) = self.build.linux.as_ref().filter(|_| self.target.os == Os::Linux) else { return Vec::new() };
+        let name = settings.name.as_deref().unwrap_or(self.name);
+        let (version, arch, machine) = (&self.release.version, self.target.arch_name(), self.target.machine());
+        let file = |format| match format {
+            LinuxFormat::Deb => format!("{name}_{version}_{arch}.deb"),
+            LinuxFormat::Rpm => format!("{name}-{version}-1.{machine}.rpm"),
+            LinuxFormat::Apk => format!("{name}_{version}_{machine}.apk"),
+        };
+        settings.formats.iter().map(|format| (*format, file(*format))).collect()
+    }
+
+    /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel or of a build made by commands.
+    #[must_use]
+    pub fn assets(&self) -> Vec<String> {
+        if !matches!(self.build.kind, BuildKind::Cargo | BuildKind::Go) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = match self.archive() {
+            Some(archive) => vec![archive],
+            None => self.programs().into_iter().filter_map(|program| self.bare(program).ok()).collect(),
+        };
+        names.extend(self.linux_packages().into_iter().map(|(_, name)| name));
+        if self.checksums != Checksums::One {
+            let sums: Vec<String> = names.iter().map(|name| format!("{name}.sha256")).collect();
+            names.extend(sums);
+        }
+        names
+    }
+}
