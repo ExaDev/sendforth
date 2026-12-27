@@ -1,5 +1,8 @@
 /target/
+/dist/
+/plan.json
 !AGENTS.md
 !CLAUDE.md
 !**/AGENTS.md
 !**/CLAUDE.md
+/crates/*/dist/

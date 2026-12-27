@@ -1,0 +1,41 @@
+#:schema https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json
+
+# The tag leads to a commit of its own, which holds the action and the new versions. Neither is on `main`.
+[commit]
+mode = "detached"
+files = ["action.yml"]
+
+[hooks]
+prepared = ["cargo run --quiet --package packaging"]
+
+[build.sendforth]
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-musl",
+  "aarch64-pc-windows-msvc",
+  "x86_64-pc-windows-msvc",
+]
+
+[build.sendforth.archive]
+files = ["LICENSE", "README.md"]
+
+[build.sendforth.linux]
+formats = ["deb", "rpm", "apk"]
+maintainer = "ExaDev <noreply@github.com>"
+depends = ["git"]
+
+[release]
+moving_tags = ["major"]
+comment = true
+failure_issue = true
+
+[taps.formula.sendforth]
+depends_on = ["git"]
+
+[taps.formula.sendforth.test]
+run = ["sendforth", "--version"]
+output = "sendforth"
+
+[taps.scoop.sendforth]
