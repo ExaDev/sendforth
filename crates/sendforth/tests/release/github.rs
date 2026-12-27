@@ -1,0 +1,188 @@
+//! A server that answers as GitHub's API does, for one repository, and remembers what it was told.
+
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use std::sync::{Arc, Mutex};
+use tiny_http::{Method, Response, Server};
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub releases: Vec<Value>,
+    pub issues: Vec<Value>,
+    pub pulls: Vec<Value>,
+    /// The content of each asset, by id.
+    files: Vec<(u64, Vec<u8>)>,
+    /// Every request that changes something.
+    pub changes: Vec<String>,
+    next: u64,
+}
+
+pub struct GitHub {
+    pub url: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl GitHub {
+    pub fn start() -> Self {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let state = Arc::new(Mutex::new(State::default()));
+        let (shared, base) = (Arc::clone(&state), url.clone());
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = Vec::new();
+                request.as_reader().read_to_end(&mut body).unwrap();
+                let authorised =
+                    request.headers().iter().any(|header| header.field.equiv("authorization") && header.value == "Bearer t0ken");
+                let (status, answer) = if authorised {
+                    shared.lock().unwrap().answer(&base, request.method(), request.url(), &body)
+                } else {
+                    (401, json!({"message": "Bad credentials"}).to_string().into_bytes())
+                };
+                request.respond(Response::from_data(answer).with_status_code(status)).ok();
+            }
+        });
+        Self { url, state }
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// The release with this tag.
+    pub fn release(&self, tag: &str) -> Value {
+        self.state().releases.iter().find(|release| release["tag_name"] == tag).cloned().unwrap_or_else(|| panic!("no release {tag}"))
+    }
+
+    /// The names of a release's files, sorted.
+    pub fn assets(&self, tag: &str) -> Vec<String> {
+        let mut names: Vec<String> =
+            self.release(tag)["assets"].as_array().unwrap().iter().map(|asset| asset["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// The content of a release's file.
+    pub fn file(&self, tag: &str, name: &str) -> Vec<u8> {
+        let release = self.release(tag);
+        let asset = release["assets"].as_array().unwrap().iter().find(|asset| asset["name"] == name).unwrap().clone();
+        self.state().files.iter().find(|(id, _)| asset["id"] == *id).unwrap().1.clone()
+    }
+}
+
+impl State {
+    fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn answer(&mut self, base: &str, method: &Method, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        if *method != Method::Get {
+            self.changes.push(format!("{method} {url}"));
+        }
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        if let Some(id) = path.strip_prefix("/uploads/") {
+            return self.upload(id.parse().unwrap(), query.strip_prefix("name=").unwrap(), body);
+        }
+        let path = path.strip_prefix("/repos/o/demo").unwrap();
+        let parts: Vec<&str> = path.split('/').skip(1).collect();
+        let ok = |value: Value| (200, value.to_string().into_bytes());
+        let missing = (404, json!({"message": "Not Found"}).to_string().into_bytes());
+        match (method, parts.as_slice()) {
+            (Method::Get, []) => ok(json!({"permissions": {"push": true}})),
+            (Method::Get, ["releases"]) => ok(json!(self.releases)),
+            (Method::Get, ["releases", id]) => match self.releases.iter().find(|release| is(release, "id", id)) {
+                Some(release) => ok(release.clone()),
+                None => missing,
+            },
+            (Method::Post, ["releases"]) => {
+                let id = self.id();
+                let tag = sent["tag_name"].as_str().unwrap();
+                let mut release = json!({
+                    "id": id,
+                    "html_url": format!("https://github.com/o/demo/releases/tag/{tag}"),
+                    "upload_url": format!("{base}/uploads/{id}{{?name,label}}"),
+                    "assets": [],
+                });
+                merge(&mut release, &sent);
+                self.releases.insert(0, release.clone());
+                ok(release)
+            }
+            (Method::Patch, ["releases", id]) => {
+                let release = self.releases.iter_mut().find(|release| is(release, "id", id)).unwrap();
+                merge(release, &sent);
+                ok(release.clone())
+            }
+            (Method::Delete, ["releases", "assets", id]) => {
+                for release in &mut self.releases {
+                    release["assets"].as_array_mut().unwrap().retain(|asset| !is(asset, "id", id));
+                }
+                (204, Vec::new())
+            }
+            (Method::Get, ["issues"]) => ok(json!(self.issues.iter().filter(|issue| issue["state"] == "open").collect::<Vec<_>>())),
+            (Method::Post, ["issues"]) => {
+                let number = 100 + self.id();
+                let mut issue = json!({"number": number, "html_url": format!("https://github.com/o/demo/issues/{number}"), "state": "open", "comments": [], "labels": []});
+                merge(&mut issue, &sent);
+                self.issues.push(issue.clone());
+                ok(issue)
+            }
+            (_, ["issues", number, rest @ ..]) => {
+                let Some(issue) = self.issues.iter_mut().find(|issue| is(issue, "number", number)) else { return missing };
+                match (method, rest) {
+                    (Method::Get, ["comments"]) => ok(issue["comments"].clone()),
+                    (Method::Post, ["comments"]) => {
+                        issue["comments"].as_array_mut().unwrap().push(sent.clone());
+                        ok(sent)
+                    }
+                    (Method::Post, ["labels"]) => {
+                        issue["labels"].as_array_mut().unwrap().extend(sent["labels"].as_array().unwrap().iter().cloned());
+                        ok(json!([]))
+                    }
+                    (Method::Get, []) => ok(issue.clone()),
+                    (Method::Patch, []) => {
+                        merge(issue, &sent);
+                        ok(issue.clone())
+                    }
+                    _ => panic!("{method} {url}"),
+                }
+            }
+            (Method::Get, ["pulls"]) => ok(json!(self.pulls)),
+            (Method::Post, ["pulls"]) => {
+                let number = 200 + self.id();
+                let mut pull = json!({"number": number, "html_url": format!("https://github.com/o/demo/pull/{number}")});
+                merge(&mut pull, &sent);
+                self.pulls.push(pull.clone());
+                ok(pull)
+            }
+            (Method::Patch, ["pulls", number]) => {
+                let pull = self.pulls.iter_mut().find(|pull| is(pull, "number", number)).unwrap();
+                merge(pull, &sent);
+                ok(pull.clone())
+            }
+            _ => panic!("{method} {url}"),
+        }
+    }
+
+    fn upload(&mut self, release: u64, name: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let id = self.id();
+        let digest: String = Sha256::digest(body).iter().map(|byte| format!("{byte:02x}")).collect();
+        let asset = json!({"id": id, "name": name, "size": body.len(), "state": "uploaded", "digest": format!("sha256:{digest}")});
+        let release = self.releases.iter_mut().find(|found| found["id"] == release).unwrap();
+        release["assets"].as_array_mut().unwrap().push(asset.clone());
+        self.files.push((id, body.to_vec()));
+        (201, asset.to_string().into_bytes())
+    }
+}
+
+/// Puts the fields of `change` into `target`.
+fn merge(target: &mut Value, change: &Value) {
+    let target = target.as_object_mut().unwrap();
+    target.extend(change.as_object().unwrap().clone());
+}
+
+/// Whether `field` of `value` is the number that a part of the address gives.
+fn is(value: &Value, field: &str, part: &str) -> bool {
+    value[field].as_u64() == part.parse().ok()
+}

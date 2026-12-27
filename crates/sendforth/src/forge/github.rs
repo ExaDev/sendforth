@@ -1,0 +1,334 @@
+//! GitHub, and GitHub Enterprise.
+
+use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Published};
+use crate::digest;
+use crate::http::{self, Http, check_private, is_refused};
+use anyhow::{Context as _, Result, anyhow, bail};
+use reqwest::{Method, StatusCode};
+use sendforth_core::tap::Asset;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fs::File;
+use std::path::Path;
+
+/// The number of entries GitHub puts on a page at most.
+const PAGE: usize = 100;
+
+/// A repository on GitHub.
+#[derive(Clone, Debug)]
+pub struct GitHub {
+    http: Http,
+    /// The address of the repository in the API.
+    api: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Release {
+    id: u64,
+    tag_name: String,
+    draft: bool,
+    html_url: String,
+    body: Option<String>,
+    upload_url: String,
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAsset {
+    id: u64,
+    name: String,
+    size: u64,
+    state: String,
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Issue {
+    number: u64,
+    html_url: String,
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Runs {
+    workflow_runs: Vec<Run>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Run {
+    id: u64,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunJobs {
+    jobs: Vec<RunJob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunJob {
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    html_url: Option<String>,
+}
+
+impl GitHub {
+    /// The repository at `url`, with the credential in `GITHUB_TOKEN` or `GH_TOKEN`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the address is not one of a repository.
+    pub fn open(url: &str) -> Result<Self> {
+        let address = url.strip_prefix("https://").context("a GitHub address starts with https://")?;
+        let (host, repository) = address.split_once('/').with_context(|| format!("`{url}` names no repository"))?;
+        // The token goes only to a host that the environment vouches for. The remote's address is not enough: anyone can write one.
+        let server = std::env::var("GITHUB_SERVER_URL").unwrap_or_else(|_| "https://github.com".to_owned());
+        if host != "github.com" && server != format!("https://{host}") {
+            bail!("{host} is not a GitHub server this environment names; for GitHub Enterprise, set GITHUB_SERVER_URL to https://{host}");
+        }
+        let base = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| match host {
+            "github.com" => "https://api.github.com".to_owned(),
+            host => format!("https://{host}/api/v3"),
+        });
+        check_private(&base)?;
+        let token = ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()));
+        Ok(Self { http: Http::new(token.map(|token| format!("Bearer {token}")))?, api: format!("{base}/repos/{repository}") })
+    }
+
+    /// Every entry of a listing.
+    fn list<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        let mut entries = Vec::new();
+        let joint = if path.contains('?') { '&' } else { '?' };
+        for page in 1.. {
+            let url = format!("{}/{path}{joint}per_page={PAGE}&page={page}", self.api);
+            let more: Vec<T> = self.http.get(&url)?.with_context(|| format!("{url} does not exist, or the token cannot see it"))?;
+            let last = more.len() < PAGE;
+            entries.extend(more);
+            if last {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn body(content: &Content, draft: bool) -> Value {
+        json!({
+            "tag_name": content.tag,
+            "name": content.title,
+            "body": content.body,
+            "draft": draft,
+            "prerelease": content.prerelease,
+            // GitHub refuses the word for a draft or a prerelease.
+            "make_latest": if content.latest && !draft && !content.prerelease { "true" } else { "false" },
+        })
+    }
+
+    fn published(&self, release: Release) -> Result<Published> {
+        // The upload address is a template that ends with the names of its parameters.
+        let upload = release.upload_url.split('{').next().unwrap_or_default();
+        let page = release.html_url.split("/releases/").next().unwrap_or_default().to_owned();
+        check_private(upload)?;
+        let assets = release
+            .assets
+            .into_iter()
+            .map(|asset| Attached {
+                id: asset.id,
+                size: asset.size,
+                complete: asset.state == "uploaded",
+                asset: Asset {
+                    url: format!("{page}/releases/download/{}/{}", release.tag_name, asset.name),
+                    sha256: asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:")).unwrap_or_default().to_owned(),
+                    name: asset.name,
+                },
+            })
+            .collect();
+        Ok(Published { id: release.id, draft: release.draft, url: release.html_url, body: release.body.unwrap_or_default(), assets })
+    }
+
+    /// Fills in the digests that GitHub did not give, which it leaves out for files from before it kept them.
+    fn with_digests(&self, mut release: Published) -> Result<Published> {
+        for attached in release.assets.iter_mut().filter(|attached| attached.complete && attached.asset.sha256.is_empty()) {
+            let url = format!("{}/releases/assets/{}", self.api, attached.id);
+            let response = self.http.send(&Method::GET, &url, &|request| Ok(request.header("accept", "application/octet-stream")))?;
+            attached.asset.sha256 = digest::of(response)?;
+        }
+        Ok(release)
+    }
+
+    fn open_issues(&self, title: &str) -> Result<Vec<Issue>> {
+        let issues: Vec<Issue> = self.list("issues?state=open&creator=app%2Fgithub-actions")?;
+        let own: Vec<Issue> = issues.into_iter().filter(|issue| issue.title == title).collect();
+        if own.is_empty() {
+            // Opened with a person's token instead of the workflow's.
+            return Ok(self.list::<Issue>("issues?state=open")?.into_iter().filter(|issue| issue.title == title).collect());
+        }
+        Ok(own)
+    }
+}
+
+impl Forge for GitHub {
+    fn check_access(&self) -> Result<()> {
+        if !self.http.is_authorised() {
+            bail!(
+                "no token for GitHub; set GITHUB_TOKEN, in a workflow to `${{{{ github.token }}}}` with the permission `contents: write`"
+            );
+        }
+        let repository: Value = self.http.get(&self.api)?.context("the repository does not exist, or the token cannot see it")?;
+        // A workflow's token reports no permissions of its own, so only a definite refusal is one.
+        if repository.pointer("/permissions/push") == Some(&Value::Bool(false)) && std::env::var_os("GITHUB_ACTIONS").is_none() {
+            bail!("the GitHub token can read the repository and not write to it");
+        }
+        Ok(())
+    }
+
+    fn find(&self, tag: &str) -> Result<Option<Published>> {
+        // The address by tag leaves drafts out.
+        let release = self.list::<Release>("releases")?.into_iter().find(|release| release.tag_name == tag);
+        release.map(|release| self.published(release).and_then(|release| self.with_digests(release))).transpose()
+    }
+
+    fn create(&self, content: &Content, draft: bool) -> Result<Published> {
+        let url = format!("{}/releases", self.api);
+        self.published(self.http.json(&Method::POST, &url, &Self::body(content, draft))?)
+    }
+
+    fn update(&self, id: u64, content: &Content, draft: bool) -> Result<Published> {
+        let url = format!("{}/releases/{id}", self.api);
+        self.published(self.http.json(&Method::PATCH, &url, &Self::body(content, draft))?)
+    }
+
+    fn attach(&self, release: &Published, file: &Path) -> Result<Attached> {
+        let name = file.file_name().and_then(|name| name.to_str()).with_context(|| format!("{} has no usable name", file.display()))?;
+        let size = file.metadata().with_context(|| format!("{} cannot be read", file.display()))?.len();
+        let details: Release = self.http.get(&format!("{}/releases/{}", self.api, release.id))?.context("the release is gone")?;
+        let upload = details.upload_url.split('{').next().unwrap_or_default().to_owned();
+        check_private(&upload)?;
+        let mut url = reqwest::Url::parse(&upload).context("GitHub gave an upload address that is not one")?;
+        url.query_pairs_mut().append_pair("name", name);
+        let response = self.http.send(&Method::POST, url.as_str(), &|request| {
+            let body = reqwest::blocking::Body::sized(File::open(file)?, size);
+            Ok(request.header("content-type", media_type(name)).body(body))
+        })?;
+        let asset: ReleaseAsset = http::read(response)?;
+        // GitHub writes some characters of a name as dots, and every reference to the file would then be wrong.
+        if asset.name != name {
+            self.detach(asset.id)?;
+            bail!("GitHub stores `{name}` as `{}`; give the file a name of letters, digits, `.`, `-` and `_`", asset.name);
+        }
+        let sha256 = digest::of(File::open(file)?)?;
+        if let Some(stored) = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
+            && stored != sha256
+        {
+            self.detach(asset.id)?;
+            bail!("`{name}` arrived at GitHub changed; run the step again");
+        }
+        let url =
+            format!("{}/releases/download/{}/{name}", details.html_url.split("/releases/").next().unwrap_or_default(), details.tag_name);
+        Ok(Attached { id: asset.id, size: asset.size, complete: true, asset: Asset { name: name.to_owned(), url, sha256 } })
+    }
+
+    fn detach(&self, asset: u64) -> Result<()> {
+        self.http.tell(&Method::DELETE, &format!("{}/releases/assets/{asset}", self.api), None)
+    }
+
+    fn propose(&self, proposal: &Proposal) -> Result<String> {
+        let owner = self.api.rsplit('/').nth(1).unwrap_or_default();
+        let open: Vec<Issue> = self.list(&format!("pulls?state=open&head={owner}:{}&base={}", proposal.head, proposal.base))?;
+        let text = json!({ "title": proposal.title, "body": proposal.body });
+        let pull: Issue = match open.first() {
+            Some(pull) => self.http.json(&Method::PATCH, &format!("{}/pulls/{}", self.api, pull.number), &text)?,
+            None => {
+                let new = json!({ "title": proposal.title, "body": proposal.body, "head": proposal.head, "base": proposal.base });
+                self.http.json(&Method::POST, &format!("{}/pulls", self.api), &new)?
+            }
+        };
+        self.label(pull.number, &proposal.labels)?;
+        Ok(pull.html_url)
+    }
+
+    fn comment(&self, issue: u64, text: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Comment {
+            body: Option<String>,
+        }
+        let there: Vec<Comment> = match self.list(&format!("issues/{issue}/comments")) {
+            Ok(comments) => comments,
+            // A commit can mention a number that is no issue here.
+            Err(_) if self.http.get::<Value>(&format!("{}/issues/{issue}", self.api))?.is_none() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if there.iter().any(|comment| comment.body.as_deref() == Some(text)) {
+            return Ok(());
+        }
+        match self.http.tell(&Method::POST, &format!("{}/issues/{issue}/comments", self.api), Some(&json!({ "body": text }))) {
+            // A locked conversation takes no comment, and that is its owner's choice.
+            Err(error) if is_refused(&error, StatusCode::FORBIDDEN) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn label(&self, issue: u64, labels: &[String]) -> Result<()> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let result = self.http.tell(&Method::POST, &format!("{}/issues/{issue}/labels", self.api), Some(&json!({ "labels": labels })));
+        match result {
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn report(&self, title: &str, text: &str) -> Result<String> {
+        if let Some(issue) = self.open_issues(title)?.into_iter().next() {
+            self.comment(issue.number, text)?;
+            return Ok(issue.html_url);
+        }
+        let issue: Issue = self
+            .http
+            .json(&Method::POST, &format!("{}/issues", self.api), &json!({ "title": title, "body": text }))
+            .map_err(|error| anyhow!("{error:#}; a workflow needs the permission `issues: write` to open one"))?;
+        Ok(issue.html_url)
+    }
+
+    fn resolve(&self, title: &str, text: &str) -> Result<()> {
+        for issue in self.open_issues(title)? {
+            self.comment(issue.number, text)?;
+            self.http.tell(&Method::PATCH, &format!("{}/issues/{}", self.api, issue.number), Some(&json!({ "state": "closed" })))?;
+        }
+        Ok(())
+    }
+
+    fn jobs(&self, commit: &str) -> Result<Vec<CiJob>> {
+        let runs: Option<Runs> = self.http.get(&format!("{}/actions/runs?head_sha={commit}&per_page={PAGE}", self.api))?;
+        let mut found = Vec::new();
+        for run in runs.context("the repository does not exist, or the token cannot see it")?.workflow_runs {
+            let jobs: Option<RunJobs> = self.http.get(&format!("{}/actions/runs/{}/jobs?per_page={PAGE}", self.api, run.id))?;
+            let workflow = run.name.unwrap_or_default();
+            found.extend(jobs.into_iter().flat_map(|jobs| jobs.jobs).map(|job| CiJob {
+                workflow: workflow.clone(),
+                name: job.name,
+                state: match (job.status.as_str(), job.conclusion.as_deref()) {
+                    ("completed", Some("success")) => CiState::Passed,
+                    ("completed", Some("skipped" | "neutral")) => CiState::Skipped,
+                    ("completed", _) => CiState::Failed,
+                    ("in_progress", _) => CiState::Running,
+                    _ => CiState::Waiting,
+                },
+                url: job.html_url.unwrap_or_default(),
+            }));
+        }
+        Ok(found)
+    }
+}
+
+/// The media type of an asset, by its extension.
+fn media_type(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("gz" | "tgz") => "application/gzip",
+        Some("zip" | "whl") => "application/zip",
+        Some("json") => "application/json",
+        Some("sha256" | "txt" | "SHA256SUMS") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}

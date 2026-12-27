@@ -1,0 +1,581 @@
+//! Runs git and reads a repository out of it.
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use base64::Engine as _;
+use sendforth_core::commit::{Change, Commit};
+use sendforth_core::config::{CommitMode, Config};
+use sendforth_core::history::{Node, Tag};
+use sendforth_core::plan::{self, Repository};
+use sendforth_core::{filter, manifest};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The object id git writes for a side of a change that does not exist.
+const ABSENT: &str = "0000000000000000000000000000000000000000";
+
+/// A repository on disk.
+#[derive(Clone, Debug)]
+pub struct Git {
+    directory: PathBuf,
+    /// Settings that git gets through its environment, because other users of the machine can read a command's arguments.
+    settings: Vec<(String, String)>,
+}
+
+impl Git {
+    /// The repository that holds `directory`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git is not installed or the directory is not in a repository.
+    pub fn open(directory: &Path) -> Result<Self> {
+        let git = Self { directory: directory.to_owned(), settings: Vec::new() };
+        // A bare repository has no top level, and is read all the same.
+        let root = if git.text(["rev-parse", "--is-bare-repository"])? == "true" {
+            directory.to_owned()
+        } else {
+            PathBuf::from(git.text(["rev-parse", "--show-toplevel"])?)
+        };
+        Ok(Self { directory: root, settings: Vec::new() })
+    }
+
+    /// The bare repository that is, or is about to be, `directory`.
+    #[must_use]
+    pub(crate) fn bare(directory: &Path) -> Self {
+        Self { directory: directory.to_owned(), settings: Vec::new() }
+    }
+
+    /// The same repository, with a token for what it does at `host`, an address such as `https://github.com`.
+    #[must_use]
+    pub(crate) fn with_token(mut self, host: &str, token: &str) -> Self {
+        let credential = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        self.settings.push((format!("http.{host}/.extraheader"), format!("authorization: basic {credential}")));
+        self
+    }
+
+    /// The repository's root.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// A git command in this repository, whose output does not depend on the user's settings or language.
+    pub fn command<I: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = I>) -> Command {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.directory).args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "log.showRoot=true",
+        ]);
+        if !self.settings.is_empty() {
+            command.env("GIT_CONFIG_COUNT", self.settings.len().to_string());
+        }
+        for (index, (name, value)) in self.settings.iter().enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{index}"), name).env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        command.args(arguments).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+        command
+    }
+
+    /// Runs git with `input` and returns what it prints.
+    ///
+    /// # Errors
+    ///
+    /// Fails with git's own message when git fails.
+    pub fn run<I: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = I>, input: &[u8]) -> Result<Vec<u8>> {
+        run(self.command(arguments), input)
+    }
+
+    /// Runs git and returns its output as text, without the final newline.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails or prints something that is not UTF-8.
+    pub fn text<I: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = I>) -> Result<String> {
+        let output = String::from_utf8(self.run(arguments, &[])?).context("git printed text that is not UTF-8")?;
+        Ok(output.trim_end_matches(['\n', '\r']).to_owned())
+    }
+
+    /// Reads everything a plan needs from `revision`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the clone is shallow, when git fails, or when the packages cannot be determined.
+    pub fn repository(&self, revision: &str, config: &Config, surroundings: &Surroundings) -> Result<Repository> {
+        ensure!(
+            self.text(["rev-parse", "--is-shallow-repository"])? == "false",
+            "this clone is shallow, so its history and tags are incomplete; run `git fetch --unshallow --tags`, or set `fetch-depth: 0` for actions/checkout"
+        );
+        let head = self.text(["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")])?;
+        let url = self.address();
+        let name = url.as_deref().and_then(|url| url.rsplit('/').next()).map(str::to_owned);
+        let name = name
+            .or_else(|| self.directory.file_stem().map(|name| name.to_string_lossy().into_owned()))
+            .context("the repository has no name")?;
+        let graph = self.graph(&head)?;
+        let mut tags = self.tags()?;
+        if config.commit.mode == CommitMode::Detached {
+            self.attach(&mut tags, &graph, &head);
+        }
+        let files = self.files(&head)?;
+        let needed = plan::unreleased(config, &name, &head, &graph, &tags, &files)?;
+        let commits = self.commits(&needed)?;
+        let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
+        Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files })
+    }
+
+    /// The web address of the remote `origin`, or `None` when it has none.
+    #[must_use]
+    pub fn address(&self) -> Option<String> {
+        // The first form has the user's `insteadOf` rules applied, which can lead to a path on this machine.
+        let remotes = [&["remote", "get-url", "origin"][..], &["config", "--get", "remote.origin.url"]];
+        remotes.into_iter().find_map(|command| web_address(&self.text(command).ok()?))
+    }
+
+    /// Every commit reachable from `head`, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn graph(&self, head: &str) -> Result<Vec<Node>> {
+        let listing = self.text(["rev-list", "--parents", head])?;
+        let node = |line: &str| {
+            let mut ids = line.split(' ').map(str::to_owned);
+            Some(Node { id: ids.next()?, parents: ids.collect() })
+        };
+        Ok(listing.lines().filter_map(node).collect())
+    }
+
+    /// Every tag that leads to a commit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn tags(&self) -> Result<Vec<Tag>> {
+        let listing = self.text([
+            "for-each-ref",
+            "refs/tags",
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname:strip=2)",
+        ])?;
+        let tag = |line: &str| {
+            let fields: Vec<&str> = line.splitn(5, ' ').collect();
+            match fields.as_slice() {
+                ["commit", id, _, _, name] | ["tag", _, "commit", id, name] => {
+                    Some(Tag { name: (*name).to_owned(), commit: (*id).to_owned() })
+                }
+                _ => None,
+            }
+        };
+        Ok(listing.lines().filter_map(tag).collect())
+    }
+
+    /// Moves each tag that is on a release commit beside the branch to the commit of the branch that the release was made from.
+    fn attach(&self, tags: &mut [Tag], graph: &[Node], head: &str) {
+        let known: BTreeSet<&str> = graph.iter().map(|node| node.id.as_str()).collect();
+        for tag in tags.iter_mut().filter(|tag| !known.contains(tag.commit.as_str())) {
+            // A tag of an unrelated history has no such commit, and stays where it is.
+            if let Ok(base) = self.text(["merge-base", &tag.commit, head]) {
+                tag.commit = base;
+            }
+        }
+    }
+
+    /// The files at `revision`, with the text of those that package discovery reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn files(&self, revision: &str) -> Result<BTreeMap<String, Option<String>>> {
+        let listing = self.run(["ls-tree", "-r", "-z", revision], &[])?;
+        let mut files = BTreeMap::new();
+        let mut wanted = BTreeMap::new();
+        for entry in listing.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+            let entry = String::from_utf8_lossy(entry);
+            let (description, path) = entry.split_once('\t').context("git printed a tree entry without a path")?;
+            let fields: Vec<&str> = description.split(' ').collect();
+            // A symbolic link or a submodule is a path, but its object is not the file's text.
+            if let ["100644" | "100755", _, id] = fields.as_slice()
+                && manifest::is_read(path)
+            {
+                wanted.insert(path.to_owned(), (*id).to_owned());
+            }
+            files.insert(path.to_owned(), None);
+        }
+        let texts = self.blobs(wanted.values().cloned().collect())?;
+        for (path, id) in wanted {
+            files.insert(path, texts.get(&id).cloned());
+        }
+        Ok(files)
+    }
+
+    /// The details of these commits.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn commits(&self, ids: &[String]) -> Result<Vec<Commit>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let arguments = [
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--no-renames",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "--diff-merges=first-parent",
+            "--format=%H%x00%P%x00%an%x00%ct%x00%B%x00",
+        ];
+        let output = self.run(arguments, ids.join("\n").as_bytes())?;
+        let mut fields = output.split(|byte| *byte == 0).map(String::from_utf8_lossy).peekable();
+        let mut commits = Vec::with_capacity(ids.len());
+        let mut sides: Vec<(usize, usize, String, String)> = Vec::new();
+        while let Some(id) = fields.next() {
+            let id = id.trim_start_matches('\n');
+            if id.is_empty() {
+                continue;
+            }
+            let mut field =
+                || fields.next().map(|field| field.into_owned()).with_context(|| format!("git printed an incomplete record for {id}"));
+            let (parents, author, time, message) = (field()?, field()?, field()?, field()?);
+            let mut changes = Vec::new();
+            while fields.peek().is_some_and(|next| next.is_empty()) {
+                fields.next();
+            }
+            while let Some(change) = fields.next_if(|next| next.trim_start_matches('\n').starts_with(':')) {
+                let path = fields.next().context("git printed a change without a path")?.into_owned();
+                if filter::is_judged_by_content(&path)
+                    && let [_, _, before, after, _] = change.split(' ').collect::<Vec<_>>().as_slice()
+                {
+                    sides.push((commits.len(), changes.len(), (*before).to_owned(), (*after).to_owned()));
+                }
+                changes.push(Change { path, before: None, after: None });
+            }
+            commits.push(Commit {
+                id: id.to_owned(),
+                parents: parents.split(' ').filter(|parent| !parent.is_empty()).map(str::to_owned).collect(),
+                message,
+                author,
+                time: time.parse().with_context(|| format!("commit {id} has no date"))?,
+                changes,
+            });
+        }
+        let wanted: BTreeSet<String> =
+            sides.iter().flat_map(|(_, _, before, after)| [before.clone(), after.clone()]).filter(|id| id != ABSENT).collect();
+        let texts = self.blobs(wanted)?;
+        for (commit, change, before, after) in sides {
+            if let Some(change) = commits.get_mut(commit).and_then(|commit| commit.changes.get_mut(change)) {
+                change.before = texts.get(&before).cloned();
+                change.after = texts.get(&after).cloned();
+            }
+        }
+        Ok(commits)
+    }
+
+    /// The commit a revision names, or `None` when it names none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn commit_of(&self, revision: &str) -> Option<String> {
+        self.text(["rev-parse", "--quiet", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")]).ok()
+    }
+
+    /// The commits that these references of the remote lead to. A reference that does not exist is left out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the remote cannot be reached.
+    pub fn remote(&self, remote: &str, references: &[String]) -> Result<BTreeMap<String, String>> {
+        // An annotated tag is listed twice, the second time with `^{}` and the commit.
+        let peeled = references.iter().map(|reference| format!("{reference}^{{}}"));
+        let arguments = ["ls-remote", remote].into_iter().map(str::to_owned).chain(references.iter().cloned()).chain(peeled);
+        let listing = self.text(arguments)?;
+        let mut found = BTreeMap::new();
+        for line in listing.lines() {
+            let Some((id, name)) = line.split_once('\t') else { continue };
+            match name.strip_suffix("^{}") {
+                Some(name) => {
+                    found.insert(name.to_owned(), id.to_owned());
+                }
+                None => {
+                    found.entry(name.to_owned()).or_insert_with(|| id.to_owned());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The tracked files that differ from `HEAD`, staged or not.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn changed(&self) -> Result<BTreeSet<String>> {
+        let listing = self.run(["diff", "--name-only", "-z", "HEAD"], &[])?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// Makes a commit on `parent` with the files of the working tree at `paths`, without touching the index or any branch, and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails, or when it has no author to commit as.
+    pub fn commit_files(&self, parent: &str, paths: &BTreeSet<String>, message: &str, author: &Author) -> Result<String> {
+        let contents = paths
+            .iter()
+            .map(|path| {
+                let full = self.directory.join(path);
+                Ok((path.clone(), full.exists().then(|| std::fs::read(&full)).transpose()?))
+            })
+            .collect::<Result<BTreeMap<String, Option<Vec<u8>>>>>()?;
+        self.commit_contents(parent, &contents, message, author)
+    }
+
+    /// Makes a commit on `parent` with these files, or without those that have no content, and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails, or when it has no author to commit as.
+    pub fn commit_contents(
+        &self,
+        parent: &str,
+        contents: &BTreeMap<String, Option<Vec<u8>>>,
+        message: &str,
+        author: &Author,
+    ) -> Result<String> {
+        let index = tempfile::tempdir()?;
+        let index = index.path().join("index");
+        let with_index = |arguments: &[&str], input: &[u8]| {
+            let mut command = self.command(arguments);
+            command.env("GIT_INDEX_FILE", &index);
+            run(command, input)
+        };
+        with_index(&["read-tree", parent], &[])?;
+        for (path, content) in contents {
+            let Some(content) = content else {
+                with_index(&["update-index", "--force-remove", "--", path], &[])?;
+                continue;
+            };
+            // `--path` applies the repository's own line-ending rules, as `git add` would.
+            let blob = String::from_utf8(self.run(["hash-object", "-w", "--stdin", "--path", path], content)?)?;
+            let existing = String::from_utf8(with_index(&["ls-files", "--stage", "--", path], &[])?)?;
+            let mode = existing.split(' ').next().filter(|mode| !mode.is_empty()).unwrap_or("100644");
+            with_index(&["update-index", "--add", "--cacheinfo", mode, blob.trim(), path], &[])?;
+        }
+        let tree = String::from_utf8(with_index(&["write-tree"], &[])?)?;
+        let mut command = self.command(["commit-tree", tree.trim(), "-p", parent, "-F", "-"]);
+        author.apply(&mut command);
+        Ok(String::from_utf8(run(command, message.as_bytes())?)?.trim().to_owned())
+    }
+
+    /// Makes an annotated tag, replacing a local one of the same name that was never pushed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails, or when it has no author to tag as.
+    pub fn tag(&self, name: &str, commit: &str, author: &Author) -> Result<()> {
+        let mut command = self.command(["tag", "--force", "--annotate", &format!("--message={name}"), "--", name, commit]);
+        author.apply(&mut command);
+        run(command, &[]).map(|_| ())
+    }
+
+    /// Pushes these updates to a remote so that all of them happen or none does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the remote refuses any of them.
+    pub fn push(&self, remote: &str, updates: &[String]) -> Result<()> {
+        let arguments = ["push", "--atomic", "--porcelain", remote].into_iter().map(str::to_owned).chain(updates.iter().cloned());
+        self.run(arguments, &[]).map(|_| ())
+    }
+
+    /// The text of these blobs, by id. A partial clone fetches the missing ones in one request.
+    fn blobs(&self, ids: BTreeSet<String>) -> Result<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let request = ids.iter().flat_map(|id| [id.as_str(), "\n"]).collect::<String>();
+        self.fetch_missing(&request)?;
+        let mut child = self
+            .command(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("git could not be started")?;
+        let mut input = child.stdin.take().context("git has no standard input")?;
+        let mut output = BufReader::new(child.stdout.take().context("git has no standard output")?);
+        let texts = std::thread::scope(|scope| {
+            // Written from another thread, because git blocks once the output that nobody reads fills the pipe.
+            let writer = scope.spawn(move || input.write_all(request.as_bytes()));
+            let mut texts = HashMap::new();
+            for id in &ids {
+                let mut header = String::new();
+                output.read_line(&mut header)?;
+                let size = header
+                    .trim_end()
+                    .rsplit(' ')
+                    .next()
+                    .and_then(|size| size.parse().ok())
+                    .with_context(|| format!("git cannot read {id}: {}", header.trim_end()))?;
+                let mut text = Vec::new();
+                output.by_ref().take(size).read_to_end(&mut text)?;
+                output.read_exact(&mut [0])?;
+                texts.insert(id.clone(), String::from_utf8_lossy(&text).into_owned());
+            }
+            writer.join().map_err(|_| anyhow!("the thread that writes to git stopped"))??;
+            Ok::<_, anyhow::Error>(texts)
+        })?;
+        ensure!(child.wait()?.success(), "git cat-file failed");
+        Ok(texts)
+    }
+
+    /// Fetches what a partial clone lacks of the requested objects, which git would otherwise fetch one at a time.
+    fn fetch_missing(&self, request: &str) -> Result<()> {
+        let Some(remote) = self.text(["config", "--get-regexp", r"^remote\..*\.promisor$", "true"]).ok() else { return Ok(()) };
+        let Some(remote) = remote.split(' ').next().and_then(|key| key.strip_prefix("remote.")?.strip_suffix(".promisor")) else {
+            return Ok(());
+        };
+        let mut check = self.command(["cat-file", "--batch-check"]);
+        check.env("GIT_NO_LAZY_FETCH", "1");
+        let present = String::from_utf8(run(check, request.as_bytes())?)?;
+        let missing: String = present.lines().filter_map(|line| line.strip_suffix(" missing")).flat_map(|id| [id, "\n"]).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let arguments = [
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            remote,
+        ];
+        self.run(arguments, missing.as_bytes()).map(|_| ())
+    }
+}
+
+/// Runs a command with `input` and returns what it prints.
+fn run(mut command: Command, input: &[u8]) -> Result<Vec<u8>> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().context("git could not be started; is it installed?")?;
+    let mut stdin = child.stdin.take().context("git has no standard input")?;
+    let output = std::thread::scope(|scope| {
+        // The result does not matter: when git stops reading early, its exit status and message say why.
+        scope.spawn(move || stdin.write_all(input).ok());
+        child.wait_with_output()
+    })?;
+    if !output.status.success() {
+        let arguments: Vec<_> = command.get_args().skip(8).take(2).map(OsStr::to_string_lossy).collect();
+        bail!("git {} failed: {}", arguments.join(" "), String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(output.stdout)
+}
+
+/// Who a commit or tag is by.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Author(Option<(String, String)>);
+
+impl Author {
+    /// The configured author, or the one git has, or the CI service's own account where git has none.
+    #[must_use]
+    pub fn choose(git: &Git, name: Option<&str>, email: Option<&str>) -> Self {
+        if let (Some(name), Some(email)) = (name, email) {
+            return Self(Some((name.to_owned(), email.to_owned())));
+        }
+        let known = git.text(["config", "user.email"]).is_ok() || std::env::var_os("GIT_AUTHOR_EMAIL").is_some();
+        let bot = ("github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com");
+        Self((!known && std::env::var_os("GITHUB_ACTIONS").is_some()).then(|| (bot.0.to_owned(), bot.1.to_owned())))
+    }
+
+    fn apply(&self, command: &mut Command) {
+        if let Some((name, email)) = &self.0 {
+            command.envs([
+                ("GIT_AUTHOR_NAME", name),
+                ("GIT_COMMITTER_NAME", name),
+                ("GIT_AUTHOR_EMAIL", email),
+                ("GIT_COMMITTER_EMAIL", email),
+            ]);
+        }
+    }
+}
+
+/// What a plan takes from outside the repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Surroundings {
+    /// The branch a CI service says it is building, for a checkout with no branch.
+    pub branch: Option<String>,
+    /// The time, in seconds since the Unix epoch.
+    pub time: i64,
+}
+
+impl Surroundings {
+    /// Reads the clock and the CI service's variables.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the clock is set before 1970.
+    pub fn read() -> Result<Self> {
+        let branch = std::env::var("GITHUB_REF_NAME").ok().filter(|_| std::env::var("GITHUB_REF_TYPE").is_ok_and(|kind| kind == "branch"));
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the clock is set before 1970")?;
+        Ok(Self { branch, time: time.as_secs().try_into()? })
+    }
+}
+
+/// The web address of the repository a remote leads to, without credentials, or `None` for a path on this machine.
+#[must_use]
+pub fn web_address(remote: &str) -> Option<String> {
+    let (host, path) = match remote.split_once("://") {
+        Some(("https" | "http" | "ssh" | "git", rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit('@').next()?;
+            // The port of an SSH address is not the port of the web page.
+            (if remote.starts_with("http") { host } else { host.split(':').next()? }, path)
+        }
+        Some(_) => return None,
+        None => {
+            let (host, path) = remote.split_once(':')?;
+            // One letter before a colon is a Windows drive.
+            (Some(host.rsplit('@').next()?).filter(|host| host.len() > 1 && !host.contains('/'))?, path)
+        }
+    };
+    let path = path.trim_matches('/');
+    Some(format!("https://{host}/{}", path.strip_suffix(".git").unwrap_or(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_becomes_a_web_address_without_credentials() {
+        for remote in [
+            "https://example.com/o/r.git",
+            "https://user:token@example.com/o/r",
+            "git@example.com:o/r.git",
+            "ssh://git@example.com:2222/o/r.git",
+            "example.com:o/r/",
+        ] {
+            assert_eq!(web_address(remote).as_deref(), Some("https://example.com/o/r"), "{remote}");
+        }
+        for remote in ["/srv/git/r.git", "../r", "file:///srv/r.git", r"C:\r"] {
+            assert_eq!(web_address(remote), None, "{remote}");
+        }
+    }
+}

@@ -1,0 +1,164 @@
+//! Every operation is in every front end. The terminal interface's own test is beside it, because it looks inside.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, reason = "a failed step in a fixture is a failed test")]
+
+use sendforth::mcp::{Server, tool};
+use sendforth::operation::{ALL, Context, Effect};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn names<'a>(schema: &'a Value, of: &str) -> BTreeSet<&'a str> {
+    match &schema[of] {
+        Value::Object(fields) => fields.keys().map(String::as_str).collect(),
+        Value::Array(names) => names.iter().map(|name| name.as_str().unwrap()).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+#[test]
+fn the_command_line_and_the_mcp_server_have_every_operation_with_all_it_takes() {
+    let command = sendforth::cli::command();
+    for operation in ALL {
+        let schema = (operation.input_schema)().to_value();
+        let subcommand = command.find_subcommand(operation.name).unwrap_or_else(|| panic!("the command line lacks {}", operation.name));
+        let arguments: BTreeSet<&str> = subcommand.get_arguments().map(|argument| argument.get_id().as_str()).collect();
+        assert_eq!(arguments, names(&schema, "properties"), "{}", operation.name);
+
+        let tool = serde_json::to_value(tool(operation)).unwrap();
+        let taken = names(&tool["inputSchema"], "properties");
+        assert!(names(&schema, "properties").is_subset(&taken) && taken.contains("dry_run"), "{}", operation.name);
+        assert_eq!(names(&tool["inputSchema"], "required"), names(&schema, "required"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], operation.effect == Effect::Read, "{}", operation.name);
+        // The protocol has room only for an object in a tool's structured result.
+        assert_eq!(
+            (&tool["inputSchema"]["type"], &tool["outputSchema"]["type"]),
+            (&json!("object"), &json!("object")),
+            "{}",
+            operation.name
+        );
+        assert!(
+            operation.effect != Effect::Remote || names(&schema, "required").contains("plan"),
+            "{} releases without a plan",
+            operation.name
+        );
+    }
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+    let identity = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"];
+    let output = Command::new("git").arg("-C").arg(directory).args(identity).args(arguments).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn repository() -> TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(directory.path().join("Cargo.toml"), "[package]\nname='demo'\nversion='0.0.0'\n").unwrap();
+    git(directory.path(), &["add", "Cargo.toml"]);
+    git(directory.path(), &["commit", "--quiet", "--message=feat: start"]);
+    directory
+}
+
+#[test]
+fn an_agent_can_release_only_what_it_was_shown() {
+    let directory = repository();
+    let server = Server::new(Context { directory: Some(directory.path().to_owned()), ..Context::default() });
+    let plan = directory.path().join("plan.json").display().to_string();
+    let call = |name: &str, input: Value| server.call(name, serde_json::from_value::<Map<String, Value>>(input).unwrap());
+    let output =
+        Command::new(env!("CARGO_BIN_EXE_sendforth")).current_dir(directory.path()).args(["plan", "--output", &plan]).output().unwrap();
+    assert!(output.status.success());
+    let unseen = call("release", json!({ "plan": plan })).unwrap_err().to_string();
+    assert!(unseen.contains("is not a plan that this session has shown"), "{unseen}");
+    // A dry run shows, and changes nothing.
+    assert!(call("tap", json!({ "plan": plan, "dry_run": true })).is_ok());
+    let shown = call("plan", json!({ "output": plan })).unwrap();
+    assert_eq!(shown.value["releases"][0]["tag"], "v0.1.0");
+    let refused = format!("{:#}", call("release", json!({ "plan": plan })).unwrap_err());
+    assert!(refused.contains("no remote named `origin`"), "{refused}");
+    // The file was changed after it was shown.
+    let changed = std::fs::read_to_string(&plan).unwrap().replace("v0.1.0", "v9.0.0");
+    std::fs::write(&plan, changed).unwrap();
+    assert!(call("release", json!({ "plan": plan })).unwrap_err().to_string().contains("is not a plan"));
+}
+
+#[test]
+fn an_mcp_client_lists_and_calls_the_tools() {
+    let directory = repository();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_sendforth"))
+        .arg("mcp")
+        .current_dir(directory.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut ask = |message: Value| {
+        writeln!(input, "{message}").unwrap();
+        let id = message.get("id")?;
+        lines.by_ref().map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap()).find(|answer| answer["id"] == *id)
+    };
+    let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}});
+    ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello})).unwrap();
+    ask(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let tools = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+    let listed: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert_eq!(listed, ALL.iter().map(|operation| operation.name).collect::<Vec<_>>());
+    let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let next = ask(call(3, "plan", json!({}))).unwrap();
+    assert_eq!(next["result"]["structuredContent"]["releases"][0]["version"], "0.1.0");
+    let wrong = ask(call(4, "next", json!({"nonsense": 1}))).unwrap();
+    assert!(wrong["result"]["isError"] == true && wrong["result"]["content"][0]["text"].as_str().unwrap().contains("nonsense"), "{wrong}");
+    drop(input);
+    assert!(server.wait().unwrap().success());
+}
+
+#[test]
+fn the_bare_command_prints_help_where_there_is_no_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sendforth")).stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("Usage: sendforth"));
+}
+
+#[test]
+fn completions_and_manual_pages_know_every_operation() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sendforth")).current_dir(directory.path()).args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["man", "pages"]);
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let script = run(&["completions", shell]);
+        for operation in ALL {
+            assert!(script.contains(operation.name), "{shell} lacks {}", operation.name);
+            assert!(directory.path().join("pages").join(format!("sendforth-{}.1", operation.name)).is_file());
+        }
+    }
+}
+
+#[test]
+fn init_writes_a_configuration_that_loads_and_converts_semantic_releases() {
+    let directory = repository();
+    let run =
+        |arguments: &[&str]| Command::new(env!("CARGO_BIN_EXE_sendforth")).current_dir(directory.path()).args(arguments).output().unwrap();
+    std::fs::write(directory.path().join(".releaserc"), "tagFormat: r-${version}\nplugins:\n  - '@semantic-release/commit-analyzer'\n")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&run(&["init", "--dry-run"]).stdout).contains("would write sendforth.config.toml"));
+    assert!(!directory.path().join("sendforth.config.toml").exists());
+    let output = run(&["init"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = std::fs::read_to_string(directory.path().join("sendforth.config.toml")).unwrap();
+    assert!(
+        text.starts_with(&format!("#:schema https://github.com/ExaDev/sendforth/releases/download/v{}/", env!("CARGO_PKG_VERSION"))),
+        "{text}"
+    );
+    assert_eq!(run(&["next"]).stdout, b"1.0.0\n");
+    assert!(String::from_utf8_lossy(&run(&["plan"]).stdout).contains("tag r-1.0.0"));
+    assert!(String::from_utf8_lossy(&run(&["init"]).stderr).contains("has a configuration already"));
+}

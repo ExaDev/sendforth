@@ -1,5 +1,7 @@
 //! What this repository's workflows may do. A pull request can change any workflow file, so these rules are what keeps a fork's code away from credentials.
 
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, reason = "a failure to read a workflow is a failed test")]
+
 use serde_json::Value;
 use std::path::Path;
 
@@ -43,6 +45,12 @@ fn grants_identity(permissions: &Value) -> bool {
     permissions["id-token"] == "write" || permissions == "write-all"
 }
 
+/// Whether the text names the `secrets` context or passes secrets on, in any of the ways an expression can.
+fn reads_secrets(text: &str) -> bool {
+    text.split(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-')))
+        .any(|word| word.eq_ignore_ascii_case("secrets"))
+}
+
 fn is_github_hosted(runner: &str) -> bool {
     ["ubuntu-", "macos-", "windows-"].iter().any(|system| runner.starts_with(system))
 }
@@ -61,7 +69,7 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
         breaks("sets no top-level permissions".to_owned());
     }
     let from_pull_request = events.iter().any(|event| event == "pull_request" || event == "workflow_call");
-    if from_pull_request && text.contains("secrets.") {
+    if from_pull_request && reads_secrets(text) {
         breaks("reads a secret in a pull request's run".to_owned());
     }
     if grants_identity(&workflow["permissions"]) {
@@ -73,7 +81,11 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
             breaks(format!("job {id} has an id-token in a pull request's run"));
         }
         let matrix = job["strategy"]["matrix"].as_object();
+        let planned = job["strategy"]["matrix"] == "${{ fromJSON(needs.plan.outputs.matrix) }}";
         let runners: Vec<&str> = match job["runs-on"].as_str() {
+            // The plan's matrix comes from the configuration, whose runners another test looks at.
+            Some("${{ matrix.runner }}") if planned => Vec::new(),
+            Some("${{ matrix.runner }}") if matrix.is_none() => vec!["a matrix that is worked out while the workflow runs"],
             Some("${{ matrix.runner }}") => matrix
                 .into_iter()
                 .flat_map(|matrix| matrix.get("runner"))
@@ -88,6 +100,9 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
             breaks(format!("job {id} runs on {runner}, which GitHub does not host"));
         }
         for step in steps(job) {
+            if identity && step["uses"].as_str().is_some_and(|action| action.starts_with("actions/checkout@")) {
+                breaks(format!("job {id} has an id-token and checks out the source"));
+            }
             if let Some(action) = step["uses"].as_str().filter(|action| !action.starts_with("./")) {
                 let pinned = action
                     .split_once('@')
@@ -115,6 +130,49 @@ fn no_workflow_gives_a_pull_request_credentials() {
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
+/// Operations that the repository's own workflows do not run, each with the reason.
+const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
+    ("next", "tells a person or a script the version that `plan` holds"),
+    ("notes", "shows a person the notes that `release` writes"),
+    ("identity", "is for a program that prints its own version, and Cargo gives this one that"),
+    ("prepare", "is the first part of `build` and `release`, for a workflow that commits by itself"),
+    ("status", "follows a workflow from outside it"),
+    ("init", "ran once, before there was a configuration"),
+    ("config", "shows a person the configuration that `check` reads"),
+];
+
+#[test]
+fn the_repository_releases_itself_with_every_operation_it_offers() {
+    let runs: Vec<String> = workflows()
+        .iter()
+        .flat_map(|(_, _, workflow)| jobs(workflow).flat_map(|(_, job)| steps(job).cloned().collect::<Vec<_>>()).collect::<Vec<_>>())
+        .filter_map(|step| step["run"].as_str().map(str::to_owned))
+        .collect();
+    for operation in sendforth::operation::ALL {
+        let used = runs.iter().any(|run| {
+            run.contains(&format!("sendforth {} ", operation.name))
+                || run.contains(&format!("sendforth -- {} ", operation.name))
+                || run.trim_end().ends_with(&format!("sendforth {}", operation.name))
+        });
+        let excused = NOT_IN_A_WORKFLOW.iter().any(|(name, _)| *name == operation.name);
+        assert!(used != excused, "{}: used {used}, excused {excused}", operation.name);
+    }
+}
+
+#[test]
+fn every_build_runs_on_a_runner_that_github_hosts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = sendforth::configuration::load(&root, &sendforth::configuration::Source::Search).unwrap().config;
+    for target in config.build.values().flat_map(|build| &build.targets) {
+        let runner = match target {
+            sendforth_core::config::BuildTarget::Detailed(detailed) => detailed.runner.clone(),
+            sendforth_core::config::BuildTarget::Triple(_) => None,
+        };
+        let runner = runner.unwrap_or_else(|| sendforth_core::target::Target::parse(target.triple()).unwrap().runner().to_owned());
+        assert!(is_github_hosted(&runner), "{runner}");
+    }
+}
+
 #[test]
 fn each_rule_catches_a_workflow_that_breaks_it() {
     let check = |text: &str| violations(&("x.yml".to_owned(), text.to_owned(), serde_saphyr::from_str(text).unwrap())).join("\n");
@@ -126,9 +184,15 @@ fn each_rule_catches_a_workflow_that_breaks_it() {
     assert!(on("push", "jobs: {}").contains("top-level permissions"));
     assert!(on("push", "permissions: {id-token: write}\njobs: {}").contains("every job"));
     assert!(on("pull_request", &job("    env: {A: '${{ secrets.B }}'}\n")).contains("secret"));
+    for secret in ["${{ secrets['B'] }}", "${{ toJSON(secrets) }}"] {
+        assert!(on("pull_request", &job(&format!("    env: {{A: \"{secret}\"}}\n"))).contains("secret"), "{secret}");
+    }
+    assert!(on("pull_request", "permissions: {}\njobs: {a: {uses: ./x.yml, secrets: inherit}}").contains("secret"));
     assert_eq!(on("push", &job("    env: {A: '${{ secrets.B }}'}\n")), "");
     assert!(on("pull_request", &job("    permissions: {id-token: write}\n")).contains("id-token in a pull request"));
     assert!(on("push", &job("    permissions: {id-token: write}\n    steps: [{run: cargo build}]\n")).contains("builds something"));
+    let checkout = format!("    permissions: {{id-token: write}}\n    steps: [{{uses: actions/checkout@{}}}]\n", "0".repeat(40));
+    assert!(on("push", &job(&checkout)).contains("checks out the source"));
     assert!(on("push", &job("    steps: [{uses: actions/checkout@v7}]\n")).contains("not pinned"));
     assert!(on("push", "permissions: {}\njobs: {a: {runs-on: self-hosted}}").contains("self-hosted"));
     assert!(
