@@ -212,6 +212,29 @@ mod registry {
 
     #[test]
     #[ignore = "needs Docker, which only Linux runners have"]
+    fn a_tag_moves_to_the_image_of_each_nightly() {
+        let registry = Registry::start();
+        let demo = go(&format!("[images.demo]\nnames = ['{}/{{repository}}']\n", registry.address));
+        // The versions of one day differ by the commit alone, whose id has no order.
+        for name in ["a.go", "b.go", "c.go"] {
+            demo.commit("feat: more", &[(name, "package main\n")]);
+            demo.git(&["push", "--quiet", "origin", "main"]);
+            std::fs::remove_dir_all(demo.path().join("dist")).ok();
+            demo.ok(&["plan", "--nightly", "--output", "plan.json"]);
+            for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+                demo.ok(&["build", "--plan", "plan.json", "--target", target]);
+            }
+            let said = demo.step("image");
+            assert!(!said.contains(":latest"), "{said}");
+            let index = registry.index("nightly");
+            assert_eq!(index["annotations"]["org.opencontainers.image.revision"], demo.git(&["rev-parse", "HEAD"]).as_str());
+            let version = index["annotations"]["org.opencontainers.image.version"].as_str().unwrap().to_owned();
+            assert_eq!(registry.index(&version), index);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Docker, which only Linux runners have"]
     fn an_image_can_have_a_base_or_a_dockerfile() {
         let registry = Registry::start();
         for (settings, entrypoint) in [

@@ -20,6 +20,7 @@ use sendforth_core::changelog::timestamp;
 use sendforth_core::config::InstalledFile;
 use sendforth_core::image::PreparedImage;
 use sendforth_core::plan::Plan;
+use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -93,6 +94,7 @@ impl Operation for MakeImages {
             if session.plan.proposed {
                 return Ok(());
             }
+            ensure!(session.plan.purpose != Purpose::Snapshot, "a snapshot is only built, and its images go to no registry");
             session.check_head()?;
             let plan = session.plan.clone();
             let mut pushed = Vec::new();
@@ -182,7 +184,9 @@ fn make(session: &mut Session, plan: &Plan, image: &PreparedImage<'_>, files: &[
         let mut uploaded = there.values().any(|document| document.descriptor.digest == digest);
         for tag in &tags {
             let action = format!("push {name}:{}", tag.name);
-            if let Some(why) = settled(there.get(&tag.name), &digest, version) {
+            // Two nightlies of one day have no order.
+            let is_settled = |why: &&str| why.is_empty() || plan.purpose == Purpose::Release;
+            if let Some(why) = settled(there.get(&tag.name), &digest, version).filter(is_settled) {
                 session.report.already(format!("{action}{why}"));
                 continue;
             }

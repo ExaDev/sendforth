@@ -6,6 +6,7 @@ use crate::{cli, library, planning};
 use boltffi::{error, export};
 use sendforth_core::config::Config;
 use sendforth_core::plan::Plan;
+use sendforth_core::unreleased::Purpose;
 use std::path::{Path, PathBuf};
 
 /// Why a call failed, in words.
@@ -38,7 +39,7 @@ pub fn plan_with(directory: String, config: Config) -> Result<Plan, Failure> {
     let planned = || -> anyhow::Result<Plan> {
         let git = Git::open(Path::new(&directory))?;
         let mut repository = git.repository("HEAD", &config, &Surroundings::read()?)?;
-        planning::complete(&git, &mut repository, &config)
+        planning::complete(&git, &mut repository, &config, Purpose::Release)
     };
     Ok(planned()?)
 }

@@ -7,6 +7,7 @@ use sendforth_core::plan::{self, Plan, Repository};
 use sendforth_core::plugin::{
     Call, Description, FilesAnswer, PROTOCOL, Participant, PlanAnswer, PluginStep, Request, Step, StepAnswer, StepOutcome,
 };
+use sendforth_core::unreleased::Purpose;
 use serde::de::DeserializeOwned;
 use std::io::Write as _;
 use std::path::Path;
@@ -55,13 +56,13 @@ fn taking_part(plan: &Plan, step: PluginStep) -> impl Iterator<Item = (&PluginSe
     plan.config.plugins.iter().zip(&plan.plugins).filter(move |(_, plugin)| plugin.steps.contains(&step))
 }
 
-/// Plans the release of `repository`, with what the plugins ask for.
+/// Plans a release of `repository`, or a build of it between releases, with what the plugins ask for.
 ///
 /// # Errors
 ///
 /// Fails when no plan can be made, or when a plugin refuses it.
-pub(crate) fn plan(directory: &Path, repository: &mut Repository, config: &Config) -> Result<Plan> {
-    let mut plan = plan::plan(repository, config)?;
+pub(crate) fn plan(directory: &Path, repository: &mut Repository, config: &Config, purpose: Purpose) -> Result<Plan> {
+    let mut plan = plan::plan(repository, config)?.between_releases(purpose)?;
     if config.plugins.is_empty() {
         return Ok(plan);
     }
@@ -78,7 +79,7 @@ pub(crate) fn plan(directory: &Path, repository: &mut Repository, config: &Confi
         warnings.extend(answer.warnings.into_iter().map(|warning| format!("{}: {warning}", plugin.name)));
     }
     (repository.requests, repository.added) = (requests, added);
-    let mut asked = plan::plan(repository, config)?;
+    let mut asked = plan::plan(repository, config)?.between_releases(purpose)?;
     asked.plugins = plan.plugins;
     asked.warnings.extend(warnings);
     Ok(asked)

@@ -1,5 +1,6 @@
 //! The secrets that steps take from the environment, which is the only place they are read from.
 
+use crate::delivering;
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -50,9 +51,12 @@ pub(crate) fn file(value: &str) -> Vec<u8> {
     STANDARD.decode(compact).unwrap_or_else(|_| value.as_bytes().to_vec())
 }
 
-/// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
-pub(crate) fn withhold(command: &mut Command) {
-    for name in [
+/// The starts of the names of variables that hold a secret for one of several servers.
+const PREFIXES: &[&str] = &[delivering::SECRETS];
+
+/// Whether the variable holds a secret of this program's own steps.
+fn is_own(name: &str) -> bool {
+    let named = [
         &APPLE_CERTIFICATE[..],
         &APPLE_INSTALLER,
         &APPLE_NOTARY,
@@ -65,9 +69,16 @@ pub(crate) fn withhold(command: &mut Command) {
         &SDKMAN,
         &SNAPCRAFT,
     ]
-    .concat()
-    {
-        command.env_remove(name);
+    .concat();
+    named.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
+pub(crate) fn withhold(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_own) {
+            command.env_remove(name);
+        }
     }
 }
 
@@ -99,6 +110,8 @@ pub(crate) fn absent(config: &Config) -> Vec<String> {
     ] {
         needed.push((step.to_owned(), if used { names.to_vec() } else { Vec::new() }));
     }
+    let uploads = delivering::needed(&config.uploads);
+    needed.push(("`deliver`".to_owned(), uploads.iter().map(String::as_str).collect()));
     let mut names = Vec::new();
     if config.sign.gpg.is_some() {
         names.extend(GPG.first());
@@ -133,6 +146,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_compiler_gets_no_secret_of_a_later_step() {
+        for name in ["GPG_PASSPHRASE", "SENDFORTH_UPLOAD_MIRROR"] {
+            assert!(is_own(name), "{name}");
+        }
+        assert!(!is_own("PATH") && !is_own("SENDFORTH_VERSION"));
+    }
+
+    #[test]
     fn a_secret_file_is_text_or_base64() {
         assert_eq!(file("aGVs\nbG8=\n"), b"hello");
         assert_eq!(file("-----BEGIN KEY-----\nabc\n"), b"-----BEGIN KEY-----\nabc\n");
@@ -141,7 +162,7 @@ mod tests {
     #[test]
     fn a_missing_secret_is_named_with_the_step_that_needs_it() {
         let config: Config = toml::from_str(
-            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[publish.maven]\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n",
+            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[publish.maven]\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n[uploads.mirror]\nkind = 'ftp'\nhost = 'example.com'\nusername = 'demo'\n",
         )
         .unwrap();
         let notes = absent(&config).join("\n");
@@ -153,6 +174,7 @@ mod tests {
             "`tap aur` needs AUR_SSH_PRIVATE_KEY",
             "SDKMAN_VENDOR_PASSWORD",
             "`publish maven` needs MAVEN_CENTRAL_USERNAME",
+            "`deliver` needs SENDFORTH_UPLOAD_MIRROR",
             "SENDFORTH_TEST_NO_SUCH_KEY",
             "id-token",
             "example.com/demo",

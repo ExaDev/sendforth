@@ -11,6 +11,7 @@ use sendforth_core::config::ForgeKind;
 use sendforth_core::plan::{FORMAT, Plan};
 use sendforth_core::plugin::{Call, PluginStep};
 pub use sendforth_core::plugin::{Step, StepOutcome};
+use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
@@ -145,6 +146,15 @@ impl Session {
     /// Lets the plugins do their share of a step, and returns the files that they made.
     pub fn plugins(&mut self, step: PluginStep, call: impl Fn(Box<Plan>) -> Call) -> Result<Vec<String>> {
         plugins::take_part(self.git.directory(), &self.plan, &mut self.report, step, call)
+    }
+
+    /// Whether the plan is for a build between releases, which is never `what`. Says so in the report when it is.
+    pub fn skips_unreleased(&mut self, what: &str) -> bool {
+        let is_unreleased = self.plan.purpose != Purpose::Release;
+        if is_unreleased {
+            self.report.notes.push(format!("this plan is for a build between releases, which is not {what}"));
+        }
+        is_unreleased
     }
 
     /// Checks that the checkout is at the planned commit.

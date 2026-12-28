@@ -165,6 +165,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::images::MakeImages>(),
     define::<crate::assets::Finalise>(),
     define::<crate::registry::Publish>(),
+    define::<crate::delivering::Deliver>(),
     define::<crate::tapping::Tap>(),
     define::<crate::updating::MakeUpdates>(),
     define::<crate::following::Status>(),

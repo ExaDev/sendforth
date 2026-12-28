@@ -212,8 +212,11 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"groups": {"a": {"mode": "follows", "leader": "a", "members": ["b"]}}}),
         json!({"versioning": {"first_release": "baseline"}}),
         json!({"forge": {"kind": "gitlab", "url": "https://git.example.com"}, "change_files": {"with_commits": false}}),
-        json!({"issues": {"jira": {"url": "https://example.atlassian.net", "project": "A"}}}),
+        json!({"uploads": {"a": {"kind": "s3", "bucket": "b"}, "b": {"kind": "ftp", "host": "h", "username": "u"}}}),
+        json!({"issues": {"jira": {"url": "https://example.atlassian.net", "project": "A"}}, "release": {"source": {"format": "zip"}}}),
         json!({"forge": {"kind": "sourcehut"}}),
+        json!({"uploads": {"a": {"kind": "s3"}}}),
+        json!({"uploads": {"a": {"kind": "ssh", "host": "h", "password": "x"}}}),
         json!({"unknown": true}),
         json!({"tag": "v"}),
         json!({"tag": "{version}-{other}"}),
@@ -236,5 +239,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 10);
+    assert_eq!(accepted, 11);
 }

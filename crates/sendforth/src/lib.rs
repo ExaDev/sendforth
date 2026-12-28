@@ -15,6 +15,7 @@ pub mod cli;
 pub mod configuration;
 pub mod converting;
 mod credentials;
+pub mod delivering;
 pub mod describing;
 pub mod digest;
 pub mod following;

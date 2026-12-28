@@ -393,6 +393,9 @@ pub struct ForgeRelease {
     /// Globs of files to attach, from the repository's root, besides what the builds make.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<String>,
+    /// An archive of the source to attach. None when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<super::SourceArchive>,
     /// The checksums to publish.
     pub checksums: Checksums,
     /// Moving tags to keep on the newest release of each version line. Only actions have one when left out.
@@ -414,6 +417,7 @@ impl Default for ForgeRelease {
             title: Pattern::known("{tag}"),
             draft: true,
             assets: Vec::new(),
+            source: None,
             checksums: Checksums::default(),
             moving_tags: None,
             comment: false,

@@ -54,8 +54,8 @@ pub fn python(version: &Version) -> String {
         "alpha" | "a" => format!("{release}a{number}"),
         "beta" | "b" => format!("{release}b{number}"),
         "rc" | "next" => format!("{release}rc{number}"),
-        // Python has three channels, and a development release is what sorts before all of them.
-        _ => format!("{release}.dev{number}"),
+        // Python has three channels, and a development release is what sorts before all of them. It has one number and nothing after it.
+        _ => format!("{release}.dev{}", number.split('.').next().filter(|number| number.parse::<u64>().is_ok()).unwrap_or("0")),
     }
 }
 
@@ -171,6 +171,13 @@ mod tests {
         for other in ["1.2.3.4", "1.0.post1", "x", ""] {
             assert_eq!(from_python(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_version_between_releases_is_a_development_release_in_python() {
+        let written = |text: &str| python(&Version::parse(text).unwrap());
+        assert_eq!(written("1.0.1-nightly.20270131.g01ab"), "1.0.1.dev20270131");
+        assert_eq!(written("1.0.1-dev+abc"), "1.0.1.dev0");
     }
 
     #[test]

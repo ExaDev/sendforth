@@ -66,6 +66,10 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
 - `pull-request` proposes them in a pull request, for a branch that takes no pushes. The run after its merge makes the release. The job also needs `pull-requests: write`.
 - `detached` commits them where only the tag leads, such as for a GitHub action with a built bundle.
 
+After that, `deliver` copies the files to the S3, Artifactory, HTTP, SSH and FTP servers under `uploads`.
+
+`plan --snapshot` plans a build that is never released. `plan --nightly` plans one that takes the place of the last nightly, through the same steps.
+
 ### Only what a pull request affects
 
 `affected` lists the packages that a pull request changes and every package that needs one of them, in any language and published or not. A later job runs once for each with `matrix: ${{ fromJSON(needs.affected.outputs.matrix) }}`:
@@ -234,6 +238,8 @@ sendforth starts the program once for each call, writes one JSON object to its s
 A plugin takes its part in `finalise` when the releases are public, after the hooks in `hooks.released`. A check that must stop a release from becoming public is a hook in `hooks.before_public`.
 
 No plugin starts in `publish cargo`, `npm`, `python` or `galaxy`, or in `sign`, because such a job holds the identity or the keys. So `failure` does not report a failed upload to a registry or a failed signature.
+
+A nightly is no release, so for one a plugin takes part only in `plan`, `prepare`, `build`, `upload` and `failure`. The plan's `purpose` says what it is for.
 
 A step can run again, so a plugin looks at what exists before it changes anything. When `dry_run` is true, it only says what it would do.
 
