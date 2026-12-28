@@ -172,7 +172,7 @@ fn each_lockfile_says_which_versions_come_from_a_registry() {
         ),
         (
             "pnpm-lock.yaml",
-            "packages:\n  '@s/a@1.0.0':\n    resolution: {}\n  b@2.0.0(c@1.0.0):\n    resolution: {}\n  g@https://x/y:\n    resolution: {}\n",
+            "---\npackages:\n  '@s/a@1.0.0':\n    resolution: {}\n---\npackages:\n  b@2.0.0(c@1.0.0):\n    resolution: {}\n  g@https://x/y:\n    resolution: {}\n",
         ),
         (
             "yarn.lock",

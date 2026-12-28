@@ -292,8 +292,9 @@ impl Rewriter<'_> {
 
     fn pnpm_lock(&self, document: &mut Document) -> Result<(), RewriteError> {
         let root = document.root().clone();
-        let importers = root.get("importers").into_iter().flat_map(Node::entries).flat_map(|(_, importer)| importer.entries());
-        let catalogs = root.get("catalogs").into_iter().flat_map(Node::entries);
+        // pnpm 11 and later write a document about pnpm itself before the one about the packages, and both have importers.
+        let importers = root.each("importers").flat_map(|(_, importer)| importer.entries());
+        let catalogs = root.each("catalogs");
         for (name, entry) in importers.chain(catalogs).flat_map(|(_, kind)| kind.entries()) {
             if let Some(release) = self.of(Ecosystem::Npm).find(|release| release.package.published_name == name)
                 && let Some(range) = entry.get("specifier")

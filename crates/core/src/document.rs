@@ -26,10 +26,15 @@ pub struct Node {
 }
 
 impl Node {
-    /// The first value with this key.
+    /// The first value with this key. A YAML file of several documents is read as one, with the keys of the first document before those of the next.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Self> {
         self.children.iter().find(|(name, _)| name == key).map(|(_, node)| node)
+    }
+
+    /// The entries under this key in each of the YAML documents that has it.
+    pub fn each(&self, key: &str) -> impl Iterator<Item = (&str, &Self)> {
+        self.entries().filter(move |(name, _)| *name == key).flat_map(|(_, node)| node.entries())
     }
 
     /// The value at the end of these keys.
@@ -70,7 +75,7 @@ impl Document {
         let root = match format(path) {
             Some(Format::Json) => json(text).map_err(failed)?,
             Some(Format::Toml) => toml(text).map_err(failed)?,
-            Some(Format::Yaml) => serde_saphyr::from_str::<Spanned<Yaml>>(text).map_err(|error| failed(error.to_string()))?.into(),
+            Some(Format::Yaml) => yaml(text).map_err(failed)?,
             Some(Format::Xml) => xml(text).map_err(failed)?,
             None => return Err(failed("only JSON, TOML, YAML and XML files have keys; use `pattern` for this one".to_owned())),
         };
@@ -212,6 +217,15 @@ fn toml(text: &str) -> Result<Node, String> {
     }
     let document = toml_edit::Document::parse(text).map_err(|error| error.to_string())?;
     Ok(Node { span: None, children: table(document.as_table()) })
+}
+
+fn yaml(text: &str) -> Result<Node, String> {
+    let documents: Vec<Spanned<Yaml>> = serde_saphyr::from_multiple(text).map_err(|error| error.to_string())?;
+    let mut documents: Vec<Node> = documents.into_iter().map(Node::from).collect();
+    Ok(match documents.len() {
+        1 => documents.remove(0),
+        _ => Node { span: None, children: documents.into_iter().flat_map(|document| document.children).collect() },
+    })
 }
 
 /// A YAML value, of which only the shape matters: a scalar's text is read from its place in the file.
@@ -400,6 +414,7 @@ mod tests {
                 "# é\na:\n  - b: x\n    v: 2.0.0  # why\nc: |\n  text\n",
             ),
             ("a.yml", "v: \"1.0.0\"\n", &["v"], "v: \"2.0.0\"\n"),
+            ("a.yml", "---\na: é\n---\nv: 1.0.0\n", &["v"], "---\na: é\n---\nv: 2.0.0\n"),
             (
                 "a.xml",
                 "<?xml version=\"1.0\"?>\n<p a='1'>\n <v> 1.0.0 </v><w/></p>",

@@ -62,7 +62,7 @@ fn npm(document: &Document) -> Locked {
 }
 
 fn pnpm(document: &Document) -> Locked {
-    let packages = document.root().get("packages").into_iter().flat_map(Node::entries);
+    let packages = document.root().each("packages");
     // Older files write a slash first, and what a package was resolved with in parentheses.
     packages.filter_map(|(key, _)| split(key.trim_start_matches('/').split('(').next()?)).collect()
 }

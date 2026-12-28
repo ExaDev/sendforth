@@ -31,7 +31,7 @@ fn a_cargo_workspace_moves_its_version_ranges_and_lockfile() {
 
 #[test]
 fn npm_dependents_move_their_ranges_and_lockfiles() {
-    let lock = "lockfileVersion: '9.0'\nimporters:\n  packages/b:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: link:../a\n";
+    let lock = "---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.0.0\n        version: 12.0.0\n---\nlockfileVersion: '9.0'\nimporters:\n  packages/b:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: link:../a\n";
     let fixture = Fixture::new(&[
         ("packages/a/package.json", "{\n  \"name\": \"a\",\n  \"version\": \"1.0.0\"\n}\n"),
         (
