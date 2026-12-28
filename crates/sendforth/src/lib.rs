@@ -6,6 +6,7 @@ boltffi::scaffolding!();
 #[cfg(feature = "bindings")]
 mod bindings;
 
+pub mod affecting;
 pub mod assets;
 pub mod building;
 pub mod checking;

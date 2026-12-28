@@ -11,8 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+mod affected;
 mod publish;
 mod steps;
+pub use affected::*;
 pub use publish::*;
 pub use steps::*;
 
@@ -92,6 +94,8 @@ pub struct Config {
     pub publish: Publish,
     /// The package manager files to write for each release.
     pub taps: Taps,
+    /// Which packages a pull request affects.
+    pub affected: AffectedSettings,
 }
 
 /// A configuration to build on.

@@ -65,6 +65,8 @@ pub struct Manifest {
     pub private: bool,
     /// What the package is built from.
     pub references: BTreeSet<Reference>,
+    /// What it is tested or developed with, where a release has no use for it.
+    pub development: BTreeSet<Reference>,
     /// The values it takes from files outside its directory.
     pub inherited: BTreeSet<Inherited>,
 }
@@ -236,6 +238,7 @@ impl Reader<'_> {
             license: None,
             private: false,
             references: BTreeSet::new(),
+            development: BTreeSet::new(),
             inherited: BTreeSet::new(),
         }
     }
@@ -310,6 +313,17 @@ impl Reader<'_> {
         };
         let mut tables = vec![&manifest];
         tables.extend(table(&manifest, "/target").map(|(_, target)| target));
+        package.development = tables
+            .iter()
+            .flat_map(|holder| table(holder, "/dev-dependencies"))
+            .filter_map(|(key, dependency)| match &workspace {
+                Some((file, root)) if dependency.get("workspace") == Some(&Value::Bool(true)) => {
+                    join(parent(file), text(root, &format!("/workspace/dependencies/{}/path", escape(key)))?)
+                }
+                _ => join(directory, text(dependency, "/path")?),
+            })
+            .map(Reference::Path)
+            .collect();
         for (key, dependency) in
             tables.into_iter().flat_map(|holder| ["/dependencies", "/build-dependencies"].into_iter().flat_map(|kind| table(holder, kind)))
         {
@@ -476,6 +490,10 @@ impl Reader<'_> {
             .map(requirement_name)
             .chain(table(&manifest, "/tool/poetry/dependencies").map(|(name, _)| normalise_python(name)));
         package.references.extend(requirements.map(|name| Reference::Name(Ecosystem::Python, name)));
+        let groups = table(&manifest, "/dependency-groups").flat_map(|(_, group)| group.as_array().into_iter().flatten());
+        let poetry = table(&manifest, "/tool/poetry/group").flat_map(|(_, group)| table(group, "/dependencies"));
+        let developed = groups.filter_map(Value::as_str).map(requirement_name).chain(poetry.map(|(name, _)| normalise_python(name)));
+        package.development = developed.map(|name| Reference::Name(Ecosystem::Python, name)).collect();
         let sources = table(&manifest, "/tool/uv/sources").chain(table(&manifest, "/tool/poetry/dependencies"));
         package.references.extend(sources.filter_map(|(_, source)| join(directory, text(source, "/path")?)).map(Reference::Path));
 

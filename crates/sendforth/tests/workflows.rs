@@ -135,6 +135,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("next", "tells a person or a script the version that `plan` holds"),
     ("notes", "shows a person the notes that `release` writes"),
     ("identity", "is for a program that prints its own version, and Cargo gives this one that"),
+    ("affected", "chooses the jobs of a repository that tests its packages apart, and one job tests all of this one"),
     ("prepare", "is the first part of `build` and `release`, for a workflow that commits by itself"),
     ("status", "follows a workflow from outside it"),
     ("init", "ran once, before there was a configuration"),
