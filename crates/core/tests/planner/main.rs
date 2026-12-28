@@ -7,6 +7,7 @@ mod buildable;
 mod channels;
 mod managers;
 mod notes;
+mod others;
 mod packages;
 mod publishable;
 mod rewrite;

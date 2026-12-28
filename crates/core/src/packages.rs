@@ -152,7 +152,7 @@ impl Packages {
     ///
     /// Fails when a manifest does not parse, the configuration names something that does not exist, packages depend on each other in a circle, or two packages would share a tag.
     pub fn find(config: &Config, repository: &str, files: &Files) -> Result<Self, PackagesError> {
-        let manifests = manifest::read(files, repository, &config.ignore)?;
+        let manifests = manifest::read(files, repository, &config.ignore, &|ecosystem| config.looks_for(ecosystem))?;
         let selection = Selection::new(config, repository, manifests, Scope::Released)?;
         let mut packages = selection.packages(&config.publish);
         let names = Names::new(&packages);
@@ -356,7 +356,7 @@ impl Selection {
             .map(|(manifest, (id, name, settings))| Package {
                 id: id.clone(),
                 name: name.clone(),
-                published_name: manifest.name.clone(),
+                published_name: manifest.published_name().to_owned(),
                 ecosystem: manifest.ecosystem,
                 directory: manifest.directory.clone(),
                 manifest: manifest.file(),
@@ -384,7 +384,7 @@ impl Selection {
         let others = || self.manifests.iter().enumerate().filter(|(index, _)| *index != from);
         let named = |ecosystem: Ecosystem, name: &str| {
             let same = |other: &str| if ecosystem == Ecosystem::Python { manifest::normalise_python(other) == name } else { other == name };
-            others().find(|(_, other)| other.ecosystem == ecosystem && same(&other.name)).map(|(index, _)| index)
+            others().find(|(_, other)| other.ecosystem == ecosystem && same(other.published_name())).map(|(index, _)| index)
         };
         match reference {
             Reference::Path(directory) => {
@@ -541,6 +541,8 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
         directory: directory.to_owned(),
         version: None,
         version_from: None,
+        path: None,
+        coordinates: None,
         description: None,
         license: None,
         private: false,
@@ -552,10 +554,9 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
 
 /// Takes `cargo:name` apart. A name with no known ecosystem before a colon is all name.
 fn split_id(id: &str) -> (Option<Ecosystem>, &str) {
-    use Ecosystem::{Action, Cargo, ClaudeMarketplace, ClaudePlugin, Galaxy, GalaxyRole, Generic, Go, Npm, Python};
-    let known = [Cargo, Npm, Python, Go, ClaudePlugin, ClaudeMarketplace, Galaxy, GalaxyRole, Action, Generic];
-    let split =
-        id.split_once(':').and_then(|(prefix, name)| Some((known.into_iter().find(|ecosystem| ecosystem.as_str() == prefix)?, name)));
+    let split = id
+        .split_once(':')
+        .and_then(|(prefix, name)| Some((Ecosystem::ALL.into_iter().find(|ecosystem| ecosystem.as_str() == prefix)?, name)));
     split.map_or((None, id), |(ecosystem, name)| (Some(ecosystem), name))
 }
 
@@ -647,11 +648,37 @@ fn groups(config: &Config, repository: &str, selection: &Selection, names: &Name
             None if directory.is_empty() => repository.to_owned(),
             None => directory.to_owned(),
         };
-        let single = groups.is_empty() && members.len() == selection.released.len();
-        let tag = config.tag.clone().unwrap_or_else(|| tag_format(if single { "v{version}" } else { "{name}-v{version}" }));
+        let tag = shared_tag(config, &groups, &members, selection);
+        groups.entry(name).or_insert(Group::Fixed { members, tag: Some(tag) });
+    }
+    for (name, members) in twins(selection, &groups) {
+        let tag = shared_tag(config, &groups, &members, selection);
         groups.entry(name).or_insert(Group::Fixed { members, tag: Some(tag) });
     }
     Ok(groups)
+}
+
+/// The one tag of packages that always have one version.
+fn shared_tag(config: &Config, groups: &BTreeMap<String, Group>, members: &[String], selection: &Selection) -> TagFormat {
+    let single = groups.is_empty() && members.len() == selection.released.len();
+    config.tag.clone().unwrap_or_else(|| tag_format(if single { "v{version}" } else { "{name}-v{version}" }))
+}
+
+/// The packages in no group that go to npm and to JSR from one directory under one name, which makes them one package for their users.
+fn twins(selection: &Selection, groups: &BTreeMap<String, Group>) -> Vec<(String, Vec<String>)> {
+    let is_free = |id: &String, settings: &PackageSettings| {
+        let member = |group: &Group| group.members().contains(id) || matches!(group, Group::Follows { leader, .. } if leader == id);
+        settings.tag.is_none() && !groups.values().any(member)
+    };
+    let of = |wanted: Ecosystem| {
+        let released = selection.released.iter().filter_map(|(index, entry)| Some((selection.manifests.get(*index)?, entry)));
+        released.filter(move |(manifest, (id, _, settings))| manifest.ecosystem == wanted && is_free(id, settings))
+    };
+    let pair = |(npm, (id, name, _)): (&Manifest, &(String, String, PackageSettings))| {
+        let twin = of(Ecosystem::Jsr).find(|(jsr, _)| jsr.directory == npm.directory && jsr.name == npm.name);
+        twin.map(|(_, (other, ..))| (name.clone(), vec![id.clone(), other.clone()]))
+    };
+    of(Ecosystem::Npm).filter_map(pair).collect()
 }
 
 /// A format written in this file, which is known to be valid.

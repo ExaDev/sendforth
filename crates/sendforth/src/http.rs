@@ -39,6 +39,8 @@ pub struct Http {
     writer: Client,
     authorization: Option<String>,
     patience: Duration,
+    /// Whether the caller gets an answer that leads elsewhere.
+    direct: bool,
 }
 
 impl Http {
@@ -48,23 +50,24 @@ impl Http {
     ///
     /// Fails when the system's TLS setup cannot be read.
     pub fn new(authorization: Option<String>) -> Result<Self> {
-        let client = |policy| {
-            Client::builder()
-                .user_agent(concat!("sendforth/", env!("CARGO_PKG_VERSION")))
-                // An upload takes as long as its size and the line allow, so only the connection has a limit.
-                .timeout(None)
-                .connect_timeout(Duration::from_secs(30))
-                .redirect(policy)
-                .build()
-                .context("the HTTP client cannot start")
-        };
         // Its body can hold a credential, so it never goes to another host. The other statuses would turn it into a request that changes nothing and seems to have worked.
         let same_request = Policy::custom(|attempt| {
             let keeps = matches!(attempt.status(), StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT);
             let stays = attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin());
             if keeps && stays && attempt.previous().len() < REDIRECTS { attempt.follow() } else { attempt.stop() }
         });
-        Ok(Self { reader: client(Policy::limited(REDIRECTS))?, writer: client(same_request)?, authorization, patience: LONGEST_WAIT })
+        let (reader, writer) = (client(Policy::limited(REDIRECTS))?, client(same_request)?);
+        Ok(Self { reader, writer, authorization, patience: LONGEST_WAIT, direct: false })
+    }
+
+    /// A client without a credential that is led nowhere. An answer that names another address is a result, whose `location` header the caller reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the system's TLS setup cannot be read.
+    pub fn direct() -> Result<Self> {
+        let client = client(Policy::none())?;
+        Ok(Self { reader: client.clone(), writer: client, authorization: None, patience: LONGEST_WAIT, direct: true })
     }
 
     /// The same client, which waits for no server. [`asked_to_wait`] tells the caller for how long to.
@@ -107,7 +110,7 @@ impl Http {
                 _ => {
                     let response = response?;
                     let status = response.status();
-                    if status.is_client_error() || status.is_server_error() || (status.is_redirection() && !reads) {
+                    if status.is_client_error() || status.is_server_error() || (status.is_redirection() && !reads && !self.direct) {
                         let again = wait.filter(|_| !is_gateway(status));
                         let message = explain(response);
                         return Err(Refused { method: method.clone(), url: url.to_owned(), status, message, again }.into());
@@ -158,6 +161,17 @@ impl Http {
     pub fn tell(&self, method: &Method, url: &str, body: Option<&serde_json::Value>) -> Result<()> {
         self.send(method, url, &|request| Ok(if let Some(body) = body { request.json(body) } else { request })).map(|_| ())
     }
+}
+
+fn client(policy: Policy) -> Result<Client> {
+    Client::builder()
+        .user_agent(concat!("sendforth/", env!("CARGO_PKG_VERSION")))
+        // An upload takes as long as its size and the line allow, so only the connection has a limit.
+        .timeout(None)
+        .connect_timeout(Duration::from_secs(30))
+        .redirect(policy)
+        .build()
+        .context("the HTTP client cannot start")
 }
 
 /// Reads a JSON answer.
@@ -232,8 +246,9 @@ fn explain(response: Response) -> String {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
         return text.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
     };
-    let detail =
-        ["/message", "/error", "/errors/0/detail", "/detail", "/error_description"].iter().find_map(|at| json.pointer(at)?.as_str());
+    let detail = ["/message", "/error", "/error/message", "/errors/0/detail", "/detail", "/error_description"]
+        .iter()
+        .find_map(|at| json.pointer(at)?.as_str());
     let more = json.pointer("/errors").filter(|_| detail.is_some_and(|detail| detail.contains("Validation"))).map(ToString::to_string);
     [detail.map(str::to_owned), more].into_iter().flatten().reduce(|all, next| format!("{all} {next}")).unwrap_or_else(|| json.to_string())
 }
@@ -303,6 +318,9 @@ mod tests {
             // A renamed repository is somewhere else on the same host.
             assert!(http.json::<serde_json::Value>(&method, &format!("{url}/here/307"), &body).is_ok());
         }
+        // A caller that asks for it gets the address instead, and nothing goes there.
+        let answer = Http::direct().unwrap().send(&Method::POST, &format!("{url}/away/303"), &Ok).unwrap();
+        assert_eq!(answer.headers()["location"], format!("{other}/there"));
         assert_eq!(*seen.lock().unwrap(), []);
         assert!(own.lock().unwrap().contains(&("PUT /there".to_owned(), true)));
         assert!(http.get::<serde_json::Value>(&format!("{url}/away/302")).is_ok());

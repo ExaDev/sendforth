@@ -19,6 +19,8 @@ pub(crate) const MINISIGN: [&str; 2] = ["MINISIGN_PRIVATE_KEY", "MINISIGN_PASSWO
 /// A cosign private key and its password.
 pub(crate) const COSIGN: [&str; 2] = ["COSIGN_PRIVATE_KEY", "COSIGN_PASSWORD"];
 
+/// The two parts of a user token of Maven Central.
+pub(crate) const MAVEN_CENTRAL: [&str; 2] = ["MAVEN_CENTRAL_USERNAME", "MAVEN_CENTRAL_PASSWORD"];
 /// The SSH key of an account at the AUR.
 pub(crate) const AUR: [&str; 1] = ["AUR_SSH_PRIVATE_KEY"];
 /// The key for a Chocolatey feed.
@@ -50,8 +52,20 @@ pub(crate) fn file(value: &str) -> Vec<u8> {
 
 /// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
 pub(crate) fn withhold(command: &mut Command) {
-    for name in
-        [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY, &GPG, &MINISIGN, &COSIGN, &AUR, &CHOCOLATEY, &SDKMAN, &SNAPCRAFT].concat()
+    for name in [
+        &APPLE_CERTIFICATE[..],
+        &APPLE_INSTALLER,
+        &APPLE_NOTARY,
+        &GPG,
+        &MINISIGN,
+        &COSIGN,
+        &MAVEN_CENTRAL,
+        &AUR,
+        &CHOCOLATEY,
+        &SDKMAN,
+        &SNAPCRAFT,
+    ]
+    .concat()
     {
         command.env_remove(name);
     }
@@ -72,6 +86,9 @@ pub(crate) fn absent(config: &Config) -> Vec<String> {
         let step = format!("`build` of the macOS targets of {name}");
         let installer = macos.signature == MacSignature::DeveloperId && macos.formats.contains(&MacFormat::Pkg);
         needed.push((if installer { format!("{step}, with an installer certificate,") } else { step }, names));
+    }
+    if config.publish.maven.is_some() {
+        needed.push(("`publish maven`".to_owned(), MAVEN_CENTRAL.into_iter().chain(GPG.first().copied()).collect()));
     }
     let taps = &config.taps;
     for (step, used, names) in [
@@ -124,7 +141,7 @@ mod tests {
     #[test]
     fn a_missing_secret_is_named_with_the_step_that_needs_it() {
         let config: Config = toml::from_str(
-            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n",
+            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[publish.maven]\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n",
         )
         .unwrap();
         let notes = absent(&config).join("\n");
@@ -135,6 +152,7 @@ mod tests {
             "GPG_PRIVATE_KEY",
             "`tap aur` needs AUR_SSH_PRIVATE_KEY",
             "SDKMAN_VENDOR_PASSWORD",
+            "`publish maven` needs MAVEN_CENTRAL_USERNAME",
             "SENDFORTH_TEST_NO_SUCH_KEY",
             "id-token",
             "example.com/demo",

@@ -232,9 +232,10 @@ impl Registry for Index {
         token(TOKENS).is_some() || identity::is_available(IDENTITY)
     }
 
-    fn first(&self, name: &str) -> First {
+    fn first(&self, name: &str) -> Option<First> {
         let official = self.host == "pypi.org";
-        First {
+        Some(First {
+            before: None,
             token: if official {
                 "make one for the whole account at https://pypi.org/manage/account/token/ and set it in PYPI_TOKEN".to_owned()
             } else {
@@ -245,7 +246,7 @@ impl Registry for Index {
                 format!("a pending publisher for {name}, {workflow} at https://pypi.org/manage/account/publishing/, which needs no token")
             }),
             afterwards: official.then(|| format!("https://pypi.org/manage/project/{}/settings/publishing/", normalise_python(name))),
-        }
+        })
     }
 }
 

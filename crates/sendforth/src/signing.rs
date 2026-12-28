@@ -237,14 +237,14 @@ impl Cosign {
 }
 
 /// Where `gpg` finds the key: a directory of this process alone, or the user's own.
-struct GpgHome {
+pub(crate) struct GpgHome {
     directory: Option<TempDir>,
     key: Option<String>,
     armor: bool,
 }
 
 impl GpgHome {
-    fn open(settings: &Gpg) -> Result<Self> {
+    pub(crate) fn open(settings: &Gpg) -> Result<Self> {
         let [key, _] = GPG;
         let directory = credentials::variable(key).map(|_| tempfile::tempdir()).transpose()?;
         let home = Self { directory, key: settings.key.clone(), armor: settings.armor };
@@ -281,7 +281,8 @@ impl GpgHome {
         Ok(output.stdout)
     }
 
-    fn sign(&self, file: &Path, output: &Path) -> Result<()> {
+    /// Writes the detached signature of `file` to `output`.
+    pub(crate) fn sign(&self, file: &Path, output: &Path) -> Result<()> {
         let [_, passphrase] = GPG;
         // The passphrase goes through a pipe, because every user of the machine can read the arguments of a process.
         let mut arguments = vec!["--pinentry-mode", "loopback", "--passphrase-fd", "0"];

@@ -172,7 +172,8 @@ fn check_repository(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn tap_token() -> Option<String> {
+/// The token for other repositories.
+pub(crate) fn tap_token() -> Option<String> {
     std::env::var(TOKEN).ok().filter(|token| !token.is_empty())
 }
 
@@ -211,7 +212,7 @@ fn push(session: &mut Session, repository: Option<&str>, files: &[(String, File)
     let scratch = tempfile::tempdir()?;
     let (git, remote, branch) = match repository {
         None => (session.git.clone(), "origin".to_owned(), session.branch()?.to_owned()),
-        Some(repository) => elsewhere(&host(plan.url.as_deref())?, repository, scratch.path())?,
+        Some(repository) => elsewhere(&host(plan.url.as_deref())?, repository, scratch.path(), tap_token().as_deref())?,
     };
     let mut releases: Vec<String> = Vec::new();
     for unit in plan.units() {
@@ -228,11 +229,11 @@ fn push(session: &mut Session, repository: Option<&str>, files: &[(String, File)
 }
 
 /// An empty clone in `scratch`, the address and the default branch of another repository of the forge at `host`.
-pub(crate) fn elsewhere(host: &str, repository: &str, scratch: &Path) -> Result<(Git, String, String)> {
+pub(crate) fn elsewhere(host: &str, repository: &str, scratch: &Path, token: Option<&str>) -> Result<(Git, String, String)> {
     check_repository(repository)?;
     let git = Git::bare(scratch);
     git.run(["init", "--quiet", "--bare"], &[])?;
-    let git = if let Some(token) = tap_token() { git.with_token(host, &token) } else { git };
+    let git = if let Some(token) = token { git.with_token(host, token) } else { git };
     let url = format!("{host}/{repository}.git");
     let head = git.text(["ls-remote", "--symref", &url, "HEAD"])?;
     let branch = head.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"));

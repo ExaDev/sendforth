@@ -32,6 +32,7 @@ flate2 = "1.1"
 httpdate = "1"
 jiff = "1.1"
 jsonc-parser.workspace = true
+md-5 = "0.11"
 minisign = "0.11"
 oci-client = { version = "0.20", default-features = false, features = ["blocking", "rustls-tls"] }
 ratatui = "0.30"
@@ -54,6 +55,7 @@ sigstore-sign = { version = "0.18", default-features = false, features = ["aws-l
 tar = "0.4"
 tempfile = "3"
 thiserror.workspace = true
+tiny_http = "0.12"
 tokio = { version = "1.55", features = ["rt"] }
 toml.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -62,4 +64,3 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 jiff = "1.1"
 jsonschema = { version = "0.67", default-features = false }
 sha2 = "0.11"
-tiny_http = "0.12"

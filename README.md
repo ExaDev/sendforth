@@ -127,7 +127,7 @@ repository = "microsoft/winget-pkgs"
 
 ### Versions
 
-sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Ansible collections and roles, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
+sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Maven, Gradle, Dart, CocoaPods, JSR, Ansible collections and roles, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
@@ -146,13 +146,28 @@ branches = ["[0-9]*.x", "main", "next", { name = "beta", prerelease = "beta" }]
 | `beta` | `1.3.0-beta.1` and so on, for the channel `beta` |
 | `1.x` or `1.2.x` | Only versions in that range, for the npm dist-tag `release-1.x` |
 
-A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, `image` moves tags such as `latest` to the image that is there, and `finalise` changes the release. `plan --github-output` says so with `promote`, for the `if` of those jobs. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on.
+A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, `image` moves tags such as `latest` to the image that is there, and `finalise` changes the release. `plan --github-output` says so with `promote`, for the `if` of those jobs. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on. No other registry has channels: there, a version from `next` is the newest one for everyone. On Maven Central a prerelease is too, for a build that asks for `LATEST` or `RELEASE`.
 
 ### Registries
 
-`publish.cargo`, `publish.npm`, `publish.python` and `publish.galaxy` name what goes where. `sendforth pack` makes the packages, and `sendforth publish <registry>` uploads those that are missing. It uses the identity of a GitHub workflow or a token from the environment.
+`sendforth pack` makes the packages with each language's own tool, and `sendforth publish <registry>` uploads those that are missing, from a job that builds nothing.
 
-- **The first version** of a crate or an npm package needs a token, because only a package that exists can have a trusted publisher. `publish` checks this before it uploads anything, and says which token to make. PyPI can trust a workflow before the project exists.
+| `publish.` | Goes to | Credential |
+|---|---|---|
+| `cargo` | crates.io | The workflow's identity, or `CARGO_REGISTRY_TOKEN` |
+| `npm` | npm | The workflow's identity, or `NPM_TOKEN` |
+| `python` | PyPI | The workflow's identity, or `PYPI_TOKEN` |
+| `galaxy` | Ansible Galaxy | `ANSIBLE_GALAXY_TOKEN` |
+| `jsr` | JSR | The workflow's identity, or `JSR_TOKEN` |
+| `dart` | pub.dev | The workflow's identity, or `PUB_TOKEN`. pub.dev takes the identity only of a workflow that runs for a tag, so publish from one with `on: workflow_dispatch`, and start it after the release with `gh workflow run <file> --ref <tag>`. |
+| `maven` | Maven Central | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` |
+| `go` | The Go module proxy, which reads the tag | None |
+| `cocoapods` | A repository of podspecs that you name, because [the CocoaPods trunk takes no new versions](https://blog.cocoapods.org/CocoaPods-Specs-Repo/) | `SENDFORTH_TAP_TOKEN` |
+
+sendforth looks for Maven, Gradle, Dart, CocoaPods and JSR packages only when the configuration has their registry, or names one of them under `packages`.
+
+- **Another address** for a registry, the AUR, Chocolatey or SDKMAN gets a credential only when the job names its host in `SENDFORTH_REGISTRIES`.
+- **The first version** of a crate, an npm package or a Dart package needs a token, because only a package that exists can have a trusted publisher. `publish` checks this before it uploads anything, and says which token to make. PyPI can trust a workflow before the project exists.
 - **A registry that limits uploads** is waited for up to `--wait` minutes. Then the step fails and names what is left, which the same step or the next release publishes.
 - **Ansible Galaxy** gets a collection from its `galaxy.yml`, built with `ansible-galaxy`, or imports a role that is a repository of its own.
 

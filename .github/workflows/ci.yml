@@ -66,7 +66,7 @@ jobs:
       - if: runner.os != 'Linux'
         run: cargo test --package sendforth --test release --locked -- --ignored installing
 
-  # The files for package managers, read and installed by those package managers.
+  # The files for package managers, read and installed by those package managers, and the packages that each language's own tool makes.
   managers:
     strategy:
       fail-fast: false
@@ -88,6 +88,7 @@ jobs:
       - if: runner.os == 'Linux'
         env:
           ASDF: 0.20.2
+          DART: 3.14.4
           GOFISH: 0.15.0
           JBANG: 0.145.0
           KREW: 0.5.0
@@ -99,7 +100,8 @@ jobs:
           get "https://github.com/kubernetes-sigs/krew/releases/download/v$KREW/krew-linux_amd64.tar.gz" | tar -xz ./krew-linux_amd64 && mv krew-linux_amd64 bin/kubectl-krew
           get "https://github.com/jbangdev/jbang/releases/download/v$JBANG/jbang-$JBANG.tar" | tar -x
           GOBIN="$PWD/bin" go install "github.com/fishworks/gofish/cmd/gofish@v$GOFISH"
-          printf '%s\n' ~/tools/bin ~/tools/jbang-$JBANG/bin ~/.krew/bin >> "$GITHUB_PATH"
+          get "https://storage.googleapis.com/dart-archive/channels/stable/release/$DART/sdk/dartsdk-linux-x64-release.zip" > dart.zip && unzip -q dart.zip
+          printf '%s\n' ~/tools/bin ~/tools/jbang-$JBANG/bin ~/tools/dart-sdk/bin ~/.krew/bin >> "$GITHUB_PATH"
       - if: runner.os == 'macOS'
         env:
           MACPORTS: 2.12.7

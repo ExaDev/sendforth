@@ -15,7 +15,7 @@ use sendforth_core::filter;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::Protocol;
-use sendforth_core::publishable::obstacles;
+use sendforth_core::publishable::{go_versions, obstacles};
 use sendforth_core::tap::{TapError, assumed_assets, deliveries};
 use sendforth_core::template::TemplateData;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ impl Operation for Check {
                     findings.problems.push(Problem { subject: "the new versions".to_owned(), message: format!("{error:#}") });
                 }
                 let mut obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
+                obstacles.extend(go_versions(&plan));
                 obstacles.extend(buildable::obstacles(&repository.files, &plan));
                 findings.problems.extend(obstacles.into_iter().map(|found| Problem { subject: found.file, message: found.problem }));
                 findings.problems.extend(taps(&plan));
