@@ -199,7 +199,7 @@ A merge from `beta` into `main` makes the full release. A merge from `next` give
 
 ### Registries
 
-`sendforth pack` makes the packages with each language's own tool, and `sendforth publish <registry>` uploads those that are missing, from a job that builds nothing.
+`sendforth pack` makes the packages with each language's own tool, and `sendforth publish <registry>` uploads those that are missing, from a job that builds nothing. `sendforth pack --plan plan.json npm` packs for that registry only, so that a job needs only the tools of one language.
 
 | `publish.` | Goes to | Credential |
 |---|---|---|

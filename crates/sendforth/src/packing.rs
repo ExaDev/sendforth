@@ -3,7 +3,7 @@
 use crate::building::{Content, Member, tool, write_zip};
 use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
-use crate::registry;
+use crate::registry::{self, Kind};
 use crate::releasing::write_manifests;
 use crate::steps::{Report, Session};
 use anyhow::{Context as _, Result, ensure};
@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use sendforth_core::config::Ecosystem;
 use sendforth_core::filter;
 use sendforth_core::manifest::parse;
+use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +37,10 @@ pub struct PackInput {
     #[arg(long, value_name = "DIRECTORY", default_value = "packages")]
     #[serde(default = "output")]
     output: PathBuf,
+    /// The registries to pack for, so that each job needs only the tools of its languages. All of them when left out.
+    #[arg(value_enum, value_name = "REGISTRY")]
+    #[serde(default)]
+    only: Vec<Kind>,
 }
 
 fn output() -> PathBuf {
@@ -55,18 +60,19 @@ impl Operation for Pack {
         let output = std::path::absolute(&input.output)?;
         let earlier: BTreeSet<String> = session.plan.unpublished.iter().map(|entry| entry.commit.clone()).collect();
         for commit in earlier {
-            session.at(&commit, |session| pack(session, &output))?;
+            session.at(&commit, |session| pack(session, &input.only, &output))?;
         }
-        pack(&mut session, &output)?;
+        pack(&mut session, &input.only, &output)?;
         Ok(session.report)
     }
 }
 
-/// Packs the releases of the session's plan from its working tree.
-fn pack(session: &mut Session, output: &Path) -> Result<()> {
+/// Packs the releases of the session's plan from its working tree, or `only` those for some registries.
+fn pack(session: &mut Session, only: &[Kind], output: &Path) -> Result<()> {
     let plan = session.plan.clone();
+    let is_wanted = |package: &Package| package.published && (only.is_empty() || only.iter().any(|kind| kind.takes(package)));
     let of = |ecosystem| -> Vec<&Release> {
-        plan.releases.iter().filter(|release| release.package.published && release.package.ecosystem == ecosystem).collect()
+        plan.releases.iter().filter(|release| release.package.ecosystem == ecosystem && is_wanted(&release.package)).collect()
     };
     let (crates, npm, mut python, galaxy) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python), of(Ecosystem::Galaxy));
     // A build makes the wheels of one without a manifest, and it has no source to pack.
