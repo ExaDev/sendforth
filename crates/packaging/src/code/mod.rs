@@ -4,8 +4,10 @@
 
 pub mod go;
 pub mod java;
+pub mod javascript;
 pub mod ruby;
 pub mod swift;
+pub mod typescript;
 
 /// A source file.
 #[derive(Clone, Debug, Default)]

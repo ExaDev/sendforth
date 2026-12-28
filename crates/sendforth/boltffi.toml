@@ -34,6 +34,9 @@ package_id = "ExaDev.Sendforth"
 authors = ["ExaDev"]
 project_url = "https://github.com/ExaDev/sendforth"
 
+[targets.node]
+enabled = true
+
 [targets.android]
 enabled = false
 
