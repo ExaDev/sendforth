@@ -31,13 +31,13 @@ pub struct Part {
     /// The heading.
     pub title: String,
     /// The lines under it, gathered by scope when the configuration asks for that. Otherwise there is one group with no scope.
-    pub groups: Vec<Lines>,
+    pub groups: Vec<ScopeLines>,
 }
 
 /// Lines that belong together.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Lines {
+pub struct ScopeLines {
     /// The scope they share.
     pub scope: Option<String>,
     /// The lines.
@@ -113,7 +113,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         .map(|other| Line { scope: None, text: format!("{} {}", other.package.name, other.version), commit: None, references: Vec::new() })
         .collect();
     if !updated.is_empty() {
-        sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![Lines { scope: None, lines: updated }] });
+        sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![ScopeLines { scope: None, lines: updated }] });
     }
     let compare = url.zip(unit.previous()).map(|(url, previous)| format!("{url}/compare/{previous}...{}", unit.tag));
     let added = unit.releases.iter().flat_map(|release| release.added.iter().cloned()).collect();
@@ -151,7 +151,7 @@ fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, url: Op
         };
         groups.entry(group).or_default().push(line);
     }
-    Some(Part { title, groups: groups.into_iter().map(|(scope, lines)| Lines { scope, lines }).collect() })
+    Some(Part { title, groups: groups.into_iter().map(|(scope, lines)| ScopeLines { scope, lines }).collect() })
 }
 
 impl Display for Link {
