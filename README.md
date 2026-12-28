@@ -125,6 +125,30 @@ repository = "microsoft/winget-pkgs"
 
 `sendforth tap --plan plan.json winget aur` writes for those two only, so that a job holds no other credential.
 
+### From another language
+
+sendforth is a library too. Every package below holds the program's own code, so it needs git and nothing else.
+
+| | |
+|---|---|
+| Go | `go get github.com/ExaDev/sendforth`. The first call fetches the library for your platform and checks its digest. |
+| Swift on macOS | `.package(url: "https://github.com/ExaDev/sendforth", from: "<version>")` |
+| Java and Kotlin | The `.jar` file of a [release](https://github.com/ExaDev/sendforth/releases). It is a Gradle plugin and a Maven plugin as well, with a task or goal for each operation. |
+| Python, .NET and Ruby | The `.whl`, `.nupkg` and `.gem` files of a release. |
+| Any other | The `libsendforth` file for your platform. `sendforth_call` takes the name of an operation and its input as JSON, and returns JSON, which you give to `sendforth_free`. |
+
+```python
+import sendforth
+plan = sendforth.plan(".")
+print(plan.releases[0].tag)
+```
+
+```groovy
+// build.gradle; `gradle sendforthPlan --arguments=--output --arguments=plan.json` runs it
+buildscript { dependencies { classpath files("sendforth-<version>.jar") } }
+apply plugin: "io.exadev.sendforth"
+```
+
 ### Versions
 
 sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Maven, Gradle, Dart, CocoaPods, JSR, Ansible collections and roles, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
