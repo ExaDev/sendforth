@@ -1,15 +1,17 @@
-//! Installers and lists of components, over a plan.
+//! Installers, lists of components, signatures and images, over a plan.
 
 use crate::support::Fixture;
 use sendforth_core::build::Prepared;
 use sendforth_core::buildable::obstacles;
+use sendforth_core::channel::{Track, TrackKind};
+use sendforth_core::image::PreparedImage;
 use sendforth_core::plan::Plan;
 
 const GUID: &str = "6f1f3c3e-8d0a-4d2a-9d3b-5a9a1c4d7e2f";
 
 fn fixture() -> Fixture {
     let manifest = "[package]\nname='demo'\nversion='1.0.0'\ndescription='A demo.'\nlicense='MIT'";
-    Fixture::new(&[("Cargo.toml", manifest), ("a.plist", "")]).tag(&["v1.0.0"])
+    Fixture::new(&[("Cargo.toml", manifest), ("a.plist", ""), ("Dockerfile", "")]).tag(&["v1.0.0"])
 }
 
 fn planned(config: &str) -> Plan {
@@ -66,4 +68,60 @@ fn what_would_stop_a_build_is_found_before_it_starts() {
     let fixture =
         Fixture::new(&[("Cargo.toml", "[package]\nname='demo'\nversion='2026.1.0'")]).tag(&["v2026.1.0"]).touch("feat: x", "a.rs");
     assert!(obstacles(&fixture.repository().files, &fixture.plan(&large))[0].problem.contains("cannot hold the version 2026.2.0"));
+    assert!(wrong("[sign.sigstore]\nlog = false\n").contains("worth nothing without the log"));
+    assert!(wrong("[sign.services]\nfulcio = 'https://example.com'\n").contains("needs `rekor` or `timestamp`"));
+}
+
+const IMAGE: &str = "[build.demo]\ntargets = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin']\n[images.demo]\nnames = ['ghcr.io/{repository}']\n";
+
+#[test]
+fn an_image_that_could_not_run_is_found_before_it_is_made() {
+    assert!(wrong(IMAGE).contains("several Linux targets for amd64"));
+    let with = |rest: &str| wrong(&format!("{IMAGE}{rest}"));
+    assert_eq!(with("targets = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']\n"), "");
+    assert!(with("targets = ['x86_64-unknown-linux-gnu']\n").contains("needs a C library"));
+    assert_eq!(with("targets = ['x86_64-unknown-linux-gnu']\nbase = 'debian:stable-slim'\n"), "");
+    assert_eq!(with("targets = ['x86_64-unknown-linux-gnu']\ndockerfile = 'Dockerfile'\narguments = {A = '{version}'}\n"), "");
+    let one = "targets = ['x86_64-unknown-linux-musl']\n";
+    for (rest, expected) in [
+        ("targets = ['x86_64-unknown-freebsd']\n".to_owned(), "is not a target of its build"),
+        (format!("{one}tags = ['{{nmae}}']\n"), "{nmae}"),
+        (format!("{one}arguments = {{A = 'b'}}\n"), "are for your own `dockerfile`"),
+        (format!("{one}dockerfile = 'Other'\n"), "Other is not in the repository"),
+        ("build = 'other'\n".to_owned(), "is not under `build`"),
+    ] {
+        assert!(with(&rest).contains(expected), "{rest}: {}", with(&rest));
+    }
+}
+
+#[test]
+fn an_image_has_the_versions_tags_and_a_prerelease_moves_none() {
+    let config = format!(
+        "{IMAGE}targets = ['x86_64-unknown-linux-musl']\ntags = ['latest', '{{major}}.{{minor}}', 'v{{version}}']\nlabels = {{team = '{{name}}'}}\n"
+    );
+    let plan = planned(&config);
+    let images = PreparedImage::all(&plan).unwrap();
+    let tags = |image: &PreparedImage<'_>| image.tags().unwrap().into_iter().map(|tag| (tag.name, tag.fixed)).collect::<Vec<_>>();
+    assert_eq!(tags(&images[0]), [("v1.1.0".to_owned(), true), ("latest".to_owned(), false), ("1.1".to_owned(), false)]);
+    assert_eq!(images[0].names().unwrap(), ["ghcr.io/demo"]);
+    let labels = images[0].labels().unwrap();
+    assert_eq!(labels["org.opencontainers.image.revision"], plan.head);
+    assert_eq!((labels["org.opencontainers.image.created"].as_str(), labels["team"].as_str()), ("1970-01-01T00:00:00Z", "demo"));
+    for (kind, channel, moves) in
+        [(TrackKind::Release, "latest", true), (TrackKind::Maintenance, "1.x", true), (TrackKind::Release, "next", false)]
+    {
+        let mut other = plan.clone();
+        other.track = Some(Track { kind, channel: channel.to_owned(), prerelease: None });
+        assert_eq!(tags(&PreparedImage::all(&other).unwrap()[0]).len(), if moves { 3 } else { 1 }, "{channel}");
+    }
+    let mut early = plan.clone();
+    early.releases[0].version = "2.0.0-rc.1+b".parse().unwrap();
+    assert_eq!(tags(&PreparedImage::all(&early).unwrap()[0]), [("v2.0.0-rc.1-b".to_owned(), true)]);
+}
+
+#[test]
+fn a_signature_is_told_from_the_file_it_signs() {
+    let sign = planned("[sign]\nminisign = true\n[sign.sigstore]\n[sign.gpg]\narmor = false\n").config.sign;
+    assert_eq!(sign.extensions(), [".sigstore.json", ".sig", ".minisig"]);
+    assert_eq!((sign.signed("a.tar.gz.sig"), sign.signed("a.tar.gz"), sign.signed("a.asc")), (Some("a.tar.gz"), None, None));
 }

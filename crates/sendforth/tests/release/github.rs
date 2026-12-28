@@ -1,5 +1,6 @@
 //! A server that answers as GitHub's API does, for one repository, and remembers what it was told.
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -13,6 +14,8 @@ pub struct State {
     pub pulls: Vec<Value>,
     /// The releases of other repositories, by repository and tag.
     pub published: BTreeMap<String, Value>,
+    /// The signed statements that were stored.
+    pub attestations: Vec<Value>,
     /// The content of each asset, by id.
     files: Vec<(u64, Vec<u8>)>,
     /// Every request that changes something.
@@ -144,6 +147,25 @@ impl State {
                     release["assets"].as_array_mut().unwrap().retain(|asset| !is(asset, "id", id));
                 }
                 (204, Vec::new())
+            }
+            (Method::Post, ["attestations"]) => {
+                self.attestations.push(sent["bundle"].clone());
+                (201, json!({"id": self.attestations.len()}).to_string().into_bytes())
+            }
+            (Method::Get, ["attestations", digest]) => {
+                let statement = |bundle: &Value| -> Value {
+                    let payload = bundle["dsseEnvelope"]["payload"].as_str().unwrap();
+                    serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(payload).unwrap()).unwrap()
+                };
+                let kind = query.strip_prefix("predicate_type=").unwrap().replace("%3A", ":").replace("%2F", "/");
+                let fits = |bundle: &&Value| {
+                    let statement = statement(bundle);
+                    let digest = digest.strip_prefix("sha256:").unwrap();
+                    let about = |subject: &Value| subject["digest"]["sha256"] == digest;
+                    statement["predicateType"] == kind.as_str() && statement["subject"].as_array().unwrap().iter().any(about)
+                };
+                let found: Vec<Value> = self.attestations.iter().filter(fits).map(|bundle| json!({"bundle": bundle})).collect();
+                ok(json!({"attestations": found}))
             }
             (Method::Get, ["issues"]) => ok(json!(self.issues.iter().filter(|issue| issue["state"] == "open").collect::<Vec<_>>())),
             (Method::Post, ["issues"]) => {

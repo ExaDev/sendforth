@@ -16,6 +16,7 @@ pub mod config;
 pub mod document;
 pub mod filter;
 pub mod history;
+pub mod image;
 pub mod manifest;
 pub mod notes;
 pub mod packages;

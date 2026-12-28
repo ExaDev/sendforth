@@ -2,6 +2,7 @@
 
 use crate::digest;
 use crate::forge::{Content, Forge, Published};
+use crate::images;
 use crate::operation::{Context, Effect, Operation};
 use crate::promoting;
 use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags};
@@ -44,7 +45,7 @@ pub struct UploadInput {
 }
 
 /// Every file in these paths, by name.
-fn collect(paths: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
+pub(crate) fn collect(paths: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
     let mut found = BTreeMap::new();
     let mut pending = paths.to_vec();
     while let Some(path) = pending.pop() {
@@ -64,12 +65,21 @@ fn collect(paths: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
     Ok(found)
 }
 
-/// The files that the builds of each tag make, by tag.
+/// These files and the signature that `sign` makes of each.
+fn with_signatures(plan: &Plan, mut files: Vec<String>) -> Vec<String> {
+    let signed = files.iter().filter(|name| !name.ends_with(".sha256"));
+    let extensions = plan.config.sign.extensions();
+    let signatures: Vec<String> = signed.flat_map(|name| extensions.iter().map(move |extension| format!("{name}{extension}"))).collect();
+    files.extend(signatures);
+    files
+}
+
+/// The files that the builds of each tag make and their signatures, by tag.
 pub(crate) fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for job in &plan.jobs {
         let prepared = Prepared::new(plan, &job.build, &job.target)?;
-        names.entry(prepared.release.tag.clone()).or_default().extend(prepared.assets());
+        names.entry(prepared.release.tag.clone()).or_default().extend(with_signatures(plan, prepared.assets()));
     }
     Ok(names)
 }
@@ -103,7 +113,7 @@ fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &st
 }
 
 /// Reads the record of a build.
-fn read_record(bytes: &[u8]) -> Result<Record> {
+pub(crate) fn read_record(bytes: &[u8]) -> Result<Record> {
     serde_json::from_slice(bytes).context("the record of a build is not one that this version of sendforth wrote")
 }
 
@@ -114,6 +124,20 @@ fn own_checksum(release: &Published, name: &str, scratch: &Path) -> Result<Optio
     let file = scratch.join(name);
     std::fs::write(&file, format!("{}  {of}\n", there.asset.sha256))?;
     Ok(Some(file))
+}
+
+/// Why the signature `name` of the file `of` does not go to the release: the release keeps a file that another build made, and the signature is of this one's. `rebuilt` says whether a build makes the file.
+fn unfit(release: &Published, name: &str, of: &str, signature: &Path, rebuilt: bool) -> Result<Option<String>> {
+    let there = release.assets.iter().find(|attached| attached.complete && attached.asset.name == of);
+    // A draft takes any other file as it is now.
+    let Some(there) = there.filter(|_| rebuilt || !release.draft) else { return Ok(None) };
+    let signed = signature.with_file_name(of);
+    ensure!(signed.is_file(), "`{name}` is here without `{of}`, so nothing shows that it signs the one that the release has; give both");
+    if there.asset.sha256 == digest::of(File::open(signed)?)? {
+        return Ok(None);
+    }
+    let how = if release.draft { format!("; delete `{of}` from the draft to take both from this build") } else { String::new() };
+    Ok(Some(format!("left out `{name}`, which does not sign the `{of}` that the release {} has from another build{how}", release.url)))
 }
 
 impl Operation for Upload {
@@ -146,9 +170,11 @@ impl Operation for Upload {
             let paths = made.map(|(_, file)| Ok(std::path::absolute(file)?.display().to_string())).collect::<Result<Vec<_>>>()?;
             for (name, file) in files {
                 let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
+                // Two signatures of one file differ, whoever made the file.
+                let signed = session.plan.config.sign.signed(&name).map(str::to_owned);
                 let by_name = match records.get(&name) {
                     Some(tag) => Some(tag.clone()),
-                    None => made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256")?)),
+                    None => made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256").or(signed.as_deref())?)),
                 };
                 let rebuilt = by_name.is_some();
                 let tag = match (by_name.or_else(|| input.tag.clone()), units.as_slice()) {
@@ -169,6 +195,14 @@ impl Operation for Upload {
                     // Only a draft is checked against its records, and nobody else has a use for them.
                     Some(release) if name.ends_with(RECORD) && !release.draft => {}
                     Some(release) => {
+                        if let Some(of) = &signed
+                            && let Some(note) = unfit(&release, &name, of, &file, rebuilt)?
+                        {
+                            session.report.notes.push(note);
+                            continue;
+                        }
+                        // A draft takes the newest of a file that no build makes, and so its newest signature.
+                        let rebuilt = rebuilt || (signed.is_some() && !release.draft);
                         let file = own_checksum(&release, &name, scratch.path())?.unwrap_or(file);
                         attach(&mut session.report, forge.as_ref(), &release, &name, &file, rebuilt)?;
                     }
@@ -208,9 +242,12 @@ impl Operation for Finalise {
                 let mut ready = Vec::new();
                 for unit in plan.units() {
                     if let Some(release) = complete(session, forge.as_ref(), &plan, &unit, expected.get(unit.tag))? {
-                        listed.push_str(&list(&release));
+                        listed.push_str(&list(&plan, &release));
                         ready.push((unit, release));
                     }
+                }
+                if ready.iter().any(|(_, release)| release.draft) && !session.report.dry_run {
+                    images::check_pushed(&plan)?;
                 }
                 if ready.iter().any(|(_, release)| release.draft) || (session.report.dry_run && !plan.releases.is_empty()) {
                     let file = tempfile::NamedTempFile::new()?;
@@ -246,13 +283,14 @@ impl Operation for Finalise {
     }
 }
 
-/// The checksum of each file of a release, in the form that `sha256sum --check` reads.
-fn list(release: &Published) -> String {
+/// The checksum of each file of a release except the signatures, in the form that `sha256sum --check` reads.
+fn list(plan: &Plan, release: &Published) -> String {
     let listed: BTreeMap<&str, &str> = release
         .assets
         .iter()
         .map(|attached| &attached.asset)
         .filter(|asset| asset.name != CHECKSUMS && !asset.name.ends_with(".sha256") && !asset.name.ends_with(RECORD))
+        .filter(|asset| plan.config.sign.signed(&asset.name).is_none())
         .map(|asset| (asset.name.as_str(), asset.sha256.as_str()))
         .collect();
     listed.iter().map(|(name, sha256)| format!("{sha256}  {name}\n")).collect()
@@ -277,7 +315,7 @@ fn recorded(forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published
             continue;
         }
         match has(record) {
-            Some(attached) => wanted.extend(read_record(&forge.read(attached.id)?)?.files),
+            Some(attached) => wanted.extend(with_signatures(plan, read_record(&forge.read(attached.id)?)?.files)),
             None => {
                 wanted.insert(record.clone());
             }
@@ -320,7 +358,7 @@ fn complete(
         missing.join(", ")
     );
 
-    let list = list(&release);
+    let list = list(plan, &release);
     if has_list(settings.checksums) && !list.is_empty() {
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(CHECKSUMS);

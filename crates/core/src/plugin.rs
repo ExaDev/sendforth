@@ -138,7 +138,7 @@ pub enum Call {
         /// The plan.
         plan: Box<Plan>,
     },
-    /// `release`, `upload`, `finalise`, `tap` or `publish plugins` failed. A failed upload to one of sendforth's own registries is not reported, because no plugin starts in a job that may publish there. The answer is a [`StepAnswer`].
+    /// `release`, `upload`, `image`, `finalise`, `tap` or `publish plugins` failed. A failed upload to one of sendforth's own registries is not reported, because no plugin starts in a job that may publish there, and nor is a failed `sign`, whose job holds the keys. The answer is a [`StepAnswer`].
     Failure {
         /// The plan.
         plan: Box<Plan>,

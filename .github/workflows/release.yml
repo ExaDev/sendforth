@@ -66,8 +66,30 @@ jobs:
           path: dist
           if-no-files-found: error
 
-  release:
+  # States which run of this workflow made each file. This is the only job with an identity, and it has neither the source nor a compiler.
+  sign:
     needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - run: chmod +x sendforth && mv sendforth.schema.json dist/
+      - run: ./sendforth sign --plan plan.json dist
+
+  release:
+    needs: [plan, build, sign]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -143,3 +165,6 @@ jobs:
           curl --fail --location --remote-name "https://github.com/ExaDev/sendforth/releases/download/$TAG/sendforth_${TAG#v}_$(dpkg --print-architecture).deb"
           sudo dpkg --install ./*.deb
           test "sendforth ${TAG#v}" = "$(/usr/bin/sendforth --version)"
+          gh attestation verify ./*.deb --repo ExaDev/sendforth
+        env:
+          GH_TOKEN: ${{ github.token }}

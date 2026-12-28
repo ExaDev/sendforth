@@ -249,3 +249,36 @@ fn the_schemas_describe_what_plugins_and_templates_get() {
     assert!(schema("template")["properties"]["notes"].is_object());
     assert_eq!(schema("configuration"), serde_json::from_str::<Value>(&demo.ok(&["schema"])).unwrap());
 }
+
+#[test]
+fn a_file_that_a_plugin_adds_to_a_build_is_signed_and_the_release_waits_for_the_signature() {
+    let target = crate::host();
+    let configuration = format!("[sign]\nminisign = true\n[build.demo]\ntargets = ['{target}']\n");
+    let Plugged { mut demo, .. } = Plugged::new(&configuration, "steps = ['build']");
+    let keys = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    demo.environment.push(("MINISIGN_PRIVATE_KEY", keys.sk.to_box(None).unwrap().into_string()));
+    demo.plan();
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    let file = |name: &str| demo.path().join("dist").join(name);
+    std::fs::rename(file("schema.json"), file("kept")).unwrap();
+    assert!(demo.error(&["sign", "--plan", "plan.json"]).contains("schema.json is not among the files"));
+    std::fs::rename(file("kept"), file("schema.json")).unwrap();
+    demo.step("sign");
+    demo.step("release");
+    std::fs::rename(file("schema.json.minisig"), demo.directory.path().join("schema.json.minisig")).unwrap();
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains("lacks schema.json.minisig"));
+    std::fs::rename(demo.directory.path().join("schema.json.minisig"), file("schema.json.minisig")).unwrap();
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    demo.step("finalise");
+    let archive = format!("demo-v1.3.0-{target}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+    let expected = [
+        "SHA256SUMS".to_owned(),
+        archive.clone(),
+        format!("{archive}.minisig"),
+        "schema.json".to_owned(),
+        "schema.json.minisig".to_owned(),
+    ];
+    assert_eq!(demo.github.assets("v1.3.0"), expected);
+}

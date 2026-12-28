@@ -14,15 +14,19 @@ use std::collections::BTreeMap;
 mod affected;
 mod branches;
 mod build;
+mod images;
 mod installers;
 mod publish;
+mod signing;
 mod steps;
 mod update;
 pub use affected::*;
 pub use branches::*;
 pub use build::*;
+pub use images::*;
 pub use installers::*;
 pub use publish::*;
+pub use signing::*;
 pub use steps::*;
 pub use update::*;
 
@@ -104,6 +108,11 @@ pub struct Config {
     /// What to compile, by name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub build: BTreeMap<String, Build>,
+    /// The container images to make from the builds, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, Image>,
+    /// How files and images are signed.
+    pub sign: Signing,
     /// The release on the forge.
     pub release: ForgeRelease,
     /// The registries that packages are published to.

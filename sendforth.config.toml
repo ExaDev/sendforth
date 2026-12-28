@@ -18,6 +18,7 @@ targets = [
   "aarch64-pc-windows-msvc",
   "x86_64-pc-windows-msvc",
 ]
+sbom = ["spdx", "cyclonedx"]
 
 [build.sendforth.archive]
 files = ["LICENSE", "README.md"]
@@ -26,6 +27,9 @@ files = ["LICENSE", "README.md"]
 formats = ["deb", "rpm", "apk"]
 maintainer = "ExaDev <noreply@github.com>"
 depends = ["git"]
+
+[sign]
+attestations = true
 
 [release]
 moving_tags = ["major"]
