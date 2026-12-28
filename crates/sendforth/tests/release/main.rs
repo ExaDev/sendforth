@@ -229,6 +229,45 @@ fn a_release_goes_from_plan_to_tap_and_a_second_run_changes_nothing() {
 }
 
 #[test]
+fn go_programs_are_built_from_the_same_list_of_targets() {
+    let target = host();
+    let demo = Demo::new();
+    let program = |name: &str| {
+        format!("package main\n\nimport \"fmt\"\n\nvar version = \"none\"\n\nfunc main() {{ fmt.Println(\"{name} \" + version) }}\n")
+    };
+    demo.commit(
+        "feat: start",
+        &[
+            ("go.mod", "module example.com/o/demo\n\ngo 1.21\n"),
+            ("cmd/demo/main.go", &program("demo")),
+            ("cmd/democtl/main.go", &program("democtl")),
+            (
+                "sendforth.toml",
+                &format!(
+                    "[build.demo]\nkind = 'go'\nbinaries = ['demo', 'democtl']\ntargets = ['{target}', 'universal-apple-darwin']\narguments = ['-ldflags=-X main.version={{version}}']\n"
+                ),
+            ),
+        ],
+    );
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    assert_eq!(demo.plan()["releases"][0]["tag"], "v0.1.0");
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.ok(&["build", "--plan", "plan.json", "--target", "universal-apple-darwin"]);
+    let dist = demo.path().join("dist");
+    for built in ["universal-apple-darwin", &target] {
+        let archive = format!("demo-v0.1.0-{built}.{}", if built.contains("windows") { "zip" } else { "tar.gz" });
+        assert!(Command::new("tar").current_dir(&dist).args(["-xf", &archive]).status().unwrap().success());
+    }
+    for name in ["demo", "democtl"] {
+        let run = Command::new(dist.join(format!("demo-v0.1.0-{target}")).join(name)).output().unwrap();
+        assert_eq!(run.stdout.trim_ascii(), format!("{name} 0.1.0").as_bytes());
+        // The first bytes of a file that holds a program for each of two processors.
+        let universal = std::fs::read(dist.join("demo-v0.1.0-universal-apple-darwin").join(name)).unwrap();
+        assert_eq!(universal[..8], [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]);
+    }
+}
+
+#[test]
 fn a_dry_run_of_every_step_changes_nothing() {
     let target = host();
     let demo = Demo::released(&format!("[build.demo]\ntargets = ['{target}']\n[commit]\nmode = 'commit'\n[changelog]\n"));
