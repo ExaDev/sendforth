@@ -285,8 +285,16 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) ->
                     package.published_name
                 )),
                 Ok(presence) => {
-                    if last.is_some() {
-                        repository.absent.push(package.id.clone());
+                    match last {
+                        // What its build made is in no commit.
+                        Some(last) if package.ecosystem == Ecosystem::Npm && package.manifest.is_none() => warnings.push(format!(
+                            "{} does not have {} {}, which only the workflow run that built it can publish; run its failed job again, or leave it to the next release",
+                            registry.name(),
+                            package.published_name,
+                            last.version
+                        )),
+                        Some(_) => repository.absent.push(package.id.clone()),
+                        None => {}
                     }
                     if presence == Presence::Nothing
                         && let Some(first) = registry.first(&package.published_name)

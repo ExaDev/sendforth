@@ -152,9 +152,7 @@ impl Config {
     /// Whether to look for packages of this kind.
     #[must_use]
     pub fn looks_for(&self, ecosystem: Ecosystem) -> bool {
-        let named = |(key, settings): (&String, &PackageSettings)| {
-            settings.ecosystem == Some(ecosystem) || key.split_once(':').is_some_and(|(kind, _)| kind == ecosystem.as_str())
-        };
+        let named = |(key, settings): (&String, &PackageSettings)| settings.is_for(key, ecosystem);
         !ecosystem.is_asked_for() || self.publish.takes(ecosystem) || self.packages.iter().any(named)
     }
 }
@@ -534,9 +532,16 @@ pub struct PackageSettings {
     /// Files besides the manifest that hold the version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub version_files: Vec<VersionFile>,
-    /// The build that makes the wheels of a Python package without a `pyproject.toml`, such as the generated bindings of a crate. Each of its targets makes at least one, and nothing is published before all are there.
+    /// The build that makes a package which has no manifest in the repository, such as the generated bindings of a crate. For a Python package each of its targets makes at least one wheel, and nothing is published before all are there. For an npm package its files are put together in `path`, with their `package.json`, before `pack` packs them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub wheels: Option<String>,
+    pub build: Option<String>,
+}
+
+impl PackageSettings {
+    /// Whether these settings, which the configuration has under `key`, say that the package is of this kind.
+    pub(crate) fn is_for(&self, key: &str, ecosystem: Ecosystem) -> bool {
+        self.ecosystem == Some(ecosystem) || key.split_once(':').is_some_and(|(kind, _)| kind == ecosystem.as_str())
+    }
 }
 
 /// A kind of package, which decides its manifest, its registry and the files that reach its users.

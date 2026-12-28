@@ -20,7 +20,7 @@ tag = "v{version}"
 
 [packages."python:sendforth"]
 path = "crates/sendforth"
-wheels = "library"
+build = "library"
 
 [publish.cargo]
 
