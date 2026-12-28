@@ -205,12 +205,11 @@ fn ci_runs_every_ignored_test() {
 
 /// Registries that the repository's own workflows do not publish to, each with the reason.
 const NOT_PUBLISHED_TO: &[(&str, &str)] = &[
-    ("npm", "takes npm packages, and none of this repository's libraries is one"),
     ("galaxy", "takes Ansible collections and roles, and this repository has none"),
     ("maven", "takes a jar only with its sources, its documentation and an OpenPGP signature, and this one is a file of the release"),
     ("dart", "takes Dart packages, and none of this repository's libraries is one"),
     ("cocoapods", "takes podspecs, and the Swift package is fetched by its tag"),
-    ("jsr", "takes TypeScript and JavaScript modules, and this repository has none"),
+    ("jsr", "takes modules of TypeScript and JavaScript, and the npm package is nothing without its native libraries"),
     ("go", "asks the module proxy for a version, and the first `go get` of the Go module's tag does that"),
     ("plugins", "is whatever a plugin publishes to, and this repository's configuration has none"),
 ];

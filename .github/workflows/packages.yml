@@ -16,8 +16,8 @@ env:
   CARGO_TERM_COLOR: always
   # The commit to release. A pull request's own run is for its merge with the base, which nobody plans.
   COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-  # Version 0.33.1, whose C# does not compile when a field has the name of its type and which makes no Java library or wheel on Windows on Arm, with both put right.
-  BOLTFFI: 5c9dffa4908da6a825c812fbf86ccffb103d2cfc
+  # Version 0.33.2, whose C# does not compile when a field has the name of its type, which makes no Java library or wheel on Windows on Arm and which has no target for Node.js, with all three put right. It has the same library as the version in `Cargo.lock`.
+  BOLTFFI: f56894501dc9335570d8a12869ac9e3c9d577edd
 
 jobs:
   build:
@@ -55,6 +55,7 @@ jobs:
       - if: matrix.build == 'library'
         run: |
           [ -d ~/boltffi/bin ] || cargo install --quiet boltffi_cli --git https://github.com/ExaDev/boltffi --rev "$BOLTFFI" --locked --root ~/boltffi
+          npm install --global typescript@7.1.2
           if [ "$RUNNER_OS" = Windows ]; then python=python bin=Scripts; else python=python3 bin=bin; fi
           $python -m venv ~/python && ~/python/$bin/python -m pip install --quiet wheel
           # Its name ends in the processor, which each runner writes in its own way.
@@ -70,12 +71,14 @@ jobs:
             pythons=$(printf '%s\n' "$RUNNER_TOOL_CACHE"/Python/3.*/"$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')"/bin/python | paste -s -d ':' -)
           fi
           echo "SENDFORTH_PYTHONS=$pythons" >> "$GITHUB_ENV"
-      # The tests run later on machines without Rust.
+      # The tests run later on machines without Rust, and compare what they get with the command line.
       - if: matrix.build == 'library'
         run: |
           mkdir tests
           cargo test --locked --package packaging --test libraries --no-run --message-format=json > tests.json
           cp "$(jq --raw-output 'select(.executable != null and .target.name == "libraries").executable' tests.json)" tests/
+          cargo build --locked --package sendforth --bin sendforth
+          if [ "$RUNNER_OS" = Windows ]; then cp target/debug/sendforth.exe tests/; else cp target/debug/sendforth tests/; fi
       - if: matrix.build == 'library'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -111,7 +114,7 @@ jobs:
       - run: |
           chmod +x "$RUNNER_TEMP/plan/sendforth"
           echo "$RUNNER_TEMP/plan" >> "$GITHUB_PATH"
-      - run: sendforth pack --plan "$RUNNER_TEMP/plan/plan.json" --output crates.io
+      - run: sendforth pack --plan "$RUNNER_TEMP/plan/plan.json" --output crates.io cargo
       # `pack` has compiled them.
       - run: cargo publish --dry-run --workspace --locked --allow-dirty --no-verify
       - run: sendforth publish cargo --dry-run --plan "$RUNNER_TEMP/plan/plan.json" crates.io
@@ -165,6 +168,13 @@ jobs:
           sendforth install-scripts --plan "$SENDFORTH_PLAN" dist
           find dist -type f -newer before -exec mv {} packed/ ';'
           mkdir tag && cp --recursive go.mod go.sum ./*.go Package.swift Sources FFI action.yml tag/
+      - run: sendforth pack --plan "$SENDFORTH_PLAN" --output npm npm
+      - run: sendforth publish npm --dry-run --plan "$SENDFORTH_PLAN" npm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: npm
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-packages

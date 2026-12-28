@@ -12,7 +12,7 @@ files = ["action.yml", "go.mod", "go.sum", "*.go", "Package.swift", "Sources/**"
 before_commit = ["cargo run --quiet --package packaging -- tag"]
 before_public = ["cargo run --quiet --package packaging -- check"]
 
-# The crates and the Python package, which is made from one of them, are released together.
+# The crates and the packages that are made from one of them are released together.
 [groups.sendforth]
 mode = "fixed"
 members = ["*"]
@@ -22,7 +22,14 @@ tag = "v{version}"
 path = "crates/sendforth"
 build = "library"
 
+# Its files are put together from what the build made on every platform.
+[packages."npm:sendforth"]
+path = "library/npm"
+build = "library"
+
 [publish.cargo]
+
+[publish.npm]
 
 [publish.python]
 
@@ -156,6 +163,18 @@ file = ".github/workflows/ci.yml"
 pattern = ' uv==(?<version>[\d.]+)'
 ecosystem = "python"
 name = "uv"
+
+[[update.pins]]
+file = ".github/workflows/packages.yml"
+pattern = ' typescript@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "typescript"
+
+[[update.pins]]
+file = ".github/workflows/languages.yml"
+pattern = ' typescript@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "typescript"
 
 [taps.formula.sendforth]
 depends_on = ["git"]
