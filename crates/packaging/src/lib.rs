@@ -6,6 +6,7 @@ pub mod go;
 pub mod jvm;
 pub mod making;
 pub mod model;
+pub mod python;
 pub mod release;
 pub mod ruby;
 pub mod swift;
