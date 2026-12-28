@@ -10,6 +10,9 @@
     reason = "a failed step in a fixture is a failed test"
 )]
 
+mod conformance;
+mod node;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;

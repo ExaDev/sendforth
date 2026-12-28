@@ -3,7 +3,7 @@
 //! Each platform's runner makes the parts that only it can make, with [`library`]. One runner then puts them together, with [`packages`]. The files that people fetch by the release's tag come last, from [`tag`], because they hold the digests of others.
 
 use crate::release::{self, FRAMEWORK, Release, built};
-use crate::{action, go, jvm, model, python, ruby, swift};
+use crate::{action, go, jvm, model, node, python, ruby, swift};
 use anyhow::{Context as _, Result, ensure};
 use sendforth_core::build::{RECORD, Record};
 use sendforth_core::plan::Plan;
@@ -95,6 +95,8 @@ pub fn library(target: &str, tag: &str, output: &Path) -> Result<()> {
 
     wheel(&target, output)?;
     java(&target, &shared, &parts.join("java"))?;
+    // It links the crate itself again, because Node.js loads the library as an addon too.
+    copy_all(&pack("node", &["--experimental"])?, &parts.join("node"))?;
 
     // One runner makes the framework for both of a Mac's architectures.
     if (target.os, target.arch) == (Os::Macos, Arch::Arm64) {
@@ -184,7 +186,7 @@ fn java(target: &Target, shared: &Path, parts: &Path) -> Result<()> {
     run(&mut compiler)
 }
 
-/// Puts the parts of every platform together: the jar, the .NET package and the gem.
+/// Puts the parts of every platform together: the jar, the .NET package and the gem, which are files of the release, and the npm package, which `sendforth pack` packs.
 ///
 /// # Errors
 ///
@@ -194,6 +196,7 @@ pub fn packages(release: &Release) -> Result<()> {
     let mut made = jar(release)?;
     made.push(nuget(release)?);
     made.push(gem(release)?);
+    npm(release)?;
     // With this, a repeated release keeps the files that it has, as it does for those of a build.
     let record = Record { tag: release.tag.clone(), files: made };
     write(&Path::new(FILES).join(format!("packages{RECORD}")), serde_json::to_string_pretty(&record)?)
@@ -305,6 +308,18 @@ fn gem(release: &Release) -> Result<String> {
     let output = std::path::absolute(FILES)?.join(&name);
     run(Command::new("gem").args(["build", "--strict", "sendforth.gemspec", "--output"]).arg(output).current_dir(scratch.path()))?;
     Ok(name)
+}
+
+/// Puts the npm package together in the directory that sendforth's configuration names for it.
+fn npm(release: &Release) -> Result<()> {
+    let package = Path::new(PARTS).join("npm");
+    copy_all(&Path::new(PARTS).join("node"), &package)?;
+    for target in &release.targets {
+        let path = package.join(node::library(target));
+        ensure!(path.is_file(), "{} is missing; the npm package would not work on {}", path.display(), target.triple);
+    }
+    copy(Path::new("LICENSE"), &package.join("LICENSE"))?;
+    node::files(release)?.into_iter().try_for_each(|(name, content)| write(&package.join(name), content))
 }
 
 /// Writes the files that people fetch by the release's tag: the GitHub action, the Go module and the Swift package. All three look for them at the root of the repository, at a tag that is `v` and the version.
