@@ -1,5 +1,6 @@
 //! The settings of the steps that carry a plan out: version files, the release commit, the changelog, hooks, builds, the forge release and taps.
 
+use super::{BuildKind, Jvm, SelfExtracting, Upx};
 use crate::pattern::Pattern;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -152,22 +153,6 @@ pub struct Hooks {
     /// When a step fails, with the reason in `SENDFORTH_ERROR`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
-}
-
-/// The tool that compiles a build.
-#[cfg_attr(feature = "bindings", boltffi::data)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum BuildKind {
-    /// `cargo build`.
-    #[default]
-    Cargo,
-    /// `go build`.
-    Go,
-    /// `maturin build`, which makes a Python wheel.
-    Maturin,
-    /// The commands in `run`.
-    Command,
 }
 
 /// A platform to build for: a Rust target triple, or a triple with the runner to use.
@@ -335,6 +320,9 @@ pub struct Build {
     /// The directory to build in, from the repository's root. The package's own when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// What the build starts from, from its directory: the script for the kinds `bun` and `deno`, which is `index.ts` or `main.ts` when left out, and the spec file for `source-rpm`. `{name}` stands for the binary, and the other placeholders are those of the archive's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Pattern>,
     /// Cargo features or Go build tags to turn on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
@@ -344,11 +332,19 @@ pub struct Build {
     /// Environment variables for the tool. The placeholders are those of the archive's name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub environment: BTreeMap<String, Pattern>,
-    /// The commands of the `command` kind. They write their results to the directory in `SENDFORTH_OUTPUT`.
+    /// The commands of the `command` kind, which write their results to the directory in `SENDFORTH_OUTPUT`. For the kinds that make a Java application, what compiles it first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
+    /// The application, for the kinds `jlink`, `jpackage` and `native-image`.
+    pub jvm: Jvm,
+    /// Compression of the programs with UPX. None when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upx: Option<Upx>,
     /// How the files are packed.
     pub archive: Archive,
+    /// An archive that unpacks itself, besides the plain one. None when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_extracting: Option<SelfExtracting>,
     /// Linux packages to make from the Linux targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linux: Option<LinuxPackages>,

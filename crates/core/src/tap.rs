@@ -1,7 +1,7 @@
 //! Homebrew formulae and casks, and Scoop manifests, for the assets of a release.
 
 use crate::build::{BuildError, Prepared};
-use crate::config::{Cask, Formula, Listing, Scoop, Service, Taps};
+use crate::config::{Cask, Formula, Listing, Makes, Scoop, Service, Taps};
 use crate::pattern::{Pattern, UnknownPlaceholder};
 use crate::plan::{Plan, Release};
 use crate::ruby::{Expression, Statement, text};
@@ -158,6 +158,9 @@ impl<'a> Context<'a> {
         for target in &build.targets {
             let job = Prepared::new(self.plan, self.build, target.triple())?;
             if job.target.os == os {
+                if job.build.makes() == Makes::Tree {
+                    return Err(self.missing(format!("build.{} makes a directory, and this installs programs", self.build)));
+                }
                 let name = job.archive().ok_or_else(|| self.missing(format!("build.{} makes no archive", self.build)))?;
                 let asset = self.asset(&name)?;
                 archives.push((job, asset));

@@ -1,5 +1,7 @@
 //! The operation that compiles one target and packs it.
 
+mod kinds;
+
 use crate::digest;
 use crate::git::Git;
 use crate::hooks::shell;
@@ -12,10 +14,10 @@ use clap::Args;
 use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, Record};
-use sendforth_core::config::{ArchiveFormat, BuildKind, Checksums};
+use sendforth_core::config::{ArchiveFormat, BuildKind, Checksums, SelfExtracting, SelfExtractingCompression, Upx};
 use sendforth_core::pattern::Pattern;
 use sendforth_core::plan::Plan;
-use sendforth_core::target::{Arch, Os, compiled_targets};
+use sendforth_core::target::{Arch, compiled_targets};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -89,7 +91,7 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
     let output = std::path::absolute(&input.output)?;
     let root = session.git.directory().to_owned();
     let compiled = tempfile::tempdir()?;
-    let Some(files) = session.report.act(format!("compile {name} for {}", input.target), || {
+    let Some(made) = session.report.act(format!("compile {name} for {}", input.target), || {
         std::fs::create_dir_all(&output)?;
         compile(&job, &plan, &root, compiled.path(), &output)
     })?
@@ -99,21 +101,34 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
         return Ok(());
     };
-    let mut made: Vec<PathBuf> = Vec::new();
-    match job.build.kind {
-        BuildKind::Cargo | BuildKind::Go => {
-            made.extend(archive(&job, &root, &files, &output)?);
-            if let (Some(settings), Os::Linux) = (&job.build.linux, job.target.os) {
-                let contents = Contents::gather(&job, settings, &plan, &root, &files)?;
+    let made = match made {
+        Made::Programs(mut programs) => {
+            if let Some(settings) = job.build.upx.as_ref().filter(|_| job.is_compressed()) {
+                let place = compiled.path().join("upx");
+                programs = session.report.act("compress the programs with UPX", || upx(settings, &programs, &place))?.unwrap_or(programs);
+            }
+            let members = of_programs(&job, &root, &programs)?;
+            let mut made = archive(&job, &root, &members, &programs, &output)?;
+            if let Some(settings) = &job.build.linux {
                 for (format, file) in job.linux_packages() {
                     let path = output.join(file);
-                    linux::write(format, &contents, &path)?;
+                    linux::write(format, &Contents::gather(&job, settings, &plan, &root, &programs)?, &path)?;
                     made.push(path);
                 }
             }
+            made.extend(self_extracting(&job, &root, &members, compiled.path(), &output)?);
+            made
         }
-        BuildKind::Maturin | BuildKind::Command => made.extend(files),
-    }
+        Made::Tree(directory) => {
+            let mut members = of_tree(&directory)?;
+            members.extend(more_files(&job, &root)?);
+            ensure!(job.archive().is_some(), "build.{name}: a directory has to go into an archive, so `archive.format` cannot be `none`");
+            let mut made = archive(&job, &root, &members, &[], &output)?;
+            made.extend(self_extracting(&job, &root, &members, compiled.path(), &output)?);
+            made
+        }
+        Made::Files(files) => files,
+    };
     let mut names = Vec::new();
     for path in made {
         let file = path.file_name().context("a file has no name")?.to_string_lossy().into_owned();
@@ -149,9 +164,30 @@ pub(crate) fn tool(command: &mut Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Compiles the job and returns its files: the programs, or what the tool itself packed.
-fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output: &Path) -> Result<Vec<PathBuf>> {
+/// What a tool made.
+enum Made {
+    /// Programs, still to be packed.
+    Programs(Vec<PathBuf>),
+    /// A directory, still to be packed.
+    Tree(PathBuf),
+    /// Files that are ready, in the output directory.
+    Files(Vec<PathBuf>),
+}
+
+/// The Go package of the program `name`, in Go's own layout for a module with several programs. A module of one program has it at the root.
+fn go_package(directory: &Path, name: &str) -> String {
+    if directory.join("cmd").join(name).is_dir() { format!("./cmd/{name}") } else { ".".to_owned() }
+}
+
+/// Compiles the job.
+fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output: &Path) -> Result<Made> {
     let build = job.build;
+    let has_features = matches!(build.kind, BuildKind::Cargo | BuildKind::Go | BuildKind::Maturin | BuildKind::Ko);
+    ensure!(
+        has_features || build.features.is_empty(),
+        "build.{}: only the kinds `cargo`, `go`, `maturin` and `ko` have `features`",
+        job.name
+    );
     let directory = root.join(build.directory.as_deref().unwrap_or(&job.release.package.directory));
     let fill = |pattern: &Pattern| job.render(pattern).map_err(anyhow::Error::from);
     let arguments = build.arguments.iter().map(fill).collect::<Result<Vec<_>>>()?;
@@ -159,13 +195,23 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
     let prepare = |command: &mut Command| {
         command.current_dir(&directory).args(&arguments).envs(environment.iter().map(|(name, value)| (name, value)));
     };
-    match build.kind {
+    let work = kinds::Work { job, root, directory: &directory, scratch, output, prepare: &prepare };
+    Ok(match build.kind {
+        BuildKind::Bun | BuildKind::Deno => Made::Programs(work.script()?),
+        BuildKind::Zig => Made::Programs(join(job, work.zig()?, scratch)?),
+        BuildKind::NativeImage => Made::Programs(work.native_image()?),
+        BuildKind::Jlink => Made::Tree(work.jlink()?),
+        BuildKind::Jpackage if job.file().is_none() => Made::Tree(work.jpackage()?),
+        BuildKind::Jpackage => Made::Files(vec![work.jpackage()?]),
+        BuildKind::Poetry => Made::Files(work.poetry()?),
+        BuildKind::Ko => Made::Files(work.ko()?),
+        BuildKind::SourceRpm => Made::Files(work.source_rpm()?),
         BuildKind::Cargo => {
             let mut slices = Vec::new();
             for target in compiled_targets(&job.target.triple) {
                 slices.push(cargo(job, target, &directory, &prepare)?);
             }
-            join(job, slices, scratch)
+            Made::Programs(join(job, slices, scratch)?)
         }
         BuildKind::Go => {
             let mut slices = Vec::new();
@@ -173,9 +219,6 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
                 let target = sendforth_core::target::Target::parse(target)?;
                 let mut programs = Vec::new();
                 for program in job.programs() {
-                    // Go's own layout for a module with several programs. A module of one program has it at the root.
-                    let own = directory.join("cmd").join(program).is_dir();
-                    let package = if own { format!("./cmd/{program}") } else { ".".to_owned() };
                     let file = scratch.join(target.arch_name()).join(target.program(program));
                     let mut command = Command::new("go");
                     command.args(["build", "-trimpath", "-ldflags=-s -w", "-o"]).arg(&file);
@@ -184,12 +227,12 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
                     if !build.features.is_empty() {
                         command.arg(format!("-tags={}", build.features.join(",")));
                     }
-                    tool(command.arg(package))?;
+                    tool(command.arg(go_package(&directory, program)))?;
                     programs.push(file);
                 }
                 slices.push(programs);
             }
-            join(job, slices, scratch)
+            Made::Programs(join(job, slices, scratch)?)
         }
         BuildKind::Maturin => {
             let mut command = Command::new("maturin");
@@ -200,7 +243,7 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
             }
             prepare(&mut command);
             tool(&mut command)?;
-            taken(scratch, output)
+            Made::Files(taken(scratch, output)?)
         }
         BuildKind::Command => {
             ensure!(!build.run.is_empty(), "build.{} is of the kind `command` and has no `run`", job.name);
@@ -212,9 +255,9 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
                 let status = command.stdout(std::io::stderr()).status()?;
                 ensure!(status.success(), "`{line}` failed ({status})");
             }
-            taken(scratch, output)
+            Made::Files(taken(scratch, output)?)
         }
-    }
+    })
 }
 
 /// Moves the files that a tool made into the output directory.
@@ -348,17 +391,204 @@ pub(crate) fn made_at(root: &Path) -> Result<u64> {
     time.parse().context("the commit has no date")
 }
 
-/// Packs the programs and the configured files, and returns what it wrote.
-fn archive(job: &Prepared<'_>, root: &Path, programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
-    let mut members: Vec<(String, Vec<u8>, u32)> = Vec::new();
-    let read = |path: &Path| std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()));
-    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).context("a file has no name");
+/// One thing in an archive.
+struct Member {
+    /// Its path in the archive's directory.
+    name: String,
+    content: Content,
+}
+
+enum Content {
+    /// A file with these permissions.
+    File(Vec<u8>, u32),
+    /// A symbolic link to this path.
+    Link(String),
+}
+
+fn name_of(path: &Path) -> Result<String> {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).context("a file has no name")
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()))
+}
+
+/// The files that the configuration adds to an archive.
+fn more_files(job: &Prepared<'_>, root: &Path) -> Result<Vec<Member>> {
+    let member = |file: &String| Ok(Member { name: name_of(Path::new(file))?, content: Content::File(read(&root.join(file))?, 0o644) });
+    job.build.archive.files.iter().map(member).collect()
+}
+
+/// The programs and the configured files.
+fn of_programs(job: &Prepared<'_>, root: &Path, programs: &[PathBuf]) -> Result<Vec<Member>> {
+    let member = |program: &PathBuf| Ok(Member { name: name_of(program)?, content: Content::File(read(program)?, 0o755) });
+    let mut members = programs.iter().map(member).collect::<Result<Vec<_>>>()?;
+    members.extend(more_files(job, root)?);
+    Ok(members)
+}
+
+#[cfg(unix)]
+fn permissions(details: &std::fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&details.permissions()) & 0o777
+}
+
+/// Windows knows no permission to run a file, so every one gets it.
+#[cfg(not(unix))]
+const fn permissions(_: &std::fs::Metadata) -> u32 {
+    0o755
+}
+
+/// Everything in a directory, in the order of the paths.
+fn of_tree(directory: &Path) -> Result<Vec<Member>> {
+    let mut members = Vec::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(at) = pending.pop() {
+        for entry in std::fs::read_dir(&at)? {
+            let path = entry?.path();
+            let details = std::fs::symlink_metadata(&path)?;
+            let written = |path: &Path| path.to_string_lossy().replace('\\', "/");
+            let name = written(path.strip_prefix(directory)?);
+            if details.is_symlink() {
+                members.push(Member { name, content: Content::Link(written(&std::fs::read_link(&path)?)) });
+            } else if details.is_dir() {
+                pending.push(path);
+            } else {
+                members.push(Member { name, content: Content::File(read(&path)?, permissions(&details)) });
+            }
+        }
+    }
+    members.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(members)
+}
+
+/// Compresses copies of the programs, since the originals are in a cache that the next build compares them with.
+fn upx(settings: &Upx, programs: &[PathBuf], place: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(place)?;
+    let mut compressed = Vec::new();
     for program in programs {
-        members.push((name(program)?, read(program)?, 0o755));
+        let copy = place.join(name_of(program)?);
+        std::fs::copy(program, &copy)?;
+        let mut command = Command::new("upx");
+        command.args(["--quiet", "--no-progress"]).arg(settings.level.map_or_else(|| "--best".to_owned(), |level| format!("-{level}")));
+        command.args(settings.lzma.then_some("--lzma")).args(settings.brute.then_some("--brute"));
+        tool(command.arg(&copy))?;
+        compressed.push(copy);
     }
-    for file in &job.build.archive.files {
-        members.push((name(Path::new(file))?, read(&root.join(file))?, 0o644));
+    Ok(compressed)
+}
+
+/// Makes the archive that unpacks itself, when the build has one for its target.
+fn self_extracting(job: &Prepared<'_>, root: &Path, members: &[Member], scratch: &Path, output: &Path) -> Result<Option<PathBuf>> {
+    let (Some(file), Some(settings)) = (job.self_extracting(), &job.build.self_extracting) else { return Ok(None) };
+    let SelfExtracting { script, label, compression, arguments } = settings;
+    let place = scratch.join("self-extracting");
+    write_members(members, &place)?;
+    let start = name_of(Path::new(script))?;
+    ensure!(!place.join(&start).exists(), "build.{}: the archive holds another file named {start}", job.name);
+    write_members(&[Member { name: start.clone(), content: Content::File(read(&root.join(script))?, 0o755) }], &place)?;
+    let label = label.clone().or_else(|| job.release.package.description.clone()).unwrap_or_else(|| job.name.to_owned());
+    let path = output.join(file);
+    let mut command = Command::new("makeself");
+    command.arg("--quiet").arg(match compression {
+        SelfExtractingCompression::Gzip => "--gzip",
+        SelfExtractingCompression::Bzip2 => "--bzip2",
+        SelfExtractingCompression::Xz => "--xz",
+        SelfExtractingCompression::Zstd => "--zstd",
+        SelfExtractingCompression::None => "--nocomp",
+    });
+    // The date would make every build different.
+    command.args(["--packaging-date", &made_at(root)?.to_string()]).args(arguments);
+    tool(command.arg(&place).arg(&path).arg(label).arg(format!("./{start}")))?;
+    ensure!(path.is_file(), "makeself made no archive");
+    Ok(Some(path))
+}
+
+/// Writes the members of an archive into a directory.
+fn write_members(members: &[Member], directory: &Path) -> Result<()> {
+    for member in members {
+        let path = directory.join(&member.name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match &member.content {
+            Content::File(content, mode) => {
+                std::fs::write(&path, content)?;
+                allow(&path, *mode)?;
+            }
+            Content::Link(target) => link(target, &path)?,
+        }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn allow(path: &Path, mode: u32) -> Result<()> {
+    Ok(std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))?)
+}
+
+#[cfg(unix)]
+fn link(target: &str, path: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, path)?)
+}
+
+#[cfg(not(unix))]
+fn allow(_: &Path, _: u32) -> Result<()> {
+    bail!("makeself runs only on Linux and macOS")
+}
+
+#[cfg(not(unix))]
+fn link(_: &str, _: &Path) -> Result<()> {
+    bail!("makeself runs only on Linux and macOS")
+}
+
+/// An archive of the repository's files as they are in the working tree, which has the new versions, in a directory named `stem`.
+fn source_archive(root: &Path, stem: &str, time: u64, path: &Path) -> Result<()> {
+    let listing = Git::open(root)?.run(["ls-files", "-z"], &[])?;
+    let mut members = Vec::new();
+    for name in listing.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        let place = root.join(&name);
+        let details = std::fs::symlink_metadata(&place).with_context(|| format!("{name} cannot be read"))?;
+        let content = if details.is_symlink() {
+            Content::Link(std::fs::read_link(&place)?.to_string_lossy().into_owned())
+        } else if details.is_file() {
+            Content::File(read(&place)?, permissions(&details))
+        } else {
+            // A submodule is a directory, whose files belong to another repository.
+            continue;
+        };
+        members.push(Member { name, content });
+    }
+    write_tar(File::create(path)?, &members, &format!("{stem}/"), time)
+}
+
+/// Writes a compressed tar file. Neither it nor its members say when or by whom they were made, except for `time`, which is the commit's, so that building it again makes the same file.
+fn write_tar(file: File, members: &[Member], directory: &str, time: u64) -> Result<()> {
+    let mut archive = tar::Builder::new(GzBuilder::new().write(file, Compression::best()));
+    for Member { name, content } in members {
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(time);
+        match content {
+            Content::File(content, mode) => {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(u64::try_from(content.len())?);
+                header.set_mode(*mode);
+                archive.append_data(&mut header, format!("{directory}{name}"), content.as_slice())?;
+            }
+            Content::Link(target) => {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                archive.append_link(&mut header, format!("{directory}{name}"), target)?;
+            }
+        }
+    }
+    archive.into_inner()?.finish()?;
+    Ok(())
+}
+
+/// Packs the members, and returns what it wrote. Without an archive, the programs themselves are what is released.
+fn archive(job: &Prepared<'_>, root: &Path, members: &[Member], programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
     let directory = if job.build.archive.directory { format!("{}/", job.stem) } else { String::new() };
     let Some(archive) = job.archive() else {
         return programs
@@ -374,26 +604,19 @@ fn archive(job: &Prepared<'_>, root: &Path, programs: &[PathBuf], output: &Path)
     let path = output.join(archive);
     let file = File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?;
     match job.format() {
-        ArchiveFormat::TarGz => {
-            // Neither the compressed file nor its members say when or by whom they were made, except for the time of the commit, so that building it again makes the same file.
-            let made = made_at(root)?;
-            let mut archive = tar::Builder::new(GzBuilder::new().write(file, Compression::best()));
-            for (name, content, mode) in &members {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(u64::try_from(content.len())?);
-                header.set_mode(*mode);
-                header.set_mtime(made);
-                archive.append_data(&mut header, format!("{directory}{name}"), content.as_slice())?;
-            }
-            archive.into_inner()?.finish()?;
-        }
+        ArchiveFormat::TarGz => write_tar(file, members, &directory, made_at(root)?)?,
         ArchiveFormat::Zip => {
             let mut archive = zip::ZipWriter::new(file);
-            for (name, content, mode) in &members {
-                let options = zip::write::SimpleFileOptions::default().unix_permissions(*mode).large_file(false);
-                archive.start_file(format!("{directory}{name}"), options)?;
-                archive.write_all(content)?;
+            for Member { name, content } in members {
+                let options = zip::write::SimpleFileOptions::default().large_file(false);
+                let name = format!("{directory}{name}");
+                match content {
+                    Content::File(content, mode) => {
+                        archive.start_file(name, options.unix_permissions(*mode))?;
+                        archive.write_all(content)?;
+                    }
+                    Content::Link(target) => archive.add_symlink(name, target, options)?,
+                }
             }
             archive.finish()?;
         }
