@@ -46,7 +46,7 @@ impl Operation for Pack {
     type Output = Report;
 
     fn run(input: PackInput, context: &Context) -> Result<Report> {
-        let mut session = Session::open(context, &input.plan)?;
+        let mut session = Session::open(context, &input.plan, Self::NAME)?;
         session.check_head()?;
         let output = std::path::absolute(&input.output)?;
         let earlier: BTreeSet<String> = session.plan.unpublished.iter().map(|entry| entry.commit.clone()).collect();

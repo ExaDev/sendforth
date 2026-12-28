@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use schemars::JsonSchema;
 use sendforth_core::plan::{FORMAT, Plan};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
@@ -98,20 +99,22 @@ pub(crate) struct Session {
     pub plan: Plan,
     pub report: Report,
     plan_file: std::path::PathBuf,
+    /// The name of the operation.
+    step: &'static str,
 }
 
 impl Session {
-    /// Opens the repository of `context` with the plan at `path`.
-    pub fn open(context: &Context, path: &Path) -> Result<Self> {
+    /// Opens the repository of `context` with the plan at `path`, for the operation `step`.
+    pub fn open(context: &Context, path: &Path, step: &'static str) -> Result<Self> {
         let git = context.git()?;
         let plan = read_plan(path)?;
         let plan_file = std::path::absolute(path)?;
-        Ok(Self { git, plan, report: Report { dry_run: context.dry_run, ..Report::default() }, plan_file })
+        Ok(Self { git, plan, report: Report { dry_run: context.dry_run, ..Report::default() }, plan_file, step })
     }
 
     /// A dry run of `plan`, which says what is left to do.
     pub fn rehearsal(git: Git, plan: Plan) -> Self {
-        Self { git, plan, report: Report { dry_run: true, ..Report::default() }, plan_file: std::path::PathBuf::new() }
+        Self { git, plan, report: Report { dry_run: true, ..Report::default() }, plan_file: std::path::PathBuf::new(), step: "plan" }
     }
 
     /// Does `work` in a checkout of an earlier commit, with the part of the plan that was tagged there and not published.
@@ -122,6 +125,7 @@ impl Session {
             plan: self.plan.resumed(commit),
             report: self.report.clone(),
             plan_file: self.plan_file.clone(),
+            step: self.step,
         };
         let result = work(&mut session);
         self.report = session.report;
@@ -146,11 +150,11 @@ impl Session {
         Author::choose(&self.git, settings.author_name.as_deref(), settings.author_email.as_deref())
     }
 
-    /// Runs hooks, or records them in a dry run.
-    pub fn hooks(&mut self, name: &str, commands: &[String]) -> Result<()> {
+    /// Runs hooks with `more` in their environment, or records them in a dry run.
+    pub fn hooks(&mut self, name: &str, commands: &[String], more: &[(&str, &OsStr)]) -> Result<()> {
         for command in commands {
-            let (git, plan, file) = (&self.git, &self.plan, &self.plan_file);
-            self.report.act(format!("run the {name} hook `{command}`"), || hooks::run(git.directory(), command, plan, file, None))?;
+            let (git, plan, file, step) = (&self.git, &self.plan, &self.plan_file, self.step);
+            self.report.act(format!("run the {name} hook `{command}`"), || hooks::run(git.directory(), command, plan, file, step, more))?;
         }
         Ok(())
     }
@@ -163,15 +167,16 @@ impl Session {
     }
 
     /// Does `work`. When it fails, runs the failure hooks and opens the failure issue, and then fails with the reason `work` gave.
-    pub fn guard(mut self, step: &str, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Report> {
+    pub fn guard(mut self, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Report> {
         let Err(error) = work(&mut self) else { return Ok(self.report) };
         if self.report.dry_run {
             return Err(error);
         }
-        let reason = format!("{error:#}");
+        let (reason, step) = (format!("{error:#}"), self.step);
+        let more = [("SENDFORTH_ERROR", OsStr::new(&reason))];
         let mut also = Vec::new();
         for command in &self.plan.config.hooks.failed {
-            also.extend(hooks::run(self.git.directory(), command, &self.plan, &self.plan_file, Some(&reason)).err());
+            also.extend(hooks::run(self.git.directory(), command, &self.plan, &self.plan_file, step, &more).err());
         }
         if self.plan.config.release.failure_issue {
             let tags = self.plan.units().iter().map(|unit| unit.tag.to_owned()).collect::<Vec<_>>().join(", ");

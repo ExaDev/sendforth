@@ -77,7 +77,7 @@ impl Operation for Check {
         match crate::planning::draft(context) {
             Ok(Draft { repository, plan, notes }) => {
                 let packages: Vec<&Package> = plan
-                    .pending()
+                    .versions()
                     .map(|release| &release.package)
                     .chain(plan.unchanged.iter().map(|unchanged| &unchanged.package))
                     .collect();

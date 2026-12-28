@@ -73,6 +73,9 @@ pub struct Plan {
     pub time: i64,
     /// The releases, each after those it depends on.
     pub releases: Vec<Release>,
+    /// Whether the releases are only proposed: `release` opens a pull request for them, and nothing is tagged, uploaded or published until a run after it has merged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proposed: bool,
     /// Versions that were tagged before and never reached their registry, each after those it depends on. They are published from their tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpublished: Vec<Unpublished>,
@@ -369,6 +372,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         head: repository.head.clone(),
         time: repository.time,
         releases: Vec::new(),
+        proposed: false,
         unpublished: Vec::new(),
         unchanged: Vec::new(),
         jobs: Vec::new(),

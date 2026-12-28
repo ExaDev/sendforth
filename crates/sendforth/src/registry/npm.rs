@@ -1,8 +1,8 @@
 //! npm and other registries with its interface.
 
-use super::{Presence, Registry, attestation, identity, only, token};
+use super::{Presence, Registry, Wanted, attestation, check_trusted, identity, only, token};
 use crate::digest;
-use crate::http::{Http, check_private};
+use crate::http::Http;
 use crate::steps::Report;
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
@@ -29,6 +29,9 @@ pub struct Npm {
     http: Http,
 }
 
+/// The environment variables that can hold a credential.
+const TOKENS: &[&str] = &["NODE_AUTH_TOKEN", "NPM_TOKEN"];
+
 /// What a registry says about a package, in its short form.
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -46,13 +49,22 @@ fn escaped(name: &str) -> String {
 impl Npm {
     pub fn new(settings: &NpmRegistry) -> Result<Self> {
         let address = settings.registry.trim_end_matches('/').to_owned();
-        check_private(&address)?;
         let host = Url::parse(&address)?.host_str().unwrap_or_default().to_owned();
         Ok(Self { address, host, access: settings.access, attestations: settings.attestations, http: Http::new(None)? })
     }
 
-    fn known(&self, name: &str) -> Result<Option<Known>> {
-        self.http.get(&format!("{}/{}", self.address, escaped(name)))
+    /// What the registry says about a package to everyone, or to the holder of `credential`. It says that it has none also when the reader may not know of it.
+    fn known(&self, name: &str, credential: Option<&str>) -> Result<Option<Known>> {
+        let address = format!("{}/{}", self.address, escaped(name));
+        match credential {
+            Some(credential) => Http::new(Some(format!("Bearer {credential}")))?.get(&address),
+            None => self.http.get(&address),
+        }
+    }
+
+    /// Whether a package that the registry does not show may be there all the same. Only one in a scope can be private.
+    fn may_hide(name: &str, access: Option<Access>) -> bool {
+        name.starts_with('@') && access != Some(Access::Public)
     }
 
     /// The credential to publish `name` with.
@@ -61,7 +73,8 @@ impl Npm {
         struct Answer {
             token: String,
         }
-        if let Some(token) = token(&["NODE_AUTH_TOKEN", "NPM_TOKEN"]) {
+        self.check()?;
+        if let Some(token) = token(TOKENS) {
             return Ok(token);
         }
         let Some(identity) = identity::token(&format!("npm:{}", self.host), "NPM_ID_TOKEN")? else {
@@ -80,24 +93,38 @@ impl Registry for Npm {
         &self.host
     }
 
-    fn presence(&self, name: &str, version: &Version) -> Result<Presence> {
-        Ok(match self.known(name)? {
+    fn check(&self) -> Result<()> {
+        check_trusted(&self.address, &["registry.npmjs.org"])
+    }
+
+    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
+        let mut known = self.known(wanted.name, None)?;
+        if known.is_none()
+            && Self::may_hide(wanted.name, self.access)
+            && let Some(token) = token(TOKENS)
+            && self.check().is_ok()
+        {
+            known = self.known(wanted.name, Some(&token))?;
+        }
+        Ok(match known {
+            None if Self::may_hide(wanted.name, self.access) => Presence::Hidden,
             None => Presence::Nothing,
-            Some(known) if known.versions.contains_key(&version.to_string()) => Presence::Version,
+            Some(known) if known.versions.contains_key(&wanted.version.to_string()) => Presence::Version,
             Some(_) => Presence::Package,
         })
     }
 
-    fn files(&self, release: &Release, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let name = release.package.published_name.trim_start_matches('@').replace('/', "-");
-        only(files, &format!("{name}-{}.tgz", release.version))
+    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let name = wanted.name.trim_start_matches('@').replace('/', "-");
+        only(files, &format!("{name}-{}.tgz", wanted.version))
     }
 
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
         let (name, version) = (&release.package.published_name, release.version.to_string());
         let action = format!("publish {name} {version} to {}", self.host);
-        let known = self.known(name)?.unwrap_or_default();
-        if known.versions.contains_key(&version) {
+        let mut known = self.known(name, None)?;
+        let has = |known: &Option<Known>| known.as_ref().is_some_and(|known| known.versions.contains_key(&version));
+        if has(&known) {
             report.already(action);
             return Ok(());
         }
@@ -108,11 +135,32 @@ impl Registry for Npm {
             ensure!(found == wanted, "{} has the {field} `{found}`, and the plan has `{wanted}`", file.display());
         }
         let configured = |field: &str| manifest.get("publishConfig")?.get(field)?.as_str().map(str::to_owned);
-        let access = match self.access {
-            Some(Access::Public) => Some("public".to_owned()),
-            Some(Access::Restricted) => Some("restricted".to_owned()),
-            None => configured("access"),
+        let access = match (self.access, configured("access").as_deref()) {
+            (Some(access), _) => Some(access),
+            (None, None) => None,
+            (None, Some("public")) => Some(Access::Public),
+            (None, Some("restricted")) => Some(Access::Restricted),
+            (None, Some(other)) => bail!("the `publishConfig.access` of {name} is `{other}`, which is neither `public` nor `restricted`"),
         };
+        // A dry run asks for no credential, so it cannot tell whether a private package has the version.
+        let credential = if report.dry_run { None } else { Some(self.credential(name)?) };
+        if known.is_none()
+            && Self::may_hide(name, access)
+            && let Some(credential) = &credential
+        {
+            known = self.known(name, Some(credential))?;
+            if has(&known) {
+                report.already(action);
+                return Ok(());
+            }
+            // A trusted publisher is set up on a package that exists, so this answer only means that its credential cannot read.
+            ensure!(
+                known.is_some() || configured("tag").is_some() || token(TOKENS).is_some(),
+                "{} does not say which version of {name} is the latest, so nothing decides whether this one is; set `publishConfig.tag`, or give an NPM_TOKEN that may read the package",
+                self.host
+            );
+        }
+        let known = known.unwrap_or_default();
         let tag = configured("tag").unwrap_or_else(|| tag(&release.version, &known.tags));
         let sha512 = Sha512::digest(&tarball);
         manifest.extend([
@@ -150,7 +198,8 @@ impl Registry for Npm {
                 "access": access,
                 "_attachments": attachments,
             });
-            let http = Http::new(Some(format!("Bearer {}", self.credential(name)?)))?;
+            let credential = credential.as_deref().unwrap_or_default();
+            let http = Http::new(Some(format!("Bearer {credential}")))?;
             let sent = http.send(&Method::PUT, &format!("{}/{}", self.address, escaped(name)), &|request| {
                 let request = request.json(&body);
                 // The code from an authenticator, for a person who publishes from their own machine.
@@ -158,7 +207,13 @@ impl Registry for Npm {
             });
             match sent {
                 // An answer can be lost after the upload arrived.
-                Err(_) if self.presence(name, &release.version).is_ok_and(|presence| presence == Presence::Version) => Ok(()),
+                Err(_)
+                    if self
+                        .known(name, Some(credential))
+                        .is_ok_and(|known| known.is_some_and(|known| known.versions.contains_key(&version))) =>
+                {
+                    Ok(())
+                }
                 sent => sent.map(|_| ()),
             }
         })?;

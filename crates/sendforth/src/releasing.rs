@@ -58,6 +58,22 @@ fn working_files(git: &Git, plan: &Plan) -> Result<Files> {
     Ok(files)
 }
 
+/// The text of a file in the last commit, or `None` when it is not there.
+fn committed(git: &Git, path: &str) -> Option<String> {
+    let text = git.run(["cat-file", "blob", &format!("HEAD:{path}")], &[]).ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// The files that a rewrite needs, as they are in the last commit. `files` are those of the working tree.
+fn committed_files(git: &Git, plan: &Plan, files: &Files) -> Result<Files> {
+    let mut there = files.clone();
+    for path in git.changed()?.into_iter().filter(|path| rewrite::reads(&plan.config, path)) {
+        let text = committed(git, &path);
+        there.insert(path, text);
+    }
+    Ok(there)
+}
+
 /// The changelog files for `units`, each with its new text.
 fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<String, String>> {
     let Some(settings) = &plan.config.changelog else { return Ok(BTreeMap::new()) };
@@ -105,17 +121,13 @@ fn write_units(session: &mut Session, units: &[Unit<'_>]) -> Result<BTreeSet<Str
     }
     let mut files = working_files(&git, &plan)?;
     // An earlier step may have written some of them already, so the last commit says which files the release changes.
-    let mut committed = files.clone();
-    for path in git.changed()?.into_iter().filter(|path| rewrite::reads(&plan.config, path)) {
-        let text = git.run(["cat-file", "blob", &format!("HEAD:{path}")], &[]).ok();
-        committed.insert(path, text.map(|text| String::from_utf8_lossy(&text).into_owned()));
-    }
+    let mut committed = committed_files(&git, &plan, &files)?;
     let written = rewrite::rewrite(&plan, &releases, &mut committed)?.into_iter().collect();
     for path in rewrite::rewrite(&plan, &releases, &mut files)? {
         let text = files.get(&path).cloned().flatten().unwrap_or_default();
         session.report.act(format!("write the new versions into {path}"), || Ok(std::fs::write(git.directory().join(&path), text)?))?;
     }
-    session.hooks("prepared", &plan.config.hooks.prepared)?;
+    session.hooks("prepared", &plan.config.hooks.prepared, &[])?;
     Ok(written)
 }
 
@@ -134,8 +146,7 @@ fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTre
         let full = git.directory().join(&path);
         if std::fs::read_to_string(&full).is_ok_and(|existing| existing == text) {
             // An earlier step wrote it, or the last commit has it.
-            let committed = git.run(["cat-file", "blob", &format!("HEAD:{path}")], &[]);
-            written.extend((committed.ok().as_deref() != Some(text.as_bytes())).then_some(path));
+            written.extend((committed(&git, &path) != Some(text)).then_some(path));
             continue;
         }
         session.report.act(format!("add the new section to {path}"), || {
@@ -146,7 +157,7 @@ fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTre
         })?;
         written.insert(path);
     }
-    session.hooks("before_commit", &plan.config.hooks.before_commit)?;
+    session.hooks("before_commit", &plan.config.hooks.before_commit, &[])?;
     Ok(written)
 }
 
@@ -166,7 +177,7 @@ impl Operation for Prepare {
     type Output = Report;
 
     fn run(input: StepInput, context: &Context) -> Result<Report> {
-        let mut session = Session::open(context, &input.plan)?;
+        let mut session = Session::open(context, &input.plan, Self::NAME)?;
         session.check_head()?;
         let tags = all_tags(&session.plan);
         write_versions(&mut session, &tags)?;
@@ -186,7 +197,7 @@ impl Operation for MakeRelease {
     type Output = Report;
 
     fn run(input: StepInput, context: &Context) -> Result<Report> {
-        Session::open(context, &input.plan)?.guard(Self::NAME, |session| {
+        Session::open(context, &input.plan, Self::NAME)?.guard(|session| {
             if session.plan.releases.is_empty() {
                 return Ok(());
             }
@@ -238,6 +249,21 @@ pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Cont
     })
 }
 
+/// Whether `release` only opens a pull request for this plan, which is so in the `pull-request` mode until the versions and the changelogs are on the branch.
+pub(crate) fn is_proposal(git: &Git, plan: &Plan) -> Result<bool> {
+    if plan.config.commit.mode != CommitMode::PullRequest || plan.releases.is_empty() {
+        return Ok(false);
+    }
+    let units = plan.units();
+    let releases: Vec<&Release> = plan.releases.iter().collect();
+    let mut files = committed_files(git, plan, &working_files(git, plan)?)?;
+    if !rewrite::rewrite(plan, &releases, &mut files)?.is_empty() {
+        return Ok(true);
+    }
+    let changelogs = changelogs(git, plan, &units)?;
+    Ok(changelogs.iter().any(|(path, text)| committed(git, path).as_deref() != Some(text)))
+}
+
 /// Makes and pushes the tags, with the release commit where there is one. Returns whether the tags exist now, which they do not when the release was only proposed.
 fn tag(session: &mut Session) -> Result<bool> {
     let plan = session.plan.clone();
@@ -279,7 +305,7 @@ fn tag(session: &mut Session) -> Result<bool> {
     let mut parent = if settings.mode == CommitMode::Detached { plan.head.clone() } else { tip.clone() };
     let mut commits: BTreeMap<String, String> = BTreeMap::new();
     if settings.mode == CommitMode::TagOnly {
-        session.hooks("before_tag", &plan.config.hooks.before_tag)?;
+        session.hooks("before_tag", &plan.config.hooks.before_tag, &[])?;
         commits.extend(tags.iter().map(|tag| (tag.clone(), plan.head.clone())));
     } else {
         let batches: Vec<BTreeSet<String>> = match settings.per {
@@ -308,11 +334,16 @@ fn tag(session: &mut Session) -> Result<bool> {
             }
             commits.extend(batch.into_iter().map(|tag| (tag, parent.clone())));
         }
-        if settings.mode == CommitMode::PullRequest && (session.report.dry_run || parent != *tip) {
+        if plan.proposed {
             propose(session, &branch, &parent, &tags)?;
             return Ok(false);
         }
-        session.hooks("before_tag", &plan.config.hooks.before_tag)?;
+        // The other steps go by the plan, so a tag that they do not know of would be released without its files.
+        ensure!(
+            settings.mode != CommitMode::PullRequest || parent == *tip,
+            "the hooks change files that the merged pull request has already; they have to write the same each time"
+        );
+        session.hooks("before_tag", &plan.config.hooks.before_tag, &[])?;
     }
 
     let names = tags.iter().map(String::as_str).collect::<Vec<_>>().join(", ");

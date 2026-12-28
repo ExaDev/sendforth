@@ -1,6 +1,7 @@
 //! The operation that compiles one target and packs it.
 
 use crate::digest;
+use crate::git::Git;
 use crate::hooks::shell;
 use crate::linux::{self, Contents};
 use crate::operation::{Context, Effect, Operation};
@@ -10,7 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
-use sendforth_core::build::Prepared;
+use sendforth_core::build::{Prepared, Record};
 use sendforth_core::config::{ArchiveFormat, BuildKind, Checksums};
 use sendforth_core::pattern::Pattern;
 use sendforth_core::plan::Plan;
@@ -58,7 +59,7 @@ impl Operation for MakeBuild {
     type Output = Report;
 
     fn run(input: BuildInput, context: &Context) -> Result<Report> {
-        let mut session = Session::open(context, &input.plan)?;
+        let mut session = Session::open(context, &input.plan, Self::NAME)?;
         session.check_head()?;
         let earlier =
             session.plan.jobs.iter().find(|job| {
@@ -101,7 +102,7 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
     let mut made: Vec<PathBuf> = Vec::new();
     match job.build.kind {
         BuildKind::Cargo | BuildKind::Go => {
-            made.extend(archive(&job, &plan, &root, &files, &output)?);
+            made.extend(archive(&job, &root, &files, &output)?);
             if let (Some(settings), Os::Linux) = (&job.build.linux, job.target.os) {
                 let contents = Contents::gather(&job, settings, &plan, &root, &files)?;
                 for (format, file) in job.linux_packages() {
@@ -113,6 +114,7 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
         BuildKind::Maturin | BuildKind::Command => made.extend(files),
     }
+    let mut names = Vec::new();
     for path in made {
         let file = path.file_name().context("a file has no name")?.to_string_lossy().into_owned();
         session.report.act(format!("write {file}"), || Ok(()))?;
@@ -120,7 +122,17 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
             let sha256 = digest::of(File::open(&path)?)?;
             std::fs::write(output.join(format!("{file}.sha256")), format!("{sha256}  {file}\n"))?;
             session.report.act(format!("write {file}.sha256"), || Ok(()))?;
+            names.push(format!("{file}.sha256"));
         }
+        names.push(file);
+    }
+    // The files of a version that was tagged before go to its registry and to no release.
+    let is_new = plan.jobs.iter().any(|entry| entry.build == name && entry.target == input.target && entry.commit.is_none());
+    if let Some(record) = job.record().filter(|_| is_new) {
+        let made = Record { tag: job.release.tag.clone(), files: names };
+        session
+            .report
+            .act(format!("write {record}"), || Ok(std::fs::write(output.join(&record), serde_json::to_string_pretty(&made)?)?))?;
     }
     Ok(())
 }
@@ -330,8 +342,14 @@ pub fn universal(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(header)
 }
 
+/// When the commit that is checked out at `root` was made, in seconds since the Unix epoch.
+pub(crate) fn made_at(root: &Path) -> Result<u64> {
+    let time = Git::open(root)?.text(["show", "--no-patch", "--format=%ct", "HEAD"])?;
+    time.parse().context("the commit has no date")
+}
+
 /// Packs the programs and the configured files, and returns what it wrote.
-fn archive(job: &Prepared<'_>, plan: &Plan, root: &Path, programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
+fn archive(job: &Prepared<'_>, root: &Path, programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
     let mut members: Vec<(String, Vec<u8>, u32)> = Vec::new();
     let read = |path: &Path| std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()));
     let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).context("a file has no name");
@@ -357,14 +375,15 @@ fn archive(job: &Prepared<'_>, plan: &Plan, root: &Path, programs: &[PathBuf], o
     let file = File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?;
     match job.format() {
         ArchiveFormat::TarGz => {
-            // Neither the compressed file nor its members say when or by whom they were made, except for the time of the plan.
+            // Neither the compressed file nor its members say when or by whom they were made, except for the time of the commit, so that building it again makes the same file.
+            let made = made_at(root)?;
             let mut archive = tar::Builder::new(GzBuilder::new().write(file, Compression::best()));
             for (name, content, mode) in &members {
                 let mut header = tar::Header::new_gnu();
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_size(u64::try_from(content.len())?);
                 header.set_mode(*mode);
-                header.set_mtime(u64::try_from(plan.time)?);
+                header.set_mtime(made);
                 archive.append_data(&mut header, format!("{directory}{name}"), content.as_slice())?;
             }
             archive.into_inner()?.finish()?;

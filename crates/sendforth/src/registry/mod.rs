@@ -8,13 +8,19 @@ mod python;
 
 pub(crate) use npm::missing_files;
 
+use crate::configuration::{self, Source};
+use crate::git::Git;
+use crate::http::check_private;
 use crate::operation::{Context, Effect, Operation};
 use crate::steps::{Report, read_plan};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Args, ValueEnum};
+use reqwest::Url;
 use schemars::JsonSchema;
 use semver::Version;
+use sendforth_core::build::wheels;
 use sendforth_core::config::{Config, Ecosystem};
+use sendforth_core::manifest;
 use sendforth_core::plan::{Plan, Release, Repository, last_releases};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
@@ -23,6 +29,9 @@ use std::time::Duration;
 
 /// How often and how long apart a registry is asked whether it shows a new version.
 const LOOKS: (u32, Duration) = (60, Duration::from_secs(5));
+
+/// The environment variable in which a job names the hosts of the registries, besides the public ones, that may have its credentials.
+const TRUSTED: &str = "SENDFORTH_REGISTRIES";
 
 /// What a registry has of a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +42,19 @@ pub(crate) enum Presence {
     Package,
     /// Nothing by that name.
     Nothing,
+    /// Nothing that it shows to everyone, so the package is either private or not there.
+    Hidden,
+}
+
+/// A version of a package to look for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wanted<'a> {
+    /// The name that the registry knows the package by.
+    pub name: &'a str,
+    /// The version.
+    pub version: &'a Version,
+    /// How many wheels it has at least. Always 0 for what is not built by maturin.
+    pub wheels: usize,
 }
 
 /// A place that packages of one kind are published to.
@@ -40,11 +62,14 @@ pub(crate) trait Registry {
     /// What people call it.
     fn name(&self) -> &str;
 
-    /// What it has of the package.
-    fn presence(&self, name: &str, version: &Version) -> Result<Presence>;
+    /// Fails when a credential may not be sent to it, for which [`check_trusted`] decides.
+    fn check(&self) -> Result<()>;
 
-    /// Which of these files are the package's, at least one and in the order to upload them.
-    fn files(&self, release: &Release, files: &[PathBuf]) -> Result<Vec<PathBuf>>;
+    /// What it has of the package.
+    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence>;
+
+    /// Which of these files are the package's, all that make up the version and in the order to upload them.
+    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>>;
 
     /// Uploads a file, unless the registry has it.
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()>;
@@ -78,6 +103,24 @@ impl Display for Kind {
     }
 }
 
+/// Checks that a credential may be sent to `address`, whose host must be one of `public` or one that the environment names.
+///
+/// The address comes from the plan, and the job that wrote the plan runs the repository's code. So the plan cannot vouch for where a credential goes.
+///
+/// # Errors
+///
+/// Fails when the host is neither, and when the address is not encrypted.
+fn check_trusted(address: &str, public: &[&str]) -> Result<()> {
+    check_private(address)?;
+    let host = Url::parse(address)?.host_str().unwrap_or_default().to_owned();
+    let named = std::env::var(TRUSTED).unwrap_or_default();
+    ensure!(
+        public.contains(&host.as_str()) || named.split_whitespace().any(|named| named == host),
+        "{address} came from the configuration, which cannot decide where a credential goes; if this job may publish to {host}, set {TRUSTED} to that name in the job's own environment"
+    );
+    Ok(())
+}
+
 /// The registry that the configuration names for this kind of package.
 fn open(config: &Config, kind: Kind) -> Result<Box<dyn Registry>> {
     let missing = || format!("the configuration has no `publish.{kind}`");
@@ -93,20 +136,37 @@ fn open(config: &Config, kind: Kind) -> Result<Box<dyn Registry>> {
 /// # Errors
 ///
 /// Fails when the packages cannot be determined. A registry that does not answer is only a warning, because each upload asks again.
-pub(crate) fn survey(repository: &mut Repository, config: &Config) -> Result<Vec<String>> {
+pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
+    let packages = last_releases(repository, config)?;
+    let ids: Vec<(&str, &str)> = packages.iter().map(|(package, _)| (package.id.as_str(), package.name.as_str())).collect();
     for kind in [Kind::Cargo, Kind::Npm, Kind::Python] {
         if !config.publish.takes(kind.ecosystem()) {
             continue;
         }
         let registry = open(config, kind)?;
-        for (package, last) in last_releases(repository, config)? {
+        for (package, last) in &packages {
             if !package.published || package.ecosystem != kind.ecosystem() {
                 continue;
             }
             let version = last.as_ref().map_or(Version::new(0, 0, 0), |last| last.version.clone());
-            match registry.presence(&package.published_name, &version) {
+            let wanted = Wanted { name: &package.published_name, version: &version, wheels: wheels(config, &ids, &package.id)? };
+            let found = registry.presence(&wanted).and_then(|presence| match (presence, last) {
+                // The version may be from before the configuration had this many targets.
+                (Presence::Package, Some(last)) if wanted.wheels > 0 => {
+                    let wheels = wheels_at(git, &last.commit, &ids, &package.id)?.min(wanted.wheels);
+                    registry.presence(&Wanted { wheels, ..wanted })
+                }
+                (Presence::Hidden, _) if is_public(repository, &package.directory) => Ok(Presence::Nothing),
+                _ => Ok(presence),
+            });
+            match found {
                 Ok(Presence::Version) => {}
+                Ok(Presence::Hidden) => warnings.push(format!(
+                    "{} shows no package named `{}`, so it is private or not there; a version of it that is missing is not published again",
+                    registry.name(),
+                    package.published_name
+                )),
                 Ok(presence) => {
                     if last.is_some() {
                         repository.absent.push(package.id.clone());
@@ -130,6 +190,20 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config) -> Result<Vec
         }
     }
     Ok(warnings)
+}
+
+/// How many wheels the configuration at `commit` makes for a package.
+fn wheels_at(git: &Git, commit: &str, ids: &[(&str, &str)], package: &str) -> Result<usize> {
+    let checkout = git.checkout(commit)?;
+    let config = configuration::load(checkout.git().directory(), &Source::default())?.config;
+    Ok(wheels(&config, ids, package)?)
+}
+
+/// Whether the npm package in `directory` says that everyone may see it.
+fn is_public(repository: &Repository, directory: &str) -> bool {
+    let text = manifest::join(directory, "package.json").and_then(|path| repository.files.get(&path)?.as_deref());
+    let manifest: Option<serde_json::Value> = text.and_then(|text| serde_json::from_str(text).ok());
+    manifest.is_some_and(|manifest| manifest.pointer("/publishConfig/access").is_some_and(|access| access == "public"))
 }
 
 /// Publishes packages.
@@ -174,16 +248,23 @@ impl Operation for Publish {
             return Ok(report);
         }
         let registry = open(&plan.config, input.registry)?;
+        registry.check()?;
+        let ids: Vec<(&str, &str)> = plan.packages().collect();
         let files = collect(&directory, &input.files)?;
         // Everything is found before anything is sent, because an upload cannot be taken back.
-        let found = releases.iter().map(|release| Ok((*release, registry.files(release, &files)?))).collect::<Result<Vec<_>>>()?;
-        for (release, files) in &found {
+        let mut found = Vec::new();
+        for release in releases {
+            let wheels = wheels(&plan.config, &ids, &release.package.id)?;
+            let wanted = Wanted { name: &release.package.published_name, version: &release.version, wheels };
+            found.push((release, wanted, registry.files(&wanted, &files)?));
+        }
+        for (release, _, files) in &found {
             for file in files {
                 registry.upload(&plan, release, file, &mut report)?;
             }
         }
         if !report.dry_run {
-            settle(registry.as_ref(), &releases, &mut report);
+            settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
         Ok(report)
     }
@@ -208,17 +289,22 @@ fn collect(directory: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 /// Waits until the registry shows what it was given, so that a later job can install it.
-fn settle(registry: &dyn Registry, releases: &[&Release], report: &mut Report) {
-    for release in releases {
-        let package = &release.package.published_name;
-        let mut looks = 0;
-        while !registry.presence(package, &release.version).is_ok_and(|presence| presence == Presence::Version) {
-            looks += 1;
-            if looks == LOOKS.0 {
-                report.notes.push(format!("{} has taken {package} {} and does not show it yet", registry.name(), release.version));
-                break;
+fn settle<'a>(registry: &dyn Registry, versions: impl Iterator<Item = &'a Wanted<'a>>, report: &mut Report) {
+    for wanted in versions {
+        for look in 1..=LOOKS.0 {
+            match registry.presence(wanted) {
+                Ok(Presence::Version) => break,
+                Ok(Presence::Hidden) => {
+                    let (name, version) = (wanted.name, wanted.version);
+                    report.notes.push(format!("{} has taken {name} {version} and does not show it to everyone", registry.name()));
+                    break;
+                }
+                _ if look == LOOKS.0 => {
+                    let (name, version) = (wanted.name, wanted.version);
+                    report.notes.push(format!("{} has taken {name} {version} and does not show it yet", registry.name()));
+                }
+                _ => std::thread::sleep(LOOKS.1),
             }
-            std::thread::sleep(LOOKS.1);
         }
     }
 }

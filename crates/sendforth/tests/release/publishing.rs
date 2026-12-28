@@ -158,6 +158,144 @@ fn a_package_that_lacks_its_entry_point_is_not_packed() {
     assert!(demo.error(&["pack", "--plan", "plan.json"]).contains("does not hold ./index.d.ts"));
 }
 
+#[test]
+fn a_plan_cannot_send_credentials_to_a_registry_of_its_own_choice() {
+    let (mut demo, registries) = publisher(
+        &[
+            ("a/Cargo.toml", "[package]\nname = 'demo-a'\nversion = '1.0.0'\ndescription = 'A'\nlicense = 'MIT'\n"),
+            ("b/package.json", "{\"name\": \"demo-b\", \"version\": \"1.0.0\"}\n"),
+            ("c/pyproject.toml", "[project]\nname = 'demo-c'\nversion = '1.0.0'\n"),
+        ],
+        &[],
+    );
+    push(&demo);
+    demo.plan();
+    std::fs::create_dir(demo.path().join("packages")).unwrap();
+    demo.environment.retain(|(name, _)| *name != "SENDFORTH_REGISTRIES");
+    for (name, value) in [("NPM_TOKEN", "t"), ("CARGO_REGISTRY_TOKEN", "t"), ("PYPI_TOKEN", "t")] {
+        demo.environment.push((name, value.to_owned()));
+    }
+    for registry in ["cargo", "npm", "python"] {
+        let error = demo.error(&["publish", registry, "--plan", "plan.json"]);
+        assert!(error.contains("set SENDFORTH_REGISTRIES"), "{registry}: {error}");
+    }
+    assert!(registries.state().tokens.is_empty());
+}
+
+#[test]
+fn a_file_that_holds_another_package_than_its_name_says_is_not_published() {
+    let manifest = "[package]\nname = 'demo'\nversion = '1.0.0'\ndescription = 'A'\nlicense = 'MIT'\n";
+    let project = "[project]\nname = 'demo_text'\nversion = '1.0.0'\n";
+    let (demo, registries) = publisher(&[("a/Cargo.toml", manifest), ("b/pyproject.toml", project)], &[]);
+    push(&demo);
+    demo.plan();
+    let packages = demo.path().join("packages");
+    distributions(&packages, "demo_other", "1.0.0");
+    for end in ["-py3-none-any.whl", ".tar.gz"] {
+        std::fs::rename(packages.join(format!("demo_other-1.0.0{end}")), packages.join(format!("demo_text-1.0.0{end}"))).unwrap();
+    }
+    let file = std::fs::File::create(packages.join("demo-1.0.0.crate")).unwrap();
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(file, flate2::Compression::fast()));
+    let other = manifest.replace("1.0.0", "2.0.0");
+    let mut header = tar::Header::new_ustar();
+    header.set_size(other.len().try_into().unwrap());
+    archive.append_data(&mut header, "demo-1.0.0/Cargo.toml", other.as_bytes()).unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+    assert!(demo.error(&["publish", "cargo", "--plan", "plan.json"]).contains("holds `2.0.0`, and the plan has `1.0.0`"));
+    assert!(demo.error(&["publish", "python", "--plan", "plan.json"]).contains("holds `demo_other 1.0.0`"));
+    assert!(registries.state().published.is_empty());
+}
+
+#[test]
+fn a_private_npm_package_keeps_its_newest_version_as_the_latest() {
+    let manifest = "{\"name\": \"@demo/own\", \"version\": \"1.0.0\", \"publishConfig\": {\"access\": \"restricted\"}}\n";
+    let (demo, registries) = publisher(&[("package.json", manifest), ("index.js", "")], &["v1.0.0"]);
+    {
+        let mut state = registries.state();
+        state.npm.insert(
+            "@demo/own".to_owned(),
+            json!({"name": "@demo/own", "versions": {"1.0.0": {}, "3.0.0": {}}, "dist-tags": {"latest": "3.0.0"}}),
+        );
+        state.hidden.push("@demo/own".to_owned());
+        state.write_only = true;
+    }
+    demo.commit("fix: more", &[("other.js", "")]);
+    push(&demo);
+    // The registry says the same of a private package and of none, so nothing is concluded from it.
+    assert!(demo.plan()["warnings"].to_string().contains("private or not there"));
+    demo.step("pack");
+    assert!(demo.error(&["publish", "npm", "--plan", "plan.json"]).contains("does not say which version of @demo/own is the latest"));
+    registries.state().write_only = false;
+    demo.ok(&["publish", "npm", "--plan", "plan.json"]);
+    demo.ok(&["publish", "npm", "--plan", "plan.json"]);
+    let state = registries.state();
+    assert_eq!(state.published, ["@demo/own 1.0.1"]);
+    assert_eq!(state.npm["@demo/own"]["dist-tags"], json!({"latest": "3.0.0", "release-1.0.x": "1.0.1"}));
+}
+
+#[test]
+fn a_version_that_waits_for_its_pull_request_is_not_published() {
+    let (demo, registries) =
+        publisher(&[("package.json", "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\"\n}\n"), ("index.js", "")], &["v1.0.0"]);
+    registries.state().npm.insert("demo".to_owned(), json!({"name": "demo", "versions": {"1.0.0": {}}, "dist-tags": {"latest": "1.0.0"}}));
+    let configuration = format!("{}[commit]\nmode = 'pull-request'\n", registries.configuration());
+    demo.commit("feat: more", &[("other.js", ""), ("sendforth.toml", &configuration)]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    assert!(demo.ok(&["publish", "npm", "--plan", "plan.json"]).contains("Nothing to do"));
+    demo.there(&["update-ref", "refs/heads/main", "refs/heads/sendforth/release"]);
+    demo.sync();
+    demo.plan();
+    demo.step("pack");
+    demo.ok(&["publish", "npm", "--plan", "plan.json"]);
+    assert_eq!(registries.state().published, ["demo 1.1.0"]);
+}
+
+#[test]
+fn a_python_version_is_whole_once_every_build_has_given_its_wheel() {
+    let project = "[project]\nname = 'demo_text'\nversion = '1.0.0'\n";
+    let (demo, registries) = publisher(&[("pyproject.toml", project), ("demo_text.py", "")], &["v1.0.0"]);
+    let configuration = |targets: &str| {
+        format!("{}[build.wheel]\nkind = 'maturin'\npackage = 'demo_text'\ntargets = [{targets}]\n", registries.configuration())
+    };
+    let two = configuration("'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin'");
+    demo.commit("feat: more", &[("other.py", ""), ("sendforth.toml", &two)]);
+    push(&demo);
+    assert_eq!(demo.plan()["jobs"].as_array().unwrap().len(), 2);
+    let dist = demo.path().join("dist");
+    distributions(&dist, "demo_text", "1.1.0");
+    std::fs::remove_file(dist.join("demo_text-1.1.0.tar.gz")).unwrap();
+    let publish = ["publish", "python", "--plan", "plan.json", "dist"];
+    assert!(demo.error(&publish).contains("has 1 of its 2 wheels"));
+    std::fs::copy(dist.join("demo_text-1.1.0-py3-none-any.whl"), dist.join("demo_text-1.1.0-py3-none-macosx_11_0_arm64.whl")).unwrap();
+    // An index cannot ask for the identity that PyPI takes.
+    registries.state().audience = Some("pypi".to_owned());
+    assert!(demo.error(&publish).contains("meant for another index"));
+    registries.state().audience = None;
+    registries.state().refused.push("demo_text-1.1.0-py3-none-macosx_11_0_arm64.whl".to_owned());
+    demo.error(&publish);
+    assert_eq!(registries.state().published, ["demo_text-1.1.0-py3-none-any.whl"]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    demo.sync();
+    demo.commit("ci: test more", &[("test.yml", "")]);
+    push(&demo);
+    let again = demo.plan();
+    assert_eq!((&again["unpublished"][0]["release"]["tag"], again["jobs"].as_array().unwrap().len()), (&json!("v1.1.0"), 2));
+    demo.ok(&publish);
+    assert_eq!(demo.plan()["unpublished"], Value::Null);
+    // A target that is added later does not make the versions before it incomplete.
+    demo.commit(
+        "ci: build more",
+        &[("sendforth.toml", &two.replace("'aarch64-apple-darwin'", "'aarch64-apple-darwin', 'x86_64-apple-darwin'"))],
+    );
+    push(&demo);
+    assert_eq!(demo.plan()["unpublished"], Value::Null);
+}
+
 /// The files of a Python version that has a wheel and a source.
 fn distributions(directory: &Path, name: &str, version: &str) {
     std::fs::create_dir_all(directory).unwrap();

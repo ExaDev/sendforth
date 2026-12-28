@@ -1,6 +1,6 @@
 //! The GitHub action that puts sendforth on a runner's path.
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use sendforth::digest;
 use sendforth_core::build::Prepared;
 use sendforth_core::plan::Plan;
@@ -38,8 +38,10 @@ struct Step {
 
 /// The action for the release in `plan`. It holds the digests of the archives in `dist`, so that whoever pins the action's commit pins the program too.
 ///
-/// A build runs before there are archives, and the file it gets has no digests. Nothing uses that one.
-pub fn file(plan: &Plan, dist: &Path) -> Result<String> {
+/// # Errors
+///
+/// Fails when an archive is missing, unless `is_build`: a build runs before there are archives, and nothing uses the file it gets.
+pub fn file(plan: &Plan, dist: &Path, is_build: bool) -> Result<String> {
     let mut arms = String::new();
     let mut version = String::new();
     for job in &plan.jobs {
@@ -52,7 +54,11 @@ pub fn file(plan: &Plan, dist: &Path) -> Result<String> {
         };
         let processor = if job.target.arch == Arch::Arm64 { "ARM64" } else { "X64" };
         let path = dist.join(&archive);
-        let digest = if path.is_file() { digest::of(File::open(&path)?)? } else { String::new() };
+        let digest = if is_build {
+            String::new()
+        } else {
+            digest::of(File::open(&path).with_context(|| format!("{} is missing", path.display()))?)?
+        };
         arms.push_str(&format!("  {system}-{processor}) archive={archive} directory={} digest={digest} ;;\n", job.stem));
         version.clone_from(&job.release.tag);
     }
@@ -79,6 +85,26 @@ pub fn file(plan: &Plan, dist: &Path) -> Result<String> {
         runs: Runs { using: "composite", steps: vec![Step { shell: "bash", run }] },
     };
     Ok(serde_saphyr::to_string(&action)?)
+}
+
+/// Checks that the action installs the files of the release, whose checksums `listed` has in the form that `sha256sum --check` reads.
+///
+/// # Errors
+///
+/// Fails when it installs others. The tag has the action already, so that release can only be deleted along with its tag and made again.
+pub fn check(action: &str, listed: &str) -> Result<()> {
+    let mut found = 0;
+    for line in action.lines().filter(|line| line.contains(" digest=")) {
+        let value = |name: &str| line.split_whitespace().find_map(|word| word.strip_prefix(name)).unwrap_or_default();
+        let (archive, digest) = (value("archive="), value("digest="));
+        ensure!(
+            listed.lines().any(|entry| entry == format!("{digest}  {archive}")),
+            "the tagged action installs another {archive} than the release has; delete the draft and its tag, and run the workflow again"
+        );
+        found += 1;
+    }
+    ensure!(found > 0, "the tagged action installs nothing");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -118,8 +144,18 @@ mod tests {
         });
         let plan = plan(&repository, &serde_json::from_value(configuration).unwrap()).unwrap();
         let dist = tempfile::tempdir().unwrap();
-        std::fs::write(dist.path().join("demo-v1.0.0-x86_64-unknown-linux-musl.tar.gz"), "x").unwrap();
-        let action: serde_json::Value = serde_saphyr::from_str(&file(&plan, dist.path()).unwrap()).unwrap();
+        assert!(file(&plan, dist.path(), true).is_ok());
+        let mut listed = String::new();
+        for target in ["x86_64-unknown-linux-musl.tar.gz", "aarch64-apple-darwin.tar.gz", "x86_64-pc-windows-msvc.zip"] {
+            assert!(file(&plan, dist.path(), false).is_err(), "{target} is missing");
+            std::fs::write(dist.path().join(format!("demo-v1.0.0-{target}")), "x").unwrap();
+            listed.push_str(&format!("{}  demo-v1.0.0-{target}\n", digest::of(&b"x"[..]).unwrap()));
+        }
+        let text = file(&plan, dist.path(), false).unwrap();
+        assert!(check(&text, &listed).is_ok());
+        assert!(check(&text, &listed.replacen(['a', '2'], "b", 1)).is_err());
+        assert!(check(&file(&plan, dist.path(), true).unwrap(), &listed).is_err());
+        let action: serde_json::Value = serde_saphyr::from_str(&text).unwrap();
         let script = action["runs"]["steps"][0]["run"].as_str().unwrap();
         let digest = digest::of(&b"x"[..]).unwrap();
         let arm = format!(

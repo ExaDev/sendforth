@@ -29,7 +29,7 @@ impl Operation for Tap {
     type Output = Report;
 
     fn run(input: StepInput, context: &Context) -> Result<Report> {
-        Session::open(context, input.plan())?.guard(Self::NAME, write)
+        Session::open(context, input.plan(), Self::NAME)?.guard(write)
     }
 }
 
@@ -44,7 +44,7 @@ pub(crate) fn is_behind(git: &Git, plan: &Plan) -> Result<bool> {
 fn write(session: &mut Session) -> Result<()> {
     let plan = session.plan.clone();
     let taps = &plan.config.taps;
-    if plan.releases.is_empty() || (taps.formula.is_empty() && taps.cask.is_empty() && taps.scoop.is_empty()) {
+    if plan.releases.is_empty() || plan.proposed || (taps.formula.is_empty() && taps.cask.is_empty() && taps.scoop.is_empty()) {
         return Ok(());
     }
     let forge = session.forge()?;

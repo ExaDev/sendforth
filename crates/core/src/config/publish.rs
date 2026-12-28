@@ -19,7 +19,7 @@ pub struct Publish {
     pub python: Option<PythonIndex>,
 }
 
-/// A registry of crates.
+/// A registry of crates. One other than crates.io gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -45,7 +45,7 @@ pub enum Access {
     Restricted,
 }
 
-/// A registry of npm packages.
+/// A registry of npm packages. One other than npm's own gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -65,7 +65,7 @@ impl Default for NpmRegistry {
     }
 }
 
-/// An index of Python distributions.
+/// An index of Python distributions. One other than PyPI and TestPyPI gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its hosts, with spaces between them.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

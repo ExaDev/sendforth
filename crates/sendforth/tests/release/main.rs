@@ -255,6 +255,13 @@ fn a_target_can_have_programs_of_its_own_from_any_package_of_the_workspace() {
     let dist = demo.path().join("dist");
     let stem = format!("demo-v1.2.0-{target}");
     let archive = format!("{stem}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+    // A later run of the same commit packs the same programs into the same file.
+    let first = std::fs::read(dist.join(&archive)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.plan();
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    assert!(std::fs::read(dist.join(&archive)).unwrap() == first, "{archive} differs");
     assert!(Command::new("tar").current_dir(&dist).args(["-xf", &archive]).status().unwrap().success());
     assert_eq!(Command::new(dist.join(stem).join("demo-helper")).output().unwrap().stdout.trim_ascii(), b"helps");
     if cfg!(target_os = "linux") {
@@ -427,11 +434,17 @@ fn a_detached_release_leaves_the_branch_alone() {
 
 #[test]
 fn a_release_can_wait_for_its_pull_request_to_merge() {
-    let demo = Demo::released("[commit]\nmode = 'pull-request'\nlabels = ['release']\n");
+    let demo = Demo::released("[commit]\nmode = 'pull-request'\nlabels = ['release']\n[changelog]\n[taps.formula.demo]\n");
     let before = demo.there(&["rev-parse", "main"]);
-    demo.plan();
+    assert_eq!(demo.plan()["proposed"], true);
     demo.step("release");
     assert_eq!((demo.there(&["rev-parse", "main"]), demo.there(&["tag", "--list"])), (before, "v1.2.0".to_owned()));
+    // The workflow goes on with the other steps, and nothing is there for them to do yet.
+    let changes = demo.github.state().changes.len();
+    demo.ok(&["upload", "--plan", "plan.json", "LICENSE"]);
+    demo.step("finalise");
+    demo.step("tap");
+    assert_eq!(demo.github.state().changes.len(), changes);
     {
         let state = demo.github.state();
         assert_eq!(
@@ -452,6 +465,7 @@ fn a_release_can_wait_for_its_pull_request_to_merge() {
     demo.there(&["update-ref", "refs/heads/main", "refs/heads/sendforth/release"]);
     demo.sync();
     let plan = demo.plan();
+    assert_eq!(plan["proposed"], Value::Null);
     demo.step("release");
     assert_eq!(demo.there(&["rev-parse", "v2.0.0^{commit}"]), plan["head"].as_str().unwrap());
     assert_eq!(demo.github.state().releases.len(), 1);
@@ -586,6 +600,62 @@ fn a_dry_run_leaves_a_drafts_files_alone() {
     assert_eq!(demo.github.file("v1.3.0", "notes.txt"), b"one");
     demo.ok(&["upload", "--plan", "plan.json", file]);
     assert_eq!(demo.github.file("v1.3.0", "notes.txt"), b"two");
+}
+
+#[test]
+fn a_draft_keeps_the_archives_that_its_tag_was_made_with() {
+    let target = "x86_64-unknown-linux-gnu";
+    let demo = Demo::released(&format!("[build.demo]\ntargets = ['{target}']\n[release]\nchecksums = 'each'\n"));
+    demo.plan();
+    demo.step("release");
+    let archive = format!("demo-v1.3.0-{target}.tar.gz");
+    let dist = demo.path().join("dist");
+    std::fs::create_dir(&dist).unwrap();
+    std::fs::write(dist.join(&archive), "one").unwrap();
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    // The run starts again, and the compiler makes something else.
+    std::fs::write(dist.join(&archive), "two").unwrap();
+    std::fs::write(dist.join(format!("{archive}.sha256")), format!("{}  {archive}\n", "2".repeat(64))).unwrap();
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    assert_eq!(demo.github.file("v1.3.0", &archive), b"one");
+    let sum = String::from_utf8(demo.github.file("v1.3.0", &format!("{archive}.sha256"))).unwrap();
+    assert_eq!(sum, format!("7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed  {archive}\n"));
+    demo.step("finalise");
+}
+
+#[test]
+fn a_release_lacks_nothing_that_a_builds_own_command_made() {
+    let target = host();
+    let (make, copy) = if cfg!(windows) {
+        ("echo x> \"%SENDFORTH_OUTPUT%\\data.txt\"", "copy \"%SENDFORTH_CHECKSUMS%\" plan.json.sums")
+    } else {
+        ("echo x > \"$SENDFORTH_OUTPUT/data.txt\"", "cp \"$SENDFORTH_CHECKSUMS\" plan.json.sums")
+    };
+    let demo = Demo::released(&format!(
+        "[build.demo]\nkind = 'command'\nrun = ['{make}']\ntargets = ['{target}']\n[hooks]\nbefore_public = ['{copy}', 'exit 3']\n"
+    ));
+    demo.plan();
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    let record = format!("demo-{target}.files.json");
+    assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains(&record));
+    demo.ok(&["upload", "--plan", "plan.json", &format!("dist/{record}")]);
+    assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains("lacks data.txt"));
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    // The last hook can still stop it.
+    assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains("`exit 3` failed"));
+    assert_eq!(demo.github.release("v1.3.0")["draft"], true);
+    let listed = std::fs::read_to_string(demo.path().join("plan.json.sums")).unwrap();
+    assert!(listed.ends_with("  data.txt\n") && listed.lines().count() == 1, "{listed}");
+    let plan = std::fs::read_to_string(demo.path().join("plan.json")).unwrap();
+    std::fs::write(demo.path().join("plan.json"), plan.replace("\"exit 3\"", "\"exit 0\"")).unwrap();
+    demo.step("finalise");
+    assert_eq!(demo.github.release("v1.3.0")["draft"], false);
+    assert_eq!(demo.github.assets("v1.3.0"), ["SHA256SUMS", "data.txt"]);
+    demo.step("finalise");
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    assert_eq!(demo.github.assets("v1.3.0"), ["SHA256SUMS", "data.txt"]);
 }
 
 #[test]

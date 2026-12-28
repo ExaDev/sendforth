@@ -4,6 +4,7 @@ use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Published};
 use crate::digest;
 use crate::http::{self, Http, check_private, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
+use reqwest::blocking::Response;
 use reqwest::{Method, StatusCode};
 use sendforth_core::tap::Asset;
 use serde::Deserialize;
@@ -149,11 +150,14 @@ impl GitHub {
     /// Fills in the digests that GitHub did not give, which it leaves out for files from before it kept them.
     fn with_digests(&self, mut release: Published) -> Result<Published> {
         for attached in release.assets.iter_mut().filter(|attached| attached.complete && attached.asset.sha256.is_empty()) {
-            let url = format!("{}/releases/assets/{}", self.api, attached.id);
-            let response = self.http.send(&Method::GET, &url, &|request| Ok(request.header("accept", "application/octet-stream")))?;
-            attached.asset.sha256 = digest::of(response)?;
+            attached.asset.sha256 = digest::of(self.download(attached.id)?)?;
         }
         Ok(release)
+    }
+
+    fn download(&self, asset: u64) -> Result<Response> {
+        let url = format!("{}/releases/assets/{asset}", self.api);
+        self.http.send(&Method::GET, &url, &|request| Ok(request.header("accept", "application/octet-stream")))
     }
 
     fn open_issues(&self, title: &str) -> Result<Vec<Issue>> {
@@ -231,6 +235,10 @@ impl Forge for GitHub {
         let url =
             format!("{}/releases/download/{}/{name}", details.html_url.split("/releases/").next().unwrap_or_default(), details.tag_name);
         Ok(Attached { id: asset.id, size: asset.size, complete: true, asset: Asset { name: name.to_owned(), url, sha256 } })
+    }
+
+    fn read(&self, asset: u64) -> Result<Vec<u8>> {
+        Ok(self.download(asset)?.bytes()?.to_vec())
     }
 
     fn detach(&self, asset: u64) -> Result<()> {

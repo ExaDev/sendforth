@@ -141,6 +141,13 @@ pub trait Forge {
     /// Fails when the file cannot be read or the forge refuses.
     fn attach(&self, release: &Published, file: &Path) -> Result<Attached>;
 
+    /// The content of an attached file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn read(&self, asset: u64) -> Result<Vec<u8>>;
+
     /// Removes an attached file.
     ///
     /// # Errors
