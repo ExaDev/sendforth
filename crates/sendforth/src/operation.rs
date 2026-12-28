@@ -20,6 +20,8 @@ pub enum Effect {
     Read,
     /// Files on this machine.
     Local,
+    /// A branch on this machine and an issue in its tracker, which releases nothing.
+    Issue,
     /// A forge, a registry or another remote service.
     Remote,
 }
@@ -166,6 +168,9 @@ pub const ALL: &[Definition] = &[
     define::<crate::tapping::Tap>(),
     define::<crate::updating::MakeUpdates>(),
     define::<crate::following::Status>(),
+    define::<crate::tracking::ListIssues>(),
+    define::<crate::tracking::Start>(),
+    define::<crate::tracking::Move>(),
     define::<crate::converting::Init>(),
     define::<crate::skill::WriteSkill>(),
     define::<crate::checking::Check>(),

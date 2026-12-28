@@ -17,6 +17,7 @@ mod build;
 mod forge;
 mod images;
 mod installers;
+mod issues;
 mod managers;
 mod publish;
 mod signing;
@@ -28,6 +29,7 @@ pub use build::*;
 pub use forge::*;
 pub use images::*;
 pub use installers::*;
+pub use issues::*;
 pub use managers::*;
 pub use publish::*;
 pub use signing::*;
@@ -81,6 +83,8 @@ pub struct Config {
     pub commits: CommitSettings,
     /// Whether files in `.changeset` say what to release.
     pub change_files: ChangeFiles,
+    /// Issues, and the branches that people work on them in.
+    pub issues: Issues,
     /// Which changed files make a commit count towards a release.
     pub user_facing: UserFacing,
     /// What the release notes hold.

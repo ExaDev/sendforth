@@ -88,6 +88,7 @@ const fn changes(operation: &Definition) -> &'static str {
     match operation.effect {
         Effect::Read => "changes nothing",
         Effect::Local => "changes files on this machine",
+        Effect::Issue => "changes the branch that is checked out and an issue",
         Effect::Remote => "changes a remote service",
     }
 }

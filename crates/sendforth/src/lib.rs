@@ -41,6 +41,7 @@ pub mod signing;
 pub mod skill;
 pub mod steps;
 pub mod tapping;
+pub mod tracking;
 pub mod tui;
 pub mod updating;
 mod windows;

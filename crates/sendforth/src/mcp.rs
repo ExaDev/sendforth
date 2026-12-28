@@ -43,7 +43,7 @@ pub fn tool(operation: &Definition) -> Tool {
         .read_only(operation.effect == Effect::Read)
         .destructive(false)
         .idempotent(true)
-        .open_world(operation.effect == Effect::Remote);
+        .open_world(matches!(operation.effect, Effect::Issue | Effect::Remote));
     let mut about = operation.about.to_owned();
     if operation.effect == Effect::Remote {
         about.push_str(if operation.takes_plan() {
