@@ -160,12 +160,16 @@ impl<'a> PreparedImage<'a> {
         self.image.names.iter().map(|name| self.render(name)).collect()
     }
 
-    /// Whether the plan's branch releases for everyone. The versions of another channel leave the moving tags alone.
-    fn moves(&self) -> bool {
-        self.plan.track.as_ref().is_none_or(|track| track.is_default() || track.kind == TrackKind::Maintenance)
+    /// Whether a tag that is not for one version moves to this one. A prerelease and a version for another channel move none, and one of an older line moves only the tags that name a line.
+    fn moves(&self, pattern: &Pattern) -> bool {
+        self.release.version.pre.is_empty()
+            && self.plan.track.as_ref().is_none_or(|track| match track.kind {
+                TrackKind::Maintenance => ["{major}", "{minor}"].iter().any(|word| pattern.as_str().contains(word)),
+                _ => track.is_default(),
+            })
     }
 
-    /// Its tags, those that never move first. A prerelease and a version for another channel have no others.
+    /// Its tags, those that never move first, without the moving ones that this version leaves alone.
     ///
     /// # Errors
     ///
@@ -174,7 +178,7 @@ impl<'a> PreparedImage<'a> {
         let mut tags = Vec::new();
         for pattern in &self.image.tags {
             let fixed = ["{version}", "{tag}", "{commit}"].iter().any(|word| pattern.as_str().contains(word));
-            if fixed || (self.release.version.pre.is_empty() && self.moves()) {
+            if fixed || self.moves(pattern) {
                 // A tag has no `+`, which starts the build metadata of a version.
                 tags.push(ImageTag { name: self.render(pattern)?.replace('+', "-"), fixed });
             }

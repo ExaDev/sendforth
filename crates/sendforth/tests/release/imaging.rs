@@ -60,6 +60,15 @@ mod registry {
             Self { container, address }
         }
 
+        /// The tags of the image.
+        fn tags(&self) -> Vec<String> {
+            let url = format!("http://{}/v2/o/demo/tags/list", self.address);
+            let list: Value = serde_json::from_str(&run(Command::new("curl").args(["--silent", "--fail", &url]))).unwrap();
+            let mut tags: Vec<String> = list["tags"].as_array().unwrap().iter().map(|tag| tag.as_str().unwrap().to_owned()).collect();
+            tags.sort();
+            tags
+        }
+
         /// The index under a tag.
         fn index(&self, tag: &str) -> Value {
             let accept = "Accept: application/vnd.oci.image.index.v1+json";
@@ -136,6 +145,69 @@ mod registry {
         demo.git(&["checkout", "--quiet", "--detach", "v1.3.0"]);
         assert!(demo.ok(&["image", "--plan", "plan.json"]).contains("latest, which leads to a newer release"));
         assert_eq!(registry.index("latest"), registry.index("1.4.0"));
+    }
+
+    /// Releases what the current branch holds, with its image.
+    fn release(demo: &Demo, branch: &str) -> Value {
+        demo.git(&["push", "--quiet", "--set-upstream", "origin", branch]);
+        build(demo);
+        demo.step("release");
+        demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+        demo.ok(&["image", "--plan", "plan.json"]);
+        demo.step("finalise");
+        demo.git(&["fetch", "--quiet", "--tags", "origin"]);
+        demo.plan()
+    }
+
+    #[test]
+    #[ignore = "needs Docker, which only Linux runners have"]
+    fn a_merge_that_brings_a_version_to_everyone_moves_the_tags_of_its_image() {
+        let registry = Registry::start();
+        let demo = go(&format!(
+            "[images.demo]\nnames = ['{}/{{repository}}']\ntags = ['{{version}}', '{{major}}.{{minor}}', 'latest']\n[[branches]]\nname = '1.3.x'\n[[branches]]\nname = 'main'\n[[branches]]\nname = 'next'\n",
+            registry.address
+        ));
+        release(&demo, "main");
+        assert_eq!(registry.tags(), ["1.3", "1.3.0", "latest"]);
+        demo.git(&["branch", "1.3.x"]);
+        demo.git(&["switch", "--quiet", "--create", "next"]);
+        demo.commit("feat: ahead", &[("ahead.go", "package main\n")]);
+        release(&demo, "next");
+        assert_eq!(registry.tags(), ["1.3", "1.3.0", "1.4.0", "latest"]);
+        assert_eq!(registry.index("latest"), registry.index("1.3.0"));
+
+        demo.git(&["switch", "--quiet", "main"]);
+        demo.git(&["merge", "--quiet", "--no-ff", "--message=Merge branch 'next'", "next"]);
+        demo.git(&["push", "--quiet", "origin", "main"]);
+        // Nothing is compiled, and there is nothing that an image could be made from.
+        std::fs::remove_dir_all(demo.path().join("dist")).unwrap();
+        let plan = demo.plan();
+        assert_eq!((&plan["releases"], &plan["promotions"][0]["tag"]), (&json!([]), &json!("v1.4.0")));
+        demo.step("finalise");
+        assert_eq!(demo.plan()["promotions"][0]["tag"], "v1.4.0", "the image is still to be promoted");
+        assert!(demo.ok(&["image", "--plan", "plan.json", "--dry-run"]).contains("latest to 1.4.0"));
+        assert_eq!(registry.tags(), ["1.3", "1.3.0", "1.4.0", "latest"]);
+        let image = registry.index("1.4.0");
+        let said = demo.step("image");
+        assert!(said.contains("done: move") && !said.contains("make the image") && !said.contains("push"), "{said}");
+        assert_eq!(registry.tags(), ["1.3", "1.3.0", "1.4", "1.4.0", "latest"]);
+        assert_eq!(
+            [registry.index("latest"), registry.index("1.4"), registry.index("1.4.0")],
+            [image.clone(), image.clone(), image.clone()]
+        );
+        let again = demo.step("image");
+        assert!(again.lines().all(|line| line.starts_with("already done: move")), "{again}");
+
+        // Where the image never went there is nothing to move, and nothing left to do.
+        let planned = std::fs::read_to_string(demo.path().join("plan.json")).unwrap();
+        std::fs::write(demo.path().join("plan.json"), planned.replace("/{repository}", "/o/other")).unwrap();
+        assert!(demo.step("image").contains("/o/other has no image of v1.4.0"));
+        assert_eq!(demo.plan()["promotions"], Value::Null);
+
+        demo.git(&["switch", "--quiet", "1.3.x"]);
+        demo.commit("fix: behind", &[("behind.go", "package main\n")]);
+        release(&demo, "1.3.x");
+        assert_eq!((registry.index("1.3"), registry.index("latest")), (registry.index("1.3.1"), image));
     }
 
     #[test]
