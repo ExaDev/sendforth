@@ -126,6 +126,11 @@ impl GitHub {
         Ok(Self { http: Http::new(token.map(|token| format!("Bearer {token}")))?, api: format!("{base}/repos/{repository}") })
     }
 
+    /// The client, and the address of the repository in the API.
+    pub(super) fn parts(self) -> (Http, String) {
+        (self.http, self.api)
+    }
+
     /// Every entry of a listing.
     fn list<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let mut entries = Vec::new();
@@ -164,11 +169,11 @@ impl GitHub {
             .into_iter()
             .map(|asset| Attached {
                 id: asset.id,
-                size: asset.size,
                 complete: asset.state == "uploaded",
                 asset: Asset {
                     url: format!("{page}/releases/download/{}/{}", release.tag_name, asset.name),
                     sha256: asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:")).unwrap_or_default().to_owned(),
+                    size: asset.size,
                     name: asset.name,
                 },
             })
@@ -273,7 +278,7 @@ impl Forge for GitHub {
         }
         let url =
             format!("{}/releases/download/{}/{name}", details.html_url.split("/releases/").next().unwrap_or_default(), details.tag_name);
-        Ok(Attached { id: asset.id, size: asset.size, complete: true, asset: Asset { name: name.to_owned(), url, sha256 } })
+        Ok(Attached { id: asset.id, complete: true, asset: Asset { name: name.to_owned(), url, sha256, size } })
     }
 
     fn read(&self, asset: u64) -> Result<Vec<u8>> {

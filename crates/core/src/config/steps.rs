@@ -1,6 +1,9 @@
 //! The settings of the steps that carry a plan out: version files, the release commit, the changelog, hooks, builds, the forge release and taps.
 
-use super::{BuildKind, Jvm, MacPackages, SbomFormat, SelfExtracting, Upx, WindowsPackages};
+use super::{
+    AppImage, Asdf, Aur, BuildKind, Chocolatey, Flatpak, GoFish, JBang, Jvm, Krew, MacPackages, MacPorts, Nix, PullRequest, SbomFormat,
+    Sdkman, SelfExtracting, Snap, Upx, WindowsPackages, Winget,
+};
 use crate::pattern::Pattern;
 use crate::plugin::PluginOptions;
 use schemars::JsonSchema;
@@ -445,7 +448,7 @@ pub enum MovingTag {
     Minor,
 }
 
-/// Where a tap's files go.
+/// The files to write for package managers.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -459,6 +462,45 @@ pub struct Taps {
     /// Scoop manifests, by name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub scoop: BTreeMap<String, Scoop>,
+    /// WinGet packages, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub winget: BTreeMap<String, Winget>,
+    /// Chocolatey packages, by identifier.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub chocolatey: BTreeMap<String, Chocolatey>,
+    /// Arch Linux packages, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub aur: BTreeMap<String, Aur>,
+    /// Nix packages, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub nix: BTreeMap<String, Nix>,
+    /// Flatpak manifests, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub flatpak: BTreeMap<String, Flatpak>,
+    /// Snaps, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub snap: BTreeMap<String, Snap>,
+    /// `AppImage` files, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub appimage: BTreeMap<String, AppImage>,
+    /// `MacPorts` ports, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub macports: BTreeMap<String, MacPorts>,
+    /// kubectl plugins, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub krew: BTreeMap<String, Krew>,
+    /// SDKMAN candidates, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sdkman: BTreeMap<String, Sdkman>,
+    /// asdf plugins, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub asdf: BTreeMap<String, Asdf>,
+    /// JBang aliases, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub jbang: BTreeMap<String, JBang>,
+    /// GoFish foods, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub gofish: BTreeMap<String, GoFish>,
 }
 
 /// What every package manager says about an application.
@@ -466,7 +508,7 @@ pub struct Taps {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Listing {
-    /// The build it installs. The one with the same name when left out.
+    /// The build it installs. The one with the same name, with or without `-bin`, or else the only one when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
     /// One sentence about it. The manifest's description when left out.
@@ -481,6 +523,12 @@ pub struct Listing {
     /// The repository to commit to, as `owner/name`. This one when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// The directory in that repository. The package manager's usual one when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// The pull request that takes the files on to somebody else's repository, from a branch of `repository`, which is your fork of it. The files are committed to `repository` when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequest>,
 }
 
 /// A Homebrew formula that installs a build's archives.

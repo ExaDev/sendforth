@@ -1,12 +1,14 @@
 //! What the builds of a plan are and what their files are called.
 
-use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, MacFormat, Makes, SbomFormat};
+use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, Listing, MacFormat, Makes, SbomFormat};
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
 use crate::plugin::PluginStep;
+use crate::tap::sdkman_platforms;
 use crate::target::{Arch, Os, Target, UnknownTarget};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// One build for one platform, which one CI job runs.
 #[cfg_attr(feature = "bindings", boltffi::data)]
@@ -98,6 +100,14 @@ pub fn wheels(config: &Config, ids: &[(&str, &str)], id: &str) -> Result<usize, 
     Ok(wheels)
 }
 
+/// The build that a package manager's entry called `name` installs: the one it names, the one of its own name, that without the `-bin` which the AUR adds, or the only one.
+#[must_use]
+pub fn installed<'a>(builds: &'a BTreeMap<String, Build>, named: Option<&'a str>, name: &'a str) -> &'a str {
+    let known = |name: &str| builds.get_key_value(name).map(|(name, _)| name.as_str());
+    let only = || builds.keys().next().filter(|_| builds.len() == 1).map(String::as_str);
+    named.or_else(|| known(name)).or_else(|| known(name.strip_suffix("-bin")?)).or_else(only).unwrap_or(name)
+}
+
 /// The jobs that build what `releases` need.
 ///
 /// # Errors
@@ -154,6 +164,17 @@ impl Build {
     }
 }
 
+/// A file that a build makes for one package manager, beside its archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bundle {
+    /// An `AppImage`.
+    AppImage,
+    /// A snap.
+    Snap,
+    /// An archive in the layout that SDKMAN asks for.
+    Sdkman,
+}
+
 /// One job with everything that decides its files.
 #[derive(Clone, Debug)]
 pub struct Prepared<'a> {
@@ -170,6 +191,7 @@ pub struct Prepared<'a> {
     checksums: Checksums,
     /// Whether a plugin adds files to it.
     extended: bool,
+    bundles: Vec<(Bundle, &'a str, String)>,
 }
 
 impl<'a> Prepared<'a> {
@@ -187,8 +209,11 @@ impl<'a> Prepared<'a> {
         let target = Target::parse(triple).map_err(|source| BuildError::Target { build: name.clone(), source })?;
         let extended = plan.plugins.iter().any(|plugin| plugin.steps.contains(&PluginStep::Build));
         let checksums = plan.config.release.checksums;
-        let mut prepared = Self { name, build, release, target, stem: String::new(), checksums, extended };
+        let mut prepared = Self { name, build, release, target, stem: String::new(), checksums, extended, bundles: Vec::new() };
         prepared.stem = prepared.render(&build.archive.name)?;
+        if build.makes() == Makes::Programs {
+            prepared.bundles = prepared.planned_bundles(&plan.config);
+        }
         Ok(prepared)
     }
 
@@ -280,6 +305,13 @@ impl<'a> Prepared<'a> {
         Ok(self.target.program(&self.render_as(program, &self.build.archive.name)?))
     }
 
+    /// Where the archive has a program.
+    #[must_use]
+    pub fn member(&self, program: &str) -> String {
+        let program = self.target.program(program);
+        if self.build.archive.directory { format!("{}/{program}", self.stem) } else { program }
+    }
+
     /// The Linux packages it makes, by format and file name.
     #[must_use]
     pub fn linux_packages(&self) -> Vec<(LinuxFormat, String)> {
@@ -299,6 +331,30 @@ impl<'a> Prepared<'a> {
     #[must_use]
     pub fn record(&self) -> Option<String> {
         (self.extended || self.build.makes() == Makes::Unknown).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
+    }
+
+    /// The files for package managers that `config` asks this job for.
+    fn planned_bundles(&self, config: &'a Config) -> Vec<(Bundle, &'a str, String)> {
+        let (version, target) = (&self.release.version, &self.target);
+        let is_ours = |listing: &Listing, name: &str| installed(&config.build, listing.build.as_deref(), name) == self.name;
+        let on_linux = target.os == Os::Linux;
+        let images = config.taps.appimage.iter().filter(|(name, settings)| on_linux && is_ours(&settings.listing, name));
+        let snaps = config.taps.snap.iter().filter(|(name, settings)| on_linux && is_ours(&settings.listing, name));
+        let candidates = config.taps.sdkman.iter().filter(|(name, settings)| {
+            settings.asset.is_none() && !sdkman_platforms(target).is_empty() && is_ours(&settings.listing, name)
+        });
+        let images = images.map(|(name, _)| (Bundle::AppImage, name.as_str(), format!("{name}-{version}-{}.AppImage", target.machine())));
+        let snaps = snaps.map(|(name, _)| (Bundle::Snap, name.as_str(), format!("{name}_{version}_{}.snap", target.arch_name())));
+        let candidates = candidates.map(|(name, _)| {
+            (Bundle::Sdkman, name.as_str(), format!("{name}-{version}-{}-{}-sdkman.zip", target.os_name(), target.arch_name()))
+        });
+        images.chain(snaps).chain(candidates).collect()
+    }
+
+    /// The files it makes for package managers, each with the name of its entry in the configuration.
+    #[must_use]
+    pub fn bundles(&self) -> &[(Bundle, &'a str, String)] {
+        &self.bundles
     }
 
     /// The macOS installers it makes, by format and file name.
@@ -341,6 +397,7 @@ impl<'a> Prepared<'a> {
         names.extend(self.self_extracting());
         names.extend(self.mac_packages().into_iter().map(|(_, name)| name));
         names.extend(self.msi());
+        names.extend(self.bundles.iter().map(|(.., name)| name.clone()));
         names
     }
 

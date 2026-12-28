@@ -66,6 +66,51 @@ jobs:
       - if: runner.os != 'Linux'
         run: cargo test --package sendforth --test release --locked -- --ignored installing
 
+  # The files for package managers, read and installed by those package managers.
+  managers:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ matrix.runner }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: test-${{ matrix.runner }}-
+      - if: runner.os == 'Linux'
+        env:
+          ASDF: 0.20.2
+          GOFISH: 0.15.0
+          JBANG: 0.145.0
+          KREW: 0.5.0
+        run: |
+          sudo apt-get update --quiet && sudo apt-get install --yes --quiet flatpak flatpak-builder appstream desktop-file-utils
+          mkdir -p ~/tools/bin && cd ~/tools
+          get() { curl --fail --silent --show-error --location "$1"; }
+          get "https://github.com/asdf-vm/asdf/releases/download/v$ASDF/asdf-v$ASDF-linux-amd64.tar.gz" | tar -xz -C bin
+          get "https://github.com/kubernetes-sigs/krew/releases/download/v$KREW/krew-linux_amd64.tar.gz" | tar -xz ./krew-linux_amd64 && mv krew-linux_amd64 bin/kubectl-krew
+          get "https://github.com/jbangdev/jbang/releases/download/v$JBANG/jbang-$JBANG.tar" | tar -x
+          GOBIN="$PWD/bin" go install "github.com/fishworks/gofish/cmd/gofish@v$GOFISH"
+          printf '%s\n' ~/tools/bin ~/tools/jbang-$JBANG/bin ~/.krew/bin >> "$GITHUB_PATH"
+      - if: runner.os == 'macOS'
+        env:
+          MACPORTS: 2.12.7
+        run: |
+          curl --fail --location --output macports.pkg "https://github.com/macports/macports-base/releases/download/v$MACPORTS/MacPorts-$MACPORTS-15-Sequoia.pkg"
+          sudo installer -pkg macports.pkg -target / && rm macports.pkg
+          echo /opt/local/bin >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: dotnet tool install --global wix --version 5.0.2
+      - run: cargo test --package sendforth --test managers --locked --no-fail-fast -- --ignored --test-threads=1
+
   lint:
     runs-on: ubuntu-24.04
     steps:

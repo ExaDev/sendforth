@@ -15,6 +15,7 @@ workspace = true
 bindings = ["dep:boltffi"]
 
 [dependencies]
+base64 = "0.23"
 boltffi = { workspace = true, optional = true }
 git-conventional = "1.1"
 globset = "0.4"

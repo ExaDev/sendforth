@@ -190,9 +190,12 @@ impl Display for Kind {
 /// # Errors
 ///
 /// Fails when the host is neither, and when the address is not encrypted.
-fn check_trusted(address: &str, public: &[&str]) -> Result<()> {
-    check_private(address)?;
+pub(crate) fn check_trusted(address: &str, public: &[&str]) -> Result<()> {
     let host = Url::parse(address)?.host_str().unwrap_or_default().to_owned();
+    // SSH encrypts what it sends, and proves that it has a key without sending it.
+    if !address.starts_with("ssh://") {
+        check_private(address)?;
+    }
     let named = std::env::var(TRUSTED).unwrap_or_default();
     ensure!(
         public.contains(&host.as_str()) || named.split_whitespace().any(|named| named == host),

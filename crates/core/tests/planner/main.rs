@@ -5,6 +5,7 @@
 mod affected;
 mod buildable;
 mod channels;
+mod managers;
 mod notes;
 mod packages;
 mod publishable;
