@@ -10,6 +10,7 @@
 
 mod building;
 mod channels;
+mod galaxy;
 mod github;
 mod publishing;
 mod registries;

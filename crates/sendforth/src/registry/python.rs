@@ -1,6 +1,6 @@
 //! PyPI and other indexes with its interface.
 
-use super::{Presence, Registry, Wanted, attestation, check_trusted, identity, token};
+use super::{First, Presence, Registry, Wanted, attestation, check_trusted, identity, token};
 use crate::digest;
 use crate::http::Http;
 use crate::steps::Report;
@@ -21,6 +21,12 @@ use std::path::{Path, PathBuf};
 
 /// The public indexes: the host of each, the host that takes its uploads, and the reader that it wants an identity to name.
 const PUBLIC: [(&str, &str, &str); 2] = [("pypi.org", "upload.pypi.org", "pypi"), ("test.pypi.org", "test.pypi.org", "testpypi")];
+
+/// Where the credential is looked for.
+const TOKENS: &[&str] = &["UV_PUBLISH_TOKEN", "TWINE_PASSWORD", "PYPI_TOKEN"];
+
+/// Where a CI service that cannot make an identity on demand puts it.
+const IDENTITY: &str = "PYPI_ID_TOKEN";
 
 /// An index of Python distributions.
 pub struct Index {
@@ -75,7 +81,7 @@ impl Index {
         struct Minted {
             token: String,
         }
-        let secret = match token(&["UV_PUBLISH_TOKEN", "TWINE_PASSWORD", "PYPI_TOKEN"]) {
+        let secret = match token(TOKENS) {
             Some(token) => token,
             None => {
                 let mut origin = Url::parse(&self.index)?;
@@ -89,7 +95,7 @@ impl Index {
                     "{} asks for an identity that is meant for another index",
                     self.host
                 );
-                let Some(identity) = identity::token(&audience.audience, "PYPI_ID_TOKEN")? else {
+                let Some(identity) = identity::token(&audience.audience, IDENTITY)? else {
                     bail!("nothing says who publishes to {}: {} PYPI_TOKEN", self.host, identity::NO_CREDENTIAL);
                 };
                 let minted: Minted = self
@@ -130,7 +136,7 @@ impl Registry for Index {
     }
 
     fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
-        let Some(files) = self.hosted(wanted.name)? else { return Ok(Presence::Nothing) };
+        let Some(files) = self.hosted(&wanted.package.published_name)? else { return Ok(Presence::Nothing) };
         let version = version::python(wanted.version);
         let files: Vec<_> = files.iter().filter_map(|file| split(&file.filename)).collect();
         // The source comes last, so a version without it stopped half way, unless the project never has one.
@@ -142,7 +148,7 @@ impl Registry for Index {
     }
 
     fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let (name, version) = (normalise_python(wanted.name), version::python(wanted.version));
+        let (name, version) = (normalise_python(&wanted.package.published_name), version::python(wanted.version));
         let mut found: Vec<(bool, PathBuf)> = Vec::new();
         for path in files {
             let file = file_name(path);
@@ -167,6 +173,18 @@ impl Registry for Index {
         Ok(found.into_iter().map(|(_, path)| path).collect())
     }
 
+    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()> {
+        let name = file_name(file);
+        let is_wheel = split(&name).is_some_and(|(_, _, python)| python.is_some());
+        let metadata = core_metadata(&std::fs::read(file)?, is_wheel).with_context(|| format!("{name} is not a Python distribution"))?;
+        let headers = form_fields(&metadata);
+        let header = |name: &str| headers.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str()).unwrap_or_default();
+        let held = format!("{} {}", normalise_python(header("name")), header("version"));
+        let planned = format!("{} {}", normalise_python(&wanted.package.published_name), version::python(wanted.version));
+        ensure!(held == planned, "{name} holds `{} {}`, and the plan has `{planned}`", header("name"), header("version"));
+        Ok(())
+    }
+
     fn upload(&self, _: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
         let name = file_name(file);
         let action = format!("publish {name} to {}", self.host);
@@ -179,18 +197,7 @@ impl Registry for Index {
         }
         let bytes = std::fs::read(file)?;
         let python = split(&name).and_then(|(_, _, python)| python.map(str::to_owned));
-        let metadata = core_metadata(&bytes, python.is_some()).with_context(|| format!("{name} is not a Python distribution"))?;
-        let headers = form_fields(&metadata);
-        let header = |name: &str| headers.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str()).unwrap_or_default();
-        let planned = (normalise_python(&release.package.published_name), version::python(&release.version));
-        ensure!(
-            (normalise_python(header("name")), header("version")) == (planned.0.clone(), planned.1.as_str()),
-            "{name} holds `{} {}`, and the plan has `{} {}`",
-            header("name"),
-            header("version"),
-            planned.0,
-            planned.1
-        );
+        let metadata = core_metadata(&bytes, python.is_some())?;
         let sha256 = digest::of(bytes.as_slice())?;
         let mut fields = vec![
             (":action".to_owned(), "file_upload".to_owned()),
@@ -199,14 +206,14 @@ impl Registry for Index {
             ("pyversion".to_owned(), python.unwrap_or_else(|| "source".to_owned())),
             ("sha256_digest".to_owned(), sha256.clone()),
         ];
-        fields.extend(headers);
+        fields.extend(form_fields(&metadata));
         report.act(action, || {
             if self.attestations
                 && let Some(attestation) = attestation::publication(&name, &sha256)?
             {
                 fields.push(("attestations".to_owned(), json!([attestation]).to_string()));
             }
-            let http = Http::new(Some(self.credential()?))?;
+            let http = Http::new(Some(self.credential()?))?.impatient();
             let sent = http.send(&Method::POST, &self.upload, &|request| {
                 let form = fields.iter().fold(Form::new(), |form, (field, value)| form.text(field.clone(), value.clone()));
                 Ok(request.multipart(form.part("content", Part::bytes(bytes.clone()).file_name(name.clone()))))
@@ -218,6 +225,27 @@ impl Registry for Index {
             }
         })?;
         Ok(())
+    }
+
+    /// An index can trust a workflow before the project exists, so an identity is as good as a token.
+    fn has_credential(&self) -> bool {
+        token(TOKENS).is_some() || identity::is_available(IDENTITY)
+    }
+
+    fn first(&self, name: &str) -> First {
+        let official = self.host == "pypi.org";
+        First {
+            token: if official {
+                "make one for the whole account at https://pypi.org/manage/account/token/ and set it in PYPI_TOKEN".to_owned()
+            } else {
+                "set it in PYPI_TOKEN".to_owned()
+            },
+            instead: official.then(|| {
+                let workflow = identity::workflow();
+                format!("a pending publisher for {name}, {workflow} at https://pypi.org/manage/account/publishing/, which needs no token")
+            }),
+            afterwards: official.then(|| format!("https://pypi.org/manage/project/{}/settings/publishing/", normalise_python(name))),
+        }
     }
 }
 

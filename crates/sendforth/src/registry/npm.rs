@@ -1,8 +1,8 @@
 //! npm and other registries with its interface.
 
-use super::{Presence, Registry, Wanted, attestation, check_trusted, identity, only, token};
+use super::{First, Presence, Registry, Wanted, attestation, check_trusted, identity, only, token};
 use crate::digest;
-use crate::http::Http;
+use crate::http::{Http, is_uncertain};
 use crate::steps::Report;
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
@@ -21,6 +21,12 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+/// Where the credential is looked for.
+const TOKENS: &[&str] = &["NODE_AUTH_TOKEN", "NPM_TOKEN"];
+
+/// Where a CI service that cannot make an identity on demand puts it.
+const IDENTITY: &str = "NPM_ID_TOKEN";
+
 /// A registry of npm packages.
 pub struct Npm {
     address: String,
@@ -29,9 +35,6 @@ pub struct Npm {
     attestations: bool,
     http: Http,
 }
-
-/// The environment variables that can hold a credential.
-const TOKENS: &[&str] = &["NODE_AUTH_TOKEN", "NPM_TOKEN"];
 
 /// What a registry says about a package, in its short form.
 #[derive(Default, Deserialize)]
@@ -81,24 +84,27 @@ impl Npm {
         name.starts_with('@') && access != Some(Access::Public)
     }
 
-    /// The credential to publish `name` with.
-    fn credential(&self, name: &str) -> Result<String> {
+    /// The credential to publish `name` with. As npm does, this asks for one that lasts for this package only before it uses a stored one, unless the package is `new` and so can have no trusted publisher.
+    fn credential(&self, name: &str, new: bool) -> Result<String> {
         #[derive(Deserialize)]
         struct Answer {
             token: String,
         }
         self.check()?;
-        if let Some(token) = token(TOKENS) {
+        let token = token(TOKENS);
+        if let Some(token) = token.clone().filter(|_| new || !identity::is_available(IDENTITY)) {
             return Ok(token);
         }
-        let Some(identity) = identity::token(&format!("npm:{}", self.host), "NPM_ID_TOKEN")? else {
+        let Some(identity) = identity::token(&format!("npm:{}", self.host), IDENTITY)? else {
             bail!("nothing says who publishes to {}: {} NPM_TOKEN", self.host, identity::NO_CREDENTIAL);
         };
         let address = format!("{}/-/npm/v1/oidc/token/exchange/package/{}", self.address, escaped(name));
-        let answer: Answer = Http::new(Some(format!("Bearer {identity}")))?
-            .json(&Method::POST, &address, &json!({}))
-            .with_context(|| format!("{} does not know this workflow as a publisher of {name}", self.host))?;
-        Ok(answer.token)
+        let answer: Result<Answer> = Http::new(Some(format!("Bearer {identity}")))?.json(&Method::POST, &address, &json!({}));
+        match (answer, token) {
+            (Ok(answer), _) => Ok(answer.token),
+            (Err(error), Some(token)) if !is_uncertain(&error) => Ok(token),
+            (Err(error), _) => Err(error.context(format!("{} does not know this workflow as a publisher of {name}", self.host))),
+        }
     }
 }
 
@@ -112,8 +118,8 @@ impl Registry for Npm {
     }
 
     fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
-        Ok(match self.visible(wanted.name)? {
-            None if Self::may_hide(wanted.name, self.access) => Presence::Hidden,
+        Ok(match self.visible(&wanted.package.published_name)? {
+            None if Self::may_hide(&wanted.package.published_name, self.access) => Presence::Hidden,
             None => Presence::Nothing,
             Some(known) if known.versions.contains_key(&wanted.version.to_string()) => Presence::Version,
             Some(_) => Presence::Package,
@@ -121,8 +127,17 @@ impl Registry for Npm {
     }
 
     fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let name = wanted.name.trim_start_matches('@').replace('/', "-");
+        let name = wanted.package.published_name.trim_start_matches('@').replace('/', "-");
         only(files, &format!("{name}-{}.tgz", wanted.version))
+    }
+
+    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()> {
+        let manifest = manifest(&std::fs::read(file)?).with_context(|| format!("{} is not an npm package", file.display()))?;
+        for (field, planned) in [("name", wanted.package.published_name.clone()), ("version", wanted.version.to_string())] {
+            let found = manifest.get(field).and_then(Value::as_str).unwrap_or_default();
+            ensure!(found == planned, "{} has the {field} `{found}`, and the plan has `{planned}`", file.display());
+        }
+        Ok(())
     }
 
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
@@ -135,11 +150,7 @@ impl Registry for Npm {
             return Ok(());
         }
         let tarball = std::fs::read(file)?;
-        let mut manifest = manifest(&tarball).with_context(|| format!("{} is not an npm package", file.display()))?;
-        for (field, wanted) in [("name", name.as_str()), ("version", version.as_str())] {
-            let found = manifest.get(field).and_then(Value::as_str).unwrap_or_default();
-            ensure!(found == wanted, "{} has the {field} `{found}`, and the plan has `{wanted}`", file.display());
-        }
+        let mut manifest = manifest(&tarball)?;
         let configured = |field: &str| manifest.get("publishConfig")?.get(field)?.as_str().map(str::to_owned);
         let access = match (self.access, configured("access").as_deref()) {
             (Some(access), _) => Some(access),
@@ -149,23 +160,31 @@ impl Registry for Npm {
             (None, Some(other)) => bail!("the `publishConfig.access` of {name} is `{other}`, which is neither `public` nor `restricted`"),
         };
         let channel = plan.track.as_ref().filter(|track| !track.is_default()).map(|track| dist_tag(&track.channel));
+        let hides = known.is_none() && Self::may_hide(name, access);
         // A dry run asks for no credential, so it cannot tell whether a private package has the version.
-        let credential = if report.dry_run { None } else { Some(self.credential(name)?) };
-        if known.is_none()
-            && Self::may_hide(name, access)
-            && let Some(credential) = &credential
-        {
-            known = self.known(name, Some(credential))?;
-            if has(&known) {
-                report.already(action);
-                return Ok(());
+        let credential = if report.dry_run {
+            None
+        } else {
+            let stored = token(TOKENS);
+            if hides && let Some(token) = &stored {
+                self.check()?;
+                known = self.known(name, Some(token))?;
+            }
+            let credential = self.credential(name, known.is_none())?;
+            if hides && known.is_none() {
+                known = self.known(name, Some(&credential))?;
             }
             // A trusted publisher is set up on a package that exists, so this answer only means that its credential cannot read.
             ensure!(
-                known.is_some() || channel.is_some() || configured("tag").is_some() || token(TOKENS).is_some(),
+                !hides || known.is_some() || channel.is_some() || configured("tag").is_some() || stored.is_some(),
                 "{} does not say which version of {name} is the latest, so nothing decides whether this one is; set `publishConfig.tag`, or give an NPM_TOKEN that may read the package",
                 self.host
             );
+            Some(credential)
+        };
+        if has(&known) {
+            report.already(action);
+            return Ok(());
         }
         let known = known.unwrap_or_default();
         let tag = channel.or_else(|| configured("tag")).unwrap_or_else(|| tag(&release.version, &known.tags));
@@ -206,7 +225,7 @@ impl Registry for Npm {
                 "_attachments": attachments,
             });
             let credential = credential.as_deref().unwrap_or_default();
-            let http = Http::new(Some(format!("Bearer {credential}")))?;
+            let http = Http::new(Some(format!("Bearer {credential}")))?.impatient();
             let sent = http.send(&Method::PUT, &format!("{}/{}", self.address, escaped(name)), &|request| {
                 let request = request.json(&body);
                 // The code from an authenticator, for a person who publishes from their own machine.
@@ -245,12 +264,42 @@ impl Registry for Npm {
             return Ok(());
         }
         report.act(action, || {
-            let http = Http::new(Some(format!("Bearer {}", self.credential(name)?)))?;
+            let http = Http::new(Some(format!("Bearer {}", self.credential(name, false)?)))?;
             let address = format!("{}/-/package/{}/dist-tags/{}", self.address, escaped(name), escaped(&tag));
             http.tell(&Method::PUT, &address, Some(&json!(version)))
                 .context("a trusted publisher may do this only when its setting `Allow npm dist-tag` is on")
         })?;
         Ok(())
+    }
+
+    fn is_new(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<bool> {
+        match (self.presence(wanted)?, files) {
+            (Presence::Nothing, _) => Ok(true),
+            // Everyone would see the package if it were there, when its own manifest is what makes it public.
+            (Presence::Hidden, [file]) if self.access.is_none() => {
+                let manifest = manifest(&std::fs::read(file)?)?;
+                let access = manifest.get("publishConfig").and_then(|settings| settings.get("access"));
+                Ok(access.is_some_and(|access| access == "public"))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn has_credential(&self) -> bool {
+        token(TOKENS).is_some()
+    }
+
+    fn first(&self, name: &str) -> First {
+        let official = self.host == "registry.npmjs.org";
+        First {
+            token: if official {
+                "make a granular one that may write packages, as https://docs.npmjs.com/creating-and-viewing-access-tokens says, and set it in NPM_TOKEN".to_owned()
+            } else {
+                "set it in NPM_TOKEN".to_owned()
+            },
+            instead: None,
+            afterwards: official.then(|| format!("https://www.npmjs.com/package/{name}/access")),
+        }
     }
 }
 

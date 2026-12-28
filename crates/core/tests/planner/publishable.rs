@@ -8,7 +8,7 @@ use sendforth_core::publishable::obstacles;
 
 /// What is wrong with the packages of a repository with these files.
 fn problems(files: &[(&str, &str)]) -> Vec<String> {
-    let config: Config = toml::from_str("[publish.cargo]\n[publish.npm]\n[publish.python]").unwrap();
+    let config: Config = toml::from_str("[publish.cargo]\n[publish.npm]\n[publish.python]\n[publish.galaxy]").unwrap();
     let repository = Fixture::new(files).repository();
     let plan = plan(&repository, &config).unwrap();
     let packages: Vec<&Package> =
@@ -97,4 +97,16 @@ fn a_tagged_version_that_its_registry_lacks_is_published_from_its_tag() {
     assert_eq!(standing, ["b-v1.0.1", "c-v1.0.0"]);
     let resumed = plan.resumed(&commit);
     assert_eq!((names(&resumed), resumed.unpublished.len()), (vec!["b-v1.0.1".to_owned()], 0));
+}
+
+#[test]
+fn a_collection_that_galaxy_refuses_is_found_before_it_is_tagged() {
+    let good = "namespace: demo\nname: tools\nversion: 1.0.0\nreadme: README.md\nauthors: [A]\nlicense: [MIT]\n";
+    assert_eq!(problems(&[("galaxy.yml", good), ("README.md", "")]), [""; 0]);
+    let found = problems(&[("galaxy.yml", "namespace: Demo\nname: a__b\nreadme: absent.md\nlicense: [MIT]\nlicense_file: LICENSE\n")]);
+    let expected = ["namespace `Demo`", "name `a__b`", "no `version`", "no `authors`", "absent.md, which does not exist", "takes only one"];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for part in expected {
+        assert!(found.iter().any(|problem| problem.starts_with("galaxy.yml: ") && problem.contains(part)), "{part}: {found:#?}");
+    }
 }

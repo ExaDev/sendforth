@@ -11,7 +11,7 @@ use std::time::Duration;
 /// How often a request is sent before its failure is final.
 const ATTEMPTS: u32 = 5;
 
-/// The longest a server may ask to be left alone, unless the caller is more patient. A longer wait is an error that names the wait.
+/// The longest a server may ask to be left alone. A longer wait is an error, and the caller decides about it.
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 
 /// How many times a request is led on to another address.
@@ -26,6 +26,8 @@ pub struct Refused {
     /// The HTTP status.
     pub status: StatusCode,
     message: String,
+    /// How long the server asked to be left alone.
+    again: Option<Duration>,
 }
 
 /// Sends requests to one service.
@@ -65,10 +67,10 @@ impl Http {
         Ok(Self { reader: client(Policy::limited(REDIRECTS))?, writer: client(same_request)?, authorization, patience: LONGEST_WAIT })
     }
 
-    /// The same client, which waits for up to `patience` when a server asks it to.
+    /// The same client, which waits for no server. [`asked_to_wait`] tells the caller for how long to.
     #[must_use]
-    pub const fn patient(mut self, patience: Duration) -> Self {
-        self.patience = patience;
+    pub const fn impatient(mut self) -> Self {
+        self.patience = Duration::ZERO;
         self
     }
 
@@ -106,7 +108,9 @@ impl Http {
                     let response = response?;
                     let status = response.status();
                     if status.is_client_error() || status.is_server_error() || (status.is_redirection() && !reads) {
-                        return Err(Refused { method: method.clone(), url: url.to_owned(), status, message: explain(response) }.into());
+                        let again = wait.filter(|_| !is_gateway(status));
+                        let message = explain(response);
+                        return Err(Refused { method: method.clone(), url: url.to_owned(), status, message, again }.into());
                     }
                     return Ok(response);
                 }
@@ -172,6 +176,12 @@ pub fn read<T: DeserializeOwned>(response: Response) -> Result<T> {
 #[must_use]
 pub fn is_refused(error: &anyhow::Error, status: StatusCode) -> bool {
     error.downcast_ref::<Refused>().is_some_and(|refused| refused.status == status)
+}
+
+/// How long the server asked to be left alone, when it refused because it had been asked too much.
+#[must_use]
+pub fn asked_to_wait(error: &anyhow::Error) -> Option<Duration> {
+    error.downcast_ref::<Refused>()?.again
 }
 
 /// Whether the status comes from something in front of the server, which says nothing about what the server did.

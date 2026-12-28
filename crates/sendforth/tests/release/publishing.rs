@@ -71,6 +71,7 @@ fn a_crate_that_did_not_reach_crates_io_is_published_by_the_next_run() {
         ],
         &["demo-core-v1.0.0", "demo-tool-v1.0.0"],
     );
+    ["demo-core", "demo-tool"].iter().for_each(|name| registries.know_crate(name));
     demo.commit("feat: speak", &[("core/src/lib.rs", "pub fn text() -> &'static str {\n    \"new\"\n}\n")]);
     push(&demo);
     demo.plan();
@@ -122,6 +123,7 @@ fn an_npm_package_is_published_after_the_one_it_needs() {
         ],
         &["demo-text-v1.0.0", "@demo/text-v1.0.0", "demo-tool-v1.0.0"],
     );
+    ["@demo/text", "demo-tool"].iter().for_each(|name| registries.know_npm(name));
     demo.commit("feat: speak", &[("text/index.js", "module.exports = 'new';\n")]);
     push(&demo);
     demo.plan();
@@ -401,6 +403,8 @@ fn a_wheel_and_an_npm_package_follow_the_crate_they_are_built_from() {
         ],
         &["demo-core-v1.0.0", "demo-wheel-v1.0.0", "demo-node-v1.0.0"],
     );
+    registries.know_crate("demo-core");
+    registries.know_npm("demo-node");
     let configuration =
         format!("{}[build.wheel]\nkind = 'maturin'\npackage = 'demo-wheel'\ntargets = ['{target}']\n", registries.configuration());
     demo.commit(
@@ -443,4 +447,114 @@ fn a_wheel_and_an_npm_package_follow_the_crate_they_are_built_from() {
         .arg(&place)
         .arg("demo-wheel"));
     assert_eq!(run(&mut Command::new(place.join("bin/demo-wheel"))), "new");
+}
+
+/// Two npm packages with a change each, of which `old` has a first version on the registry.
+fn several(old: &[&str]) -> (Demo, Registries) {
+    let manifest = |name: &str| format!("{{\"name\": \"{name}\", \"version\": \"1.0.0\", \"main\": \"index.js\"}}\n");
+    let (demo, registries) = publisher(
+        &[("a/package.json", &manifest("a")), ("a/index.js", ""), ("b/package.json", &manifest("b")), ("b/index.js", "")],
+        &["a-v1.0.0", "b-v1.0.0"],
+    );
+    old.iter().for_each(|name| registries.know_npm(name));
+    demo.commit("fix: both", &[("a/index.js", "1"), ("b/index.js", "1")]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    demo.step("finalise");
+    (demo, registries)
+}
+
+#[test]
+fn a_first_version_says_what_it_needs_and_takes_a_token_that_only_makes_new_packages() {
+    let (mut demo, registries) = several(&["a"]);
+    let publish = ["publish", "npm", "--plan", "plan.json"];
+    // `a` could go, and nothing does: a person sees everything that is missing before the first upload.
+    let refused = demo.error(&publish);
+    assert!(refused.contains("127.0.0.1 has no package named `b` yet; its first version needs a token: set it in NPM_TOKEN"), "{refused}");
+    assert_eq!(registries.state().published, [""; 0]);
+    assert!(demo.ok(&["publish", "npm", "--plan", "plan.json", "--dry-run"]).contains("note: 127.0.0.1 has no package named `b` yet"));
+    registries.state().starters.push("st4rt".to_owned());
+    demo.environment.push(("NPM_TOKEN", "st4rt".to_owned()));
+    demo.ok(&publish);
+    // The token would be refused for `a`, which the workflow's own identity publishes.
+    assert_eq!(registries.state().published, ["a 1.0.1", "b 1.0.1"]);
+}
+
+#[test]
+fn a_first_version_in_a_scope_is_found_before_anything_is_sent() {
+    let new = "{\"name\": \"@demo/new\", \"version\": \"1.0.0\", \"publishConfig\": {\"access\": \"public\"}}\n";
+    let (demo, registries) = publisher(
+        &[
+            ("a/package.json", "{\"name\": \"a\", \"version\": \"1.0.0\"}\n"),
+            ("a/index.js", ""),
+            ("new/package.json", new),
+            ("new/index.js", ""),
+        ],
+        &["a-v1.0.0"],
+    );
+    registries.know_npm("a");
+    demo.commit("fix: both", &[("a/index.js", "1"), ("new/index.js", "1")]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    let refused = demo.error(&["publish", "npm", "--plan", "plan.json"]);
+    assert!(refused.contains("has no package named `@demo/new` yet") && refused.contains("NPM_TOKEN"), "{refused}");
+    assert_eq!(registries.state().published, [""; 0]);
+}
+
+#[test]
+fn a_registry_that_limits_uploads_is_waited_for_or_left_to_the_next_run() {
+    let (demo, registries) = several(&["a", "b"]);
+    registries.state().limit = Some((1, 900));
+    let refused = demo.error(&["publish", "npm", "--plan", "plan.json", "--wait", "10"]);
+    assert!(refused.contains("takes no more packages for 900 seconds, which is longer than `--wait` allows"), "{refused}");
+    assert!(refused.contains("It has a 1.0.1, and b 1.0.1 is left"), "{refused}");
+    assert_eq!(registries.state().published, ["a 1.0.1"]);
+    // Another run starts from nothing but the repository and the registry, and waits as long as it is told to.
+    std::fs::remove_dir_all(demo.path().join("packages")).unwrap();
+    demo.sync();
+    assert_eq!(demo.plan()["unpublished"].as_array().unwrap().len(), 1);
+    demo.step("pack");
+    {
+        let mut state = registries.state();
+        (state.limit, state.busy) = (None, 2);
+    }
+    demo.ok(&["publish", "npm", "--plan", "plan.json", "--wait", "1"]);
+    assert_eq!(registries.state().published, ["a 1.0.1", "b 1.0.1"]);
+}
+
+#[test]
+fn a_crate_that_does_not_trust_the_workflow_is_published_with_the_stored_token() {
+    let manifest =
+        |name: &str| format!("[package]\nname = '{name}'\nversion = '1.0.0'\nedition = '2021'\ndescription = 'A'\nlicense = 'MIT'\n");
+    let (mut demo, registries) = publisher(
+        &[
+            ("Cargo.toml", "[workspace]\nresolver = '2'\nmembers = ['a', 'b']\n"),
+            (
+                "Cargo.lock",
+                &LOCK.replace("demo-core", "demo-a").replace("demo-tool", "demo-b").replace("dependencies = [\n \"demo-a\",\n]\n", ""),
+            ),
+            ("a/Cargo.toml", &manifest("demo-a")),
+            ("a/src/lib.rs", ""),
+            ("b/Cargo.toml", &manifest("demo-b")),
+            ("b/src/lib.rs", ""),
+        ],
+        &["demo-a-v1.0.0", "demo-b-v1.0.0"],
+    );
+    ["demo-a", "demo-b"].iter().for_each(|name| registries.know_crate(name));
+    demo.commit("fix: both", &[("a/src/lib.rs", "// 1\n"), ("b/src/lib.rs", "// 1\n")]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    registries.state().distrusting.push("demo-b".to_owned());
+    let publish = ["publish", "cargo", "--plan", "plan.json"];
+    assert!(demo.error(&publish).contains("the credential is for other crates"));
+    assert_eq!(registries.state().published, ["demo-a 1.0.1"]);
+    registries.state().owners.push("0wner".to_owned());
+    demo.environment.push(("CARGO_REGISTRY_TOKEN", "0wner".to_owned()));
+    demo.ok(&publish);
+    assert_eq!(registries.state().published, ["demo-a 1.0.1", "demo-b 1.0.1"]);
 }

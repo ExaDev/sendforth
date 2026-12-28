@@ -176,6 +176,7 @@ impl Rewriter<'_> {
             "pnpm-workspace.yaml" => Self::pnpm_workspace,
             "pyproject.toml" => Self::python,
             "uv.lock" => Self::uv_lock,
+            "galaxy.yml" => Self::collection,
             "plugin.json" if self.path.contains(".claude-plugin/") => Self::plugin,
             "marketplace.json" if self.path.contains(".claude-plugin/") => Self::marketplace,
             _ => return Ok(None),
@@ -352,6 +353,24 @@ impl Rewriter<'_> {
                 self.of(Ecosystem::Python).find(|release| Some(manifest::normalise_python(&release.package.published_name)) == name);
             if let (true, Some(release), Some(version)) = (own, release, package.get("version")) {
                 document.replace(version, &version::python(&release.version));
+            }
+        }
+        Ok(())
+    }
+
+    fn collection(&self, document: &mut Document) -> Result<(), RewriteError> {
+        let root = document.root().clone();
+        if let Some(release) = self.owner() {
+            let failed = || RewriteError::VersionFile { file: self.path.to_owned(), problem: "it has no `version` to write to".to_owned() };
+            document.replace(root.get("version").ok_or_else(failed)?, &release.version.to_string());
+        }
+        for (name, range) in root.get("dependencies").into_iter().flat_map(Node::entries) {
+            let Some(release) = self.of(Ecosystem::Galaxy).find(|release| release.package.published_name == name) else { continue };
+            // Ansible writes an exact version with two signs, which no other of these formats does.
+            if document.scalar(range).is_some_and(|range| range.starts_with("==")) {
+                document.replace(range, &format!("=={}", release.version));
+            } else {
+                self.range(document, range, release)?;
             }
         }
         Ok(())

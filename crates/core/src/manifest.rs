@@ -82,7 +82,9 @@ impl Manifest {
             Ecosystem::Go => "go.mod",
             Ecosystem::ClaudePlugin => ".claude-plugin/plugin.json",
             Ecosystem::ClaudeMarketplace => ".claude-plugin/marketplace.json",
-            Ecosystem::Action | Ecosystem::Generic => return None,
+            Ecosystem::Galaxy => "galaxy.yml",
+            // The file that describes a role holds no version.
+            Ecosystem::GalaxyRole | Ecosystem::Action | Ecosystem::Generic => return None,
         };
         join(&self.directory, name)
     }
@@ -100,11 +102,15 @@ pub const NOT_PACKAGES: &[&str] = &[
     ".github/actions/**",
 ];
 
+/// The files that describe a role. Galaxy takes a role only from a repository of its own, so each is at the root's `meta`.
+pub(crate) const ROLES: [&str; 2] = ["meta/main.yml", "meta/main.yaml"];
+
 /// Whether discovery reads this file's text.
 #[must_use]
 pub fn is_read(path: &str) -> bool {
     let name = file_name(path);
-    matches!(name, "Cargo.toml" | "package.json" | "pyproject.toml" | "setup.py" | "go.mod" | "pnpm-workspace.yaml")
+    matches!(name, "Cargo.toml" | "package.json" | "pyproject.toml" | "setup.py" | "go.mod" | "pnpm-workspace.yaml" | "galaxy.yml")
+        || ROLES.contains(&path)
         || (path.contains(".claude-plugin/") && matches!(name, "plugin.json" | "marketplace.json"))
         || (path.starts_with(".github/workflows/") && (name.ends_with(".yml") || name.ends_with(".yaml")))
 }
@@ -128,6 +134,8 @@ pub fn read(files: &Files, repository: &str, ignore: &[String]) -> Result<Vec<Ma
             "plugin.json" if parent(path).ends_with(".claude-plugin") => reader.plugin(path)?,
             "marketplace.json" if parent(path).ends_with(".claude-plugin") => reader.marketplace(path)?,
             "action.yml" | "action.yaml" => Some(reader.bare(Ecosystem::Action, parent(path))),
+            "galaxy.yml" => reader.collection(path)?,
+            _ if ROLES.contains(&path.as_str()) && !files.contains_key("galaxy.yml") => reader.role(path)?,
             _ => None,
         };
         found.extend(manifest);
@@ -543,6 +551,37 @@ impl Reader<'_> {
             }
         }
         Ok(Some(package))
+    }
+
+    fn collection(&self, path: &str) -> Result<Option<Manifest>, ManifestError> {
+        let Some(manifest) = self.load(path)? else { return Ok(None) };
+        let (Some(namespace), Some(name)) = (text(&manifest, "/namespace"), text(&manifest, "/name")) else { return Ok(None) };
+        let mut package = Manifest { name: format!("{namespace}.{name}"), ..self.bare(Ecosystem::Galaxy, parent(path)) };
+        package.version = version_of(text(&manifest, "/version"));
+        package.description = text(&manifest, "/description").map(str::to_owned);
+        // Several licences are a list without a word on how they combine.
+        package.license = Some(strings(&manifest, "/license").collect::<Vec<_>>())
+            .filter(|licenses| licenses.len() == 1)
+            .and_then(|licenses| licenses.first().map(|license| (*license).to_owned()));
+        package.references.extend(table(&manifest, "/dependencies").map(|(name, _)| Reference::Name(Ecosystem::Galaxy, name.clone())));
+        Ok(Some(package))
+    }
+
+    /// A role that Galaxy can import. A role without `galaxy_info` is only for the playbooks beside it.
+    fn role(&self, path: &str) -> Result<Option<Manifest>, ManifestError> {
+        let Some(manifest) = self.load(path)? else { return Ok(None) };
+        if !manifest.get("galaxy_info").is_some_and(Value::is_object) {
+            return Ok(None);
+        }
+        // Galaxy takes the name from the repository in the same way.
+        let name = text(&manifest, "/galaxy_info/role_name").map_or_else(|| self.repository.replace("ansible-role-", ""), str::to_owned);
+        let name = text(&manifest, "/galaxy_info/namespace").map_or(name.clone(), |namespace| format!("{namespace}.{name}"));
+        Ok(Some(Manifest {
+            name,
+            description: text(&manifest, "/galaxy_info/description").map(str::to_owned),
+            license: text(&manifest, "/galaxy_info/license").map(str::to_owned),
+            ..self.bare(Ecosystem::GalaxyRole, "")
+        }))
     }
 
     fn plugin(&self, path: &str) -> Result<Option<Manifest>, ManifestError> {

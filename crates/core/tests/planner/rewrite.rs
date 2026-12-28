@@ -180,3 +180,13 @@ fn a_broken_manifest_among_test_data_does_not_stop_a_release() {
     let files = rewritten(&fixture.tag(&["v1.0.0"]).touch("fix: x", "index.js"), "");
     assert_eq!(files.keys().collect::<Vec<_>>(), ["package.json"]);
 }
+
+#[test]
+fn an_ansible_collection_moves_its_version_and_the_ones_that_need_it() {
+    let own = "namespace: demo\nname: a # short\nversion: 1.0.0  # written by a release\n";
+    let other = "namespace: demo\nname: b\nversion: \"1.0.0\"\ndependencies:\n  demo.a: \"==1.0.0\"\n  other.c: '>=2.0.0'\n";
+    let fixture = Fixture::new(&[("a/galaxy.yml", own), ("b/galaxy.yml", other)]);
+    let files = rewritten(&fixture.tag(&["demo.a-v1.0.0", "demo.b-v1.0.0"]).touch("feat: x", "a/plugins/x.py"), "");
+    assert_eq!(files["a/galaxy.yml"], own.replace("1.0.0", "1.1.0"));
+    assert_eq!(files["b/galaxy.yml"], other.replace("version: \"1.0.0\"", "version: \"1.0.1\"").replace("==1.0.0", "==1.1.0"));
+}

@@ -478,6 +478,10 @@ pub enum Ecosystem {
     ClaudePlugin,
     /// A Claude Code plugin marketplace with a `.claude-plugin/marketplace.json`.
     ClaudeMarketplace,
+    /// An Ansible collection with a `galaxy.yml`.
+    Galaxy,
+    /// An Ansible role that is a repository of its own, with a `meta/main.yml`.
+    GalaxyRole,
     /// A GitHub action or a repository of reusable workflows.
     Action,
     /// Files with no manifest: the tag is the version.
@@ -495,6 +499,8 @@ impl Ecosystem {
             Self::Go => "go",
             Self::ClaudePlugin => "claude-plugin",
             Self::ClaudeMarketplace => "claude-marketplace",
+            Self::Galaxy => "galaxy",
+            Self::GalaxyRole => "galaxy-role",
             Self::Action => "action",
             Self::Generic => "generic",
         }

@@ -2,6 +2,7 @@
 
 mod attestation;
 mod cargo;
+mod galaxy;
 mod identity;
 mod npm;
 mod python;
@@ -12,7 +13,7 @@ pub(crate) use python::split as wheel_or_source;
 
 use crate::configuration::{self, Source};
 use crate::git::Git;
-use crate::http::check_private;
+use crate::http::{asked_to_wait, check_private};
 use crate::operation::{Context, Effect, Operation};
 use crate::steps::{Report, read_plan};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -24,6 +25,7 @@ use sendforth_core::build::wheels;
 use sendforth_core::channel::Track;
 use sendforth_core::config::{Config, Ecosystem};
 use sendforth_core::manifest;
+use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release, Repository, last_releases};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
@@ -35,6 +37,9 @@ const LOOKS: (u32, Duration) = (60, Duration::from_secs(5));
 
 /// The environment variable in which a job names the hosts of the registries, besides the public ones, that may have its credentials.
 const TRUSTED: &str = "SENDFORTH_REGISTRIES";
+
+/// The longest pause before a registry that names no time is asked again, as a power of two in seconds.
+const LONGEST_PAUSE: u32 = 8;
 
 /// What a registry has of a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +57,8 @@ pub(crate) enum Presence {
 /// A version of a package to look for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wanted<'a> {
-    /// The name that the registry knows the package by.
-    pub name: &'a str,
+    /// The package.
+    pub package: &'a Package,
     /// The version.
     pub version: &'a Version,
     /// How many wheels it has at least. Always 0 for what is not built by maturin.
@@ -71,8 +76,27 @@ pub(crate) trait Registry {
     /// What it has of the package.
     fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence>;
 
-    /// Which of these files are the package's, all that make up the version and in the order to upload them.
+    /// Which of these files are the package's, all that make up the version and in the order to upload them. None for a kind of package that the registry fetches by itself.
     fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>>;
+
+    /// Fails when a file holds another package or version than its name says.
+    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()>;
+
+    /// Publishes a version from its files, unless the registry has it.
+    fn publish(&self, plan: &Plan, release: &Release, files: &[PathBuf], report: &mut Report) -> Result<()> {
+        files.iter().try_for_each(|file| self.upload(plan, release, file, report))
+    }
+
+    /// Whether these files are of a package that the registry does not know yet.
+    fn is_new(&self, wanted: &Wanted<'_>, _: &[PathBuf]) -> Result<bool> {
+        Ok(self.presence(wanted)? == Presence::Nothing)
+    }
+
+    /// Whether the environment holds what a package needs that the registry does not know yet.
+    fn has_credential(&self) -> bool;
+
+    /// How the first version of the package `name` gets there.
+    fn first(&self, name: &str) -> First;
 
     /// Uploads a file, unless the registry has it.
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()>;
@@ -80,6 +104,38 @@ pub(crate) trait Registry {
     /// Gives a version that it has to the people of another channel. Most registries know no channels.
     fn promote(&self, _: &Release, _: &Track, _: &mut Report) -> Result<()> {
         Ok(())
+    }
+}
+
+/// How the first version of a package gets to a registry.
+pub(crate) struct First {
+    /// Where the token comes from and where it goes.
+    pub token: String,
+    /// What does without a token.
+    pub instead: Option<String>,
+    /// The page on which the package gets a trusted publisher once it exists.
+    pub afterwards: Option<String>,
+}
+
+impl First {
+    /// What a person has to do before the first version of the package `name` can be published.
+    fn needed(&self, name: &str, registry: &str) -> String {
+        let instead = self.instead.as_ref().map(|instead| format!(", or add {instead}")).unwrap_or_default();
+        let reason = if self.afterwards.is_some() && self.instead.is_none() {
+            ", because only a package that exists can have a trusted publisher"
+        } else {
+            ""
+        };
+        format!("{registry} has no package named `{name}` yet; its first version needs a token{reason}: {}{instead}", self.token)
+    }
+
+    /// What is left to do once the first version is there.
+    fn left(&self, name: &str) -> Option<String> {
+        let page = self.afterwards.as_ref()?;
+        Some(format!(
+            "{name} exists now; add {} as its trusted publisher at {page}, and later versions need no token",
+            identity::workflow()
+        ))
     }
 }
 
@@ -93,24 +149,32 @@ pub enum Kind {
     Npm,
     /// PyPI, or the index that the configuration names.
     Python,
+    /// Ansible Galaxy, or the server that the configuration names.
+    Galaxy,
 }
 
 /// Every registry.
-pub(crate) const KINDS: [Kind; 3] = [Kind::Cargo, Kind::Npm, Kind::Python];
+pub(crate) const KINDS: [Kind; 4] = [Kind::Cargo, Kind::Npm, Kind::Python, Kind::Galaxy];
 
 impl Kind {
-    const fn ecosystem(self) -> Ecosystem {
+    /// The kinds of packages that it takes, the first of which has its name.
+    const fn ecosystems(self) -> &'static [Ecosystem] {
         match self {
-            Self::Cargo => Ecosystem::Cargo,
-            Self::Npm => Ecosystem::Npm,
-            Self::Python => Ecosystem::Python,
+            Self::Cargo => &[Ecosystem::Cargo],
+            Self::Npm => &[Ecosystem::Npm],
+            Self::Python => &[Ecosystem::Python],
+            Self::Galaxy => &[Ecosystem::Galaxy, Ecosystem::GalaxyRole],
         }
+    }
+
+    fn takes(self, package: &Package) -> bool {
+        package.published && self.ecosystems().contains(&package.ecosystem)
     }
 }
 
 impl Display for Kind {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.ecosystem().as_str())
+        self.ecosystems().first().map_or(Ok(()), |ecosystem| formatter.write_str(ecosystem.as_str()))
     }
 }
 
@@ -132,13 +196,14 @@ fn check_trusted(address: &str, public: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// The registry that the configuration names for this kind of package.
-fn open(config: &Config, kind: Kind) -> Result<Box<dyn Registry>> {
+/// The registry that the configuration names for this kind of package, for the repository at `url`.
+fn open(config: &Config, kind: Kind, url: Option<&str>) -> Result<Box<dyn Registry>> {
     let missing = || format!("the configuration has no `publish.{kind}`");
     Ok(match kind {
         Kind::Cargo => Box::new(cargo::Crates::new(config.publish.cargo.as_ref().with_context(missing)?)?),
         Kind::Npm => Box::new(npm::Npm::new(config.publish.npm.as_ref().with_context(missing)?)?),
         Kind::Python => Box::new(python::Index::new(config.publish.python.as_ref().with_context(missing)?)?),
+        Kind::Galaxy => Box::new(galaxy::Galaxy::new(config.publish.galaxy.as_ref().with_context(missing)?, url)?),
     })
 }
 
@@ -152,16 +217,16 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) ->
     let packages = last_releases(repository, config)?;
     let ids: Vec<(&str, &str)> = packages.iter().map(|(package, _)| (package.id.as_str(), package.name.as_str())).collect();
     for kind in KINDS {
-        if !config.publish.takes(kind.ecosystem()) {
+        if !kind.ecosystems().iter().any(|ecosystem| config.publish.takes(*ecosystem)) {
             continue;
         }
-        let registry = open(config, kind)?;
+        let registry = open(config, kind, repository.url.as_deref())?;
         for (package, last) in &packages {
-            if !package.published || package.ecosystem != kind.ecosystem() {
+            if !kind.takes(package) {
                 continue;
             }
             let version = last.as_ref().map_or(Version::new(0, 0, 0), |last| last.version.clone());
-            let wanted = Wanted { name: &package.published_name, version: &version, wheels: wheels(config, &ids, &package.id)? };
+            let wanted = Wanted { package, version: &version, wheels: wheels(config, &ids, &package.id)? };
             let found = registry.presence(&wanted).and_then(|presence| match (presence, last) {
                 // The version may be from before the configuration had this many targets.
                 (Presence::Package, Some(last)) if wanted.wheels > 0 => {
@@ -183,11 +248,7 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) ->
                         repository.absent.push(package.id.clone());
                     }
                     if presence == Presence::Nothing {
-                        warnings.push(format!(
-                            "{} has no package named `{}` yet; the first version needs a token, because a trusted publisher is set up on a package that exists",
-                            registry.name(),
-                            package.published_name
-                        ));
+                        warnings.push(registry.first(&package.published_name).needed(&package.published_name, registry.name()));
                     }
                 }
                 Err(error) => {
@@ -231,10 +292,18 @@ pub struct PublishInput {
     /// The plan file that `plan --output` wrote.
     #[arg(long, value_name = "FILE")]
     plan: PathBuf,
-    /// The packages, or directories that hold them. Every planned package must be among them.
+    /// The packages, or directories that hold them. Every planned package that is a file must be among them.
     #[arg(value_name = "FILES", default_value = "packages")]
     #[serde(default = "packages")]
     files: Vec<PathBuf>,
+    /// How many minutes to wait in all when the registry limits how fast packages may arrive. What is left after that is published by running this again, or by the next release.
+    #[arg(long, value_name = "MINUTES", default_value_t = wait())]
+    #[serde(default = "wait")]
+    wait: u64,
+}
+
+const fn wait() -> u64 {
+    60
 }
 
 fn packages() -> Vec<PathBuf> {
@@ -253,29 +322,43 @@ impl Operation for Publish {
         let directory = context.directory.clone().unwrap_or_default();
         let plan = read_plan(&directory.join(&input.plan))?;
         let mut report = Report { dry_run: context.dry_run, ..Report::default() };
-        let releases: Vec<&Release> =
-            plan.pending().filter(|release| release.package.published && release.package.ecosystem == input.registry.ecosystem()).collect();
+        let releases: Vec<&Release> = plan.pending().filter(|release| input.registry.takes(&release.package)).collect();
         if releases.is_empty() {
             promote(&plan, &[input.registry], &mut report)?;
             return Ok(report);
         }
-        let registry = open(&plan.config, input.registry)?;
+        let registry = open(&plan.config, input.registry, plan.url.as_deref())?;
         registry.check()?;
         let ids: Vec<(&str, &str)> = plan.packages().collect();
         let files = collect(&directory, &input.files)?;
         // Everything is found before anything is sent, because an upload cannot be taken back.
         let mut found = Vec::new();
-        for release in releases {
+        for release in &releases {
             let wheels = wheels(&plan.config, &ids, &release.package.id)?;
-            let wanted = Wanted { name: &release.package.published_name, version: &release.version, wheels };
-            found.push((release, wanted, registry.files(&wanted, &files)?));
+            let wanted = Wanted { package: &release.package, version: &release.version, wheels };
+            let files = registry.files(&wanted, &files)?;
+            files.iter().try_for_each(|file| registry.inspect(&wanted, file))?;
+            found.push((*release, wanted, files));
         }
-        for (release, _, files) in &found {
-            for file in files {
-                registry.upload(&plan, release, file, &mut report)?;
+        let new = unknown(registry.as_ref(), &found, &mut report)?;
+        let mut patience = Duration::from_secs(input.wait.saturating_mul(60));
+        for (index, (release, _, files)) in found.iter().enumerate() {
+            let mut refusals = 0;
+            while let Err(error) = registry.publish(&plan, release, files, &mut report) {
+                let Some(asked) = asked_to_wait(&error) else { return Err(error) };
+                // A server that names no time is asked less and less often.
+                let pause = asked.max(Duration::from_secs(1 << refusals.min(LONGEST_PAUSE)));
+                refusals += 1;
+                let Some(left) = patience.checked_sub(pause) else {
+                    return Err(error.context(unfinished(registry.name(), &releases, index, pause)));
+                };
+                patience = left;
+                eprintln!("{} takes the next package in {} seconds", registry.name(), pause.as_secs());
+                std::thread::sleep(pause);
             }
         }
         if !report.dry_run {
+            report.notes.extend(new.iter().filter_map(|name| registry.first(name).left(name)));
             settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
         promote(&plan, &[input.registry], &mut report)?;
@@ -283,22 +366,51 @@ impl Operation for Publish {
     }
 }
 
+/// The packages among `found` that the registry does not know. Fails when there is no credential for one, before anything is sent.
+fn unknown(registry: &dyn Registry, found: &[(&Release, Wanted<'_>, Vec<PathBuf>)], report: &mut Report) -> Result<Vec<String>> {
+    let mut new = Vec::new();
+    for (_, wanted, files) in found {
+        if registry.is_new(wanted, files)? {
+            new.push(wanted.package.published_name.clone());
+        }
+    }
+    if !new.is_empty() && !registry.has_credential() {
+        let needed: Vec<String> = new.iter().map(|name| registry.first(name).needed(name, registry.name())).collect();
+        ensure!(report.dry_run, "{}", needed.join("\n"));
+        report.notes.extend(needed);
+    }
+    Ok(new)
+}
+
+/// Says how far a run came that a registry's limit stopped.
+fn unfinished(registry: &str, releases: &[&Release], done: usize, pause: Duration) -> String {
+    let named = |releases: &[&Release]| {
+        releases.iter().map(|release| format!("{} {}", release.package.published_name, release.version)).collect::<Vec<_>>().join(", ")
+    };
+    let (published, left) = releases.split_at_checked(done).unwrap_or((releases, &[]));
+    let published = if published.is_empty() { "nothing".to_owned() } else { named(published) };
+    format!(
+        "{registry} takes no more packages for {} seconds, which is longer than `--wait` allows. It has {published}, and {} is left. Run this step again after that, or let the next release publish the rest",
+        pause.as_secs(),
+        named(left)
+    )
+}
+
 /// Gives the versions that a merge has brought to the plan's branch to the people of its channel.
 pub(crate) fn promote(plan: &Plan, kinds: &[Kind], report: &mut Report) -> Result<()> {
     let Some(track) = &plan.track else { return Ok(()) };
     for kind in kinds {
         // A newer version of the package takes the channel over by itself, and moving it here could move it back.
-        let is_newer = |release: &Release| plan.releases.iter().any(|newer| newer.package.id == release.package.id);
-        let takes = |release: &&Release| release.package.published && release.package.ecosystem == kind.ecosystem();
-        let releases = plan.promotions.iter().filter(takes).filter(|release| !is_newer(release));
+        let is_newer = |package: &Package| plan.releases.iter().any(|release| release.package.id == package.id);
+        let releases = plan.promotions.iter().filter(|release| kind.takes(&release.package) && !is_newer(&release.package));
         for release in releases {
-            open(&plan.config, *kind)?.promote(release, track, report)?;
+            open(&plan.config, *kind, plan.url.as_deref())?.promote(release, track, report)?;
         }
     }
     Ok(())
 }
 
-/// Every file among `paths` and in those that are directories.
+/// Every file among `paths` and in those that are directories. One that does not exist holds none, because not every kind of package has a file.
 fn collect(directory: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -307,8 +419,7 @@ fn collect(directory: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
             for entry in std::fs::read_dir(&path)? {
                 files.push(entry?.path());
             }
-        } else {
-            ensure!(path.is_file(), "{} does not exist; `sendforth pack` makes the packages", path.display());
+        } else if path.is_file() {
             files.push(path);
         }
     }
@@ -323,12 +434,12 @@ fn settle<'a>(registry: &dyn Registry, versions: impl Iterator<Item = &'a Wanted
             match registry.presence(wanted) {
                 Ok(Presence::Version) => break,
                 Ok(Presence::Hidden) => {
-                    let (name, version) = (wanted.name, wanted.version);
+                    let (name, version) = (&wanted.package.published_name, wanted.version);
                     report.notes.push(format!("{} has taken {name} {version} and does not show it to everyone", registry.name()));
                     break;
                 }
                 _ if look == LOOKS.0 => {
-                    let (name, version) = (wanted.name, wanted.version);
+                    let (name, version) = (&wanted.package.published_name, wanted.version);
                     report.notes.push(format!("{} has taken {name} {version} and does not show it yet", registry.name()));
                 }
                 _ => std::thread::sleep(LOOKS.1),
@@ -352,4 +463,35 @@ fn token(names: &[&str]) -> Option<String> {
     // `actions/setup-node` sets this when it is given no token.
     const PLACEHOLDER: &str = "XXXXX-XXXXX-XXXXX-XXXXX";
     names.iter().filter_map(|name| std::env::var(name).ok()).find(|value| !value.is_empty() && value != PLACEHOLDER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_version_is_explained_for_each_registry() {
+        let publish = serde_json::json!({ "publish": { "cargo": {}, "npm": {}, "python": {}, "galaxy": {} } });
+        let config: Config = serde_json::from_value(publish).unwrap();
+        let needed = |kind| {
+            let registry = open(&config, kind, None).unwrap();
+            registry.first("demo").needed("demo", registry.name())
+        };
+        let cargo = needed(Kind::Cargo);
+        assert!(
+            cargo.starts_with("crates.io has no package named `demo` yet")
+                && cargo.contains("only a package that exists can have a trusted publisher")
+        );
+        assert!(cargo.contains("https://crates.io/settings/tokens") && cargo.contains("CARGO_REGISTRY_TOKEN"), "{cargo}");
+        assert!(needed(Kind::Npm).contains("NPM_TOKEN"));
+        // PyPI can trust a workflow with a project that does not exist yet.
+        let python = needed(Kind::Python);
+        assert!(
+            python.contains("https://pypi.org/manage/account/publishing/") && !python.contains("only a package that exists"),
+            "{python}"
+        );
+        assert!(needed(Kind::Galaxy).contains("ANSIBLE_GALAXY_TOKEN"));
+        let left = open(&config, Kind::Cargo, None).unwrap().first("demo").left("demo").unwrap();
+        assert!(left.contains("https://crates.io/crates/demo/settings"), "{left}");
+    }
 }

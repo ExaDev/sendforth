@@ -30,6 +30,7 @@ fn versions(plan: &Value) -> Vec<&str> {
 fn each_channel_gets_its_versions_and_a_merge_moves_one_to_the_next() {
     for mode in ["tag-only", "detached"] {
         let (demo, registries) = publisher(&[("package.json", MANIFEST), ("index.js", "")], &["v1.0.0"]);
+        registries.know_npm("demo");
         let configuration = format!(
             "branches = ['[0-9]*.x', 'main', 'next', {{name = 'beta', prerelease = 'beta'}}]\n{}[commit]\nmode = '{mode}'\n",
             registries.configuration()
@@ -90,6 +91,7 @@ fn each_channel_gets_its_versions_and_a_merge_moves_one_to_the_next() {
 #[test]
 fn a_merge_alone_moves_a_version_to_the_channel_of_its_branch() {
     let (demo, registries) = publisher(&[("package.json", MANIFEST), ("index.js", "")], &["v1.0.0"]);
+    registries.know_npm("demo");
     demo.commit(
         "chore: name the branches",
         &[("sendforth.toml", &format!("branches = ['main', 'next']\n{}{CASK}", registries.configuration()))],

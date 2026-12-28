@@ -1,7 +1,7 @@
 //! crates.io and other registries of crates.
 
-use super::{Presence, Registry, Wanted, check_trusted, identity, only, token};
-use crate::http::{Http, Refused, check_private, read};
+use super::{First, Presence, Registry, Wanted, check_trusted, identity, only, token};
+use crate::http::{Http, Refused, check_private, is_refused, is_uncertain, read};
 use crate::steps::Report;
 use anyhow::{Context as _, Result, bail, ensure};
 use flate2::read::GzDecoder;
@@ -14,10 +14,12 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// The longest crates.io asks a publisher to wait is the ten minutes between two new crates. See <https://crates.io/docs/rate-limits>.
-const PATIENCE: Duration = Duration::from_secs(15 * 60);
+/// Where the credential is looked for.
+const TOKENS: &[&str] = &["CARGO_REGISTRY_TOKEN"];
+
+/// Where a CI service that cannot make an identity on demand puts it.
+const IDENTITY: &str = "CRATES_IO_ID_TOKEN";
 
 /// A registry of crates.
 pub struct Crates {
@@ -38,7 +40,7 @@ impl Crates {
         let host = Url::parse(&index).with_context(|| format!("publish.cargo.index: `{index}` is not an address"))?;
         let host = host.host_str().unwrap_or_default();
         let name = if host == "index.crates.io" { "crates.io" } else { host }.to_owned();
-        Ok(Self { index, name, http: Http::new(None)?.patient(PATIENCE) })
+        Ok(Self { index, name, http: Http::new(None)? })
     }
 
     fn api(&self) -> Result<String> {
@@ -48,30 +50,37 @@ impl Crates {
         Ok(api.trim_end_matches('/').to_owned())
     }
 
-    /// Runs `work` with a client that may publish, and gives a short-lived credential back afterwards.
-    fn authorised<T>(&self, api: &str, work: impl FnOnce(&Http) -> Result<T>) -> Result<T> {
+    /// Runs `work` with a client that may publish, and gives a short-lived credential back afterwards. A crate that is `new` can have no trusted publisher, and a token that may only make new crates is no use for any other. The short-lived credential is for the crates that trust the workflow, so one that does not is left to the stored token.
+    fn authorised<T>(&self, api: &str, new: bool, work: impl Fn(&Http) -> Result<T>) -> Result<T> {
         self.check()?;
         #[derive(Deserialize)]
         struct Answer {
             token: String,
         }
-        if let Some(token) = token(&["CARGO_REGISTRY_TOKEN"]) {
-            return work(&Http::new(Some(token))?.patient(PATIENCE));
+        let token = token(TOKENS);
+        let with_token = |token: String| Http::new(Some(token)).map(Http::impatient);
+        if let Some(token) = token.clone().filter(|_| new || !identity::is_available(IDENTITY)) {
+            return work(&with_token(token)?);
         }
         let host = Url::parse(api)?.host_str().unwrap_or_default().to_owned();
-        let Some(identity) = identity::token(&host, "CRATES_IO_ID_TOKEN")? else {
+        let Some(identity) = identity::token(&host, IDENTITY)? else {
             bail!("nothing says who publishes to {}: {} CARGO_REGISTRY_TOKEN", self.name, identity::NO_CREDENTIAL);
         };
         let tokens = format!("{api}/api/v1/trusted_publishing/tokens");
-        let answer: Answer = self
-            .http
-            .json(&Method::POST, &tokens, &json!({ "jwt": identity }))
-            .with_context(|| format!("{} does not know this workflow as a publisher", self.name))?;
-        let http = Http::new(Some(format!("Bearer {}", answer.token)))?.patient(PATIENCE);
+        let answer: Answer = match (self.http.json(&Method::POST, &tokens, &json!({ "jwt": identity })), token.clone()) {
+            (Ok(answer), _) => answer,
+            (Err(error), Some(token)) if !is_uncertain(&error) => return work(&with_token(token)?),
+            (Err(error), _) => return Err(error.context(format!("{} does not know this workflow as a publisher", self.name))),
+        };
+        let http = Http::new(Some(format!("Bearer {}", answer.token)))?.impatient();
         let result = work(&http);
         // It ends by itself after half an hour, so failing to end it now does not undo a publication.
         http.tell(&Method::DELETE, &tokens, None).ok();
-        result
+        let is_denied = |error: &anyhow::Error| is_refused(error, StatusCode::FORBIDDEN) || is_refused(error, StatusCode::UNAUTHORIZED);
+        match (result, token) {
+            (Err(error), Some(token)) if is_denied(&error) => work(&with_token(token)?),
+            (result, _) => result,
+        }
     }
 }
 
@@ -103,7 +112,7 @@ impl Registry for Crates {
         struct Line {
             vers: String,
         }
-        let address = format!("{}/{}", self.index, index_path(wanted.name));
+        let address = format!("{}/{}", self.index, index_path(&wanted.package.published_name));
         let response = match self.http.send(&Method::GET, &address, &Ok) {
             Ok(response) => response,
             Err(error) => {
@@ -127,24 +136,29 @@ impl Registry for Crates {
     }
 
     fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        only(files, &format!("{}-{}.crate", wanted.name, wanted.version))
+        only(files, &format!("{}-{}.crate", wanted.package.published_name, wanted.version))
+    }
+
+    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()> {
+        let metadata = metadata(&std::fs::read(file)?).with_context(|| format!("{} is not a crate", file.display()))?;
+        for (field, planned) in [("name", wanted.package.published_name.clone()), ("vers", wanted.version.to_string())] {
+            let found = metadata.get(field).and_then(Value::as_str).unwrap_or_default();
+            ensure!(found == planned, "{} holds `{found}`, and the plan has `{planned}`", file.display());
+        }
+        Ok(())
     }
 
     fn upload(&self, _: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
         let (name, version) = (&release.package.published_name, &release.version);
         let action = format!("publish {name} {version} to {}", self.name);
-        let wanted = Wanted { name, version, wheels: 0 };
-        if self.presence(&wanted)? == Presence::Version {
+        let wanted = Wanted { package: &release.package, version, wheels: 0 };
+        let there = self.presence(&wanted)?;
+        if there == Presence::Version {
             report.already(action);
             return Ok(());
         }
         let bytes = std::fs::read(file)?;
-        let metadata = metadata(&bytes).with_context(|| format!("{} is not a crate", file.display()))?;
-        for (field, planned) in [("name", name.clone()), ("vers", version.to_string())] {
-            let found = metadata.get(field).and_then(Value::as_str).unwrap_or_default();
-            ensure!(found == planned, "{} holds `{found}`, and the plan has `{planned}`", file.display());
-        }
-        let metadata = serde_json::to_vec(&metadata)?;
+        let metadata = serde_json::to_vec(&metadata(&bytes)?)?;
         let mut body = Vec::with_capacity(metadata.len() + bytes.len() + 8);
         for part in [&metadata, &bytes] {
             body.extend(u32::try_from(part.len())?.to_le_bytes());
@@ -152,7 +166,7 @@ impl Registry for Crates {
         }
         let warnings = report.act(action, || {
             let api = self.api()?;
-            let sent = self.authorised(&api, |http| {
+            let sent = self.authorised(&api, there == Presence::Nothing, |http| {
                 read::<Value>(http.send(&Method::PUT, &format!("{api}/api/v1/crates/new"), &|request| Ok(request.body(body.clone())))?)
             });
             match sent {
@@ -175,6 +189,23 @@ impl Registry for Crates {
             }
         }
         Ok(())
+    }
+
+    fn has_credential(&self) -> bool {
+        token(TOKENS).is_some()
+    }
+
+    fn first(&self, name: &str) -> First {
+        let official = self.name == "crates.io";
+        First {
+            token: if official {
+                "make one with the scope `publish-new` at https://crates.io/settings/tokens and set it in CARGO_REGISTRY_TOKEN".to_owned()
+            } else {
+                "set it in CARGO_REGISTRY_TOKEN".to_owned()
+            },
+            instead: None,
+            afterwards: official.then(|| format!("https://crates.io/crates/{name}/settings")),
+        }
     }
 }
 
