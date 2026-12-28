@@ -34,7 +34,7 @@ pub enum Source {
 pub struct Loaded {
     /// The configuration, with everything it extends merged in.
     pub config: Config,
-    /// The file it was found in, relative to the repository's root. Absent when there is none.
+    /// The file it was found in, relative to the repository's root, or `standard input`. Absent when there is none.
     pub file: Option<String>,
     /// The files that also hold a configuration and were not used.
     pub ignored: Vec<String>,
@@ -68,6 +68,7 @@ pub fn load(root: &Path, source: &Source) -> Result<Loaded> {
     // Serde would read a list as the settings in the order they are declared.
     ensure!(merged.is_object(), "{name} must be a table of settings");
     let config = serde_path_to_error::deserialize(merged).map_err(|error| anyhow!("{name}: {}: {}", error.path(), error.inner()))?;
+    let file = if matches!(source, Source::Text(_)) { Some("standard input".to_owned()) } else { file };
     Ok(Loaded { config, file, ignored })
 }
 
