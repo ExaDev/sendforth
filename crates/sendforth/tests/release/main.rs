@@ -12,6 +12,8 @@ mod building;
 mod channels;
 mod galaxy;
 mod github;
+mod installing;
+mod listing;
 mod plugins;
 mod publishing;
 mod registries;
@@ -92,7 +94,17 @@ impl Demo {
     fn command(&self, program: &str, directory: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(directory).env("GIT_CONFIG_GLOBAL", self.directory.path().join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
-        for name in ["GITHUB_ACTIONS", "GITHUB_SERVER_URL", "GITHUB_REF_NAME", "GITHUB_OUTPUT", "GH_TOKEN", "SENDFORTH_TAP_TOKEN"] {
+        for name in [
+            "GITHUB_ACTIONS",
+            "GITHUB_SERVER_URL",
+            "GITHUB_REF_NAME",
+            "GITHUB_OUTPUT",
+            "GH_TOKEN",
+            "SENDFORTH_TAP_TOKEN",
+            "SIGSTORE_ID_TOKEN",
+            // PowerShell 7 sets it, and the older one then loads modules that it cannot use.
+            "PSModulePath",
+        ] {
             command.env_remove(name);
         }
         command.env("GITHUB_API_URL", &self.github.url).env("GITHUB_TOKEN", "t0ken").envs(self.environment.iter().cloned());
@@ -155,6 +167,13 @@ impl Demo {
         self.git(&["fetch", "--quiet", "--tags", "--force", "origin"]);
         self.git(&["reset", "--quiet", "--hard", "origin/main"]);
     }
+}
+
+/// Runs a command that has to succeed, and returns what it prints.
+fn run(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 /// The target this test runs on.

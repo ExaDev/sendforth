@@ -8,6 +8,7 @@ boltffi::scaffolding!();
 #[cfg(feature = "bindings")]
 pub mod bindings;
 pub mod build;
+pub mod buildable;
 pub mod changelog;
 pub mod channel;
 pub mod commit;
@@ -31,3 +32,4 @@ pub mod template;
 pub mod unit;
 pub mod update;
 pub mod version;
+pub mod wix;

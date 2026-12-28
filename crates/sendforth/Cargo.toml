@@ -19,11 +19,13 @@ bindings = ["dep:boltffi", "sendforth-core/bindings"]
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = "1.20"
 base64 = "0.23"
 boltffi = { workspace = true, optional = true }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"
+cyclonedx-bom = "0.9"
 flate2 = "1.1"
 httpdate = "1"
 jiff = "1.1"
@@ -33,6 +35,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["aws-lc-rs"] }
 schemars.workspace = true
 semver.workspace = true
 sendforth-core.workspace = true

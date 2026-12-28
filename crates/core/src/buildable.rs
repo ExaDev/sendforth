@@ -1,0 +1,103 @@
+//! What would stop the installers and the lists of components of a release, found before anything is made.
+
+use crate::config::{Build, BuildTarget, MacFormat, MacSignature, Makes};
+use crate::manifest::Files;
+use crate::plan::Plan;
+use crate::publishable::Obstacle;
+use crate::target::{Os, Target};
+use crate::wix;
+
+/// Why the files of `plan` could not be made, each with the setting that has the problem.
+#[must_use]
+pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
+    let mut found = Vec::new();
+    for (name, build) in &plan.config.build {
+        let place = format!("build.{name}");
+        found.extend(installers(name, build).into_iter().map(|problem| Obstacle { file: place.clone(), problem }));
+        let msi = build.windows.as_ref().is_some_and(|windows| windows.msi.is_some());
+        let ids: Vec<(&str, &str)> = plan.packages().collect();
+        let package = crate::build::package_of(name, build, &ids).ok();
+        let release = plan.releases.iter().find(|release| Some(&release.package.id) == package.as_ref());
+        if let Some(release) = release.filter(|release| msi && !wix::holds(&release.version)) {
+            let problem = format!("Windows Installer cannot hold the version {}: its numbers end at 255.255.65535", release.version);
+            found.push(Obstacle { file: place.clone(), problem });
+        }
+        // A hook can make files that are not in the repository.
+        if plan.config.hooks.prepared.is_empty() {
+            let missing = named(build).into_iter().filter(|path| !files.contains_key(*path));
+            found.extend(missing.map(|path| Obstacle { file: place.clone(), problem: format!("{path} is not in the repository") }));
+        }
+    }
+    found
+}
+
+/// The runner of a target, and whether GitHub's name for it says that it has another system than `os`.
+fn elsewhere(entry: &BuildTarget, os: Os) -> Option<&str> {
+    let BuildTarget::Detailed(detailed) = entry else { return None };
+    let own = match os {
+        Os::Macos => "macos-",
+        Os::Linux => "ubuntu-",
+        Os::Windows => "windows-",
+    };
+    let runner = detailed.runner.as_deref()?;
+    (!runner.starts_with(own) && ["macos-", "ubuntu-", "windows-"].iter().any(|system| runner.starts_with(system))).then_some(runner)
+}
+
+/// What is wrong with the installers and lists of one build.
+#[must_use]
+pub fn installers(name: &str, build: &Build) -> Vec<String> {
+    let mut problems = Vec::new();
+    let on = |os: Os| {
+        build.targets.iter().filter(move |entry| Target::parse(entry.triple()).is_ok_and(|target| target.os == os)).collect::<Vec<_>>()
+    };
+    let compiled = build.makes() == Makes::Programs;
+    if !compiled && (build.macos.is_some() || build.windows.is_some()) {
+        problems.push("installers hold the binaries that a build compiles, and one of this kind makes none".to_owned());
+    }
+    if !build.lists_components() && !build.sbom.is_empty() {
+        problems.push("`sbom` needs a build of the kind `cargo`, `go` or `maturin`, whose tool says what the result is made of".to_owned());
+    }
+    if let Some(macos) = &build.macos {
+        if macos.formats.contains(&MacFormat::Pkg) && macos.identifier.is_none() {
+            problems.push("a `pkg` needs `macos.identifier`, such as `com.example.demo`".to_owned());
+        }
+        if !macos.install_location.starts_with('/') {
+            problems.push(format!("`macos.install_location` is `{}`, which does not start with /", macos.install_location));
+        }
+        if macos.notarise && macos.signature != MacSignature::DeveloperId {
+            problems.push("Apple notarises only what is signed; set `macos.signature` to `developer-id`".to_owned());
+        }
+        if macos.signature == MacSignature::None && !macos.entitlements.is_empty() {
+            problems.push("entitlements are part of a signature; set `macos.signature` to `ad-hoc` or `developer-id`".to_owned());
+        }
+        let shared = if build.binaries.is_empty() { vec![name] } else { build.binaries.iter().map(String::as_str).collect() };
+        let own = build.targets.iter().flat_map(BuildTarget::binaries).map(String::as_str);
+        let binaries: Vec<&str> = shared.into_iter().chain(own).collect();
+        for other in macos.entitlements.keys().filter(|binary| !binaries.contains(&binary.as_str())) {
+            problems.push(format!("`macos.entitlements` names `{other}`, which this build does not make"));
+        }
+        if let Some(runner) = on(Os::Macos).into_iter().find_map(|entry| elsewhere(entry, Os::Macos)) {
+            problems.push(format!("Apple's tools make and sign the macOS files, and {runner} does not have them; use a macOS runner"));
+        }
+    }
+    if build.windows.as_ref().is_some_and(|windows| windows.msi.is_some())
+        && let Some(runner) = on(Os::Windows).into_iter().find_map(|entry| elsewhere(entry, Os::Windows))
+    {
+        problems.push(format!("the WiX Toolset makes the installer, and {runner} cannot run it; use a Windows runner"));
+    }
+    problems
+}
+
+/// The files of the repository that the installers of a build need.
+fn named(build: &Build) -> Vec<&str> {
+    let mut paths: Vec<&str> = Vec::new();
+    if let Some(macos) = &build.macos {
+        paths.extend(macos.files.iter().map(|file| file.source.as_str()));
+        paths.extend(macos.entitlements.values().map(String::as_str));
+        paths.extend([&macos.pre_install, &macos.post_install].into_iter().flatten().map(String::as_str));
+    }
+    if let Some(msi) = build.windows.as_ref().and_then(|windows| windows.msi.as_ref()) {
+        paths.extend(msi.files.iter().chain(&msi.source).map(String::as_str));
+    }
+    paths
+}

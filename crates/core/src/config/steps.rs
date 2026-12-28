@@ -1,6 +1,6 @@
 //! The settings of the steps that carry a plan out: version files, the release commit, the changelog, hooks, builds, the forge release and taps.
 
-use super::{BuildKind, Jvm, SelfExtracting, Upx};
+use super::{BuildKind, Jvm, MacPackages, SbomFormat, SelfExtracting, Upx, WindowsPackages};
 use crate::pattern::Pattern;
 use crate::plugin::PluginOptions;
 use schemars::JsonSchema;
@@ -269,7 +269,7 @@ pub enum LinuxFormat {
     Apk,
 }
 
-/// A file that a Linux package installs besides the binaries.
+/// A file that a package or an image holds besides the binaries.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -281,7 +281,7 @@ pub struct InstalledFile {
     /// Its permissions, in octal.
     #[serde(default = "readable")]
     pub mode: String,
-    /// Whether a person edits it, so that an upgrade keeps their version.
+    /// Whether a person edits it, so that an upgrade of a Linux package keeps their version.
     #[serde(default)]
     pub config: bool,
 }
@@ -365,6 +365,15 @@ pub struct Build {
     /// Linux packages to make from the Linux targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linux: Option<LinuxPackages>,
+    /// Installers to make from the macOS targets, and how their binaries are signed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos: Option<MacPackages>,
+    /// The installer to make from the Windows targets, and how their binaries are signed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsPackages>,
+    /// Formats of the list of components to attach for each target. Only `cargo`, `go` and `maturin` builds have one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sbom: Vec<SbomFormat>,
 }
 
 /// The release on the forge.

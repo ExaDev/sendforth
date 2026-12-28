@@ -1,6 +1,6 @@
 //! What the builds of a plan are and what their files are called.
 
-use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, Makes};
+use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, MacFormat, Makes, SbomFormat};
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
 use crate::plugin::PluginStep;
@@ -130,6 +130,12 @@ pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpubli
 }
 
 impl Build {
+    /// Whether the tool of the build says what its result is made of.
+    #[must_use]
+    pub const fn lists_components(&self) -> bool {
+        matches!(self.kind, BuildKind::Cargo | BuildKind::Go | BuildKind::Maturin)
+    }
+
     /// What the build makes.
     #[must_use]
     pub const fn makes(&self) -> Makes {
@@ -295,9 +301,36 @@ impl<'a> Prepared<'a> {
         (self.extended || self.build.makes() == Makes::Unknown).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
     }
 
-    /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel, of a source RPM or of a build made by commands.
+    /// The macOS installers it makes, by format and file name.
     #[must_use]
-    pub fn assets(&self) -> Vec<String> {
+    pub fn mac_packages(&self) -> Vec<(MacFormat, String)> {
+        let Some(settings) = self.build.macos.as_ref().filter(|_| self.target.os == Os::Macos) else { return Vec::new() };
+        let file = |format| match format {
+            MacFormat::Pkg => format!("{}.pkg", self.stem),
+            MacFormat::Dmg => format!("{}.dmg", self.stem),
+        };
+        settings.formats.iter().map(|format| (*format, file(*format))).collect()
+    }
+
+    /// The file name of the Windows installer, when it makes one.
+    #[must_use]
+    pub fn msi(&self) -> Option<String> {
+        let settings = self.build.windows.as_ref().filter(|_| self.target.os == Os::Windows)?;
+        settings.msi.as_ref().map(|_| format!("{}.msi", self.stem))
+    }
+
+    /// The lists of components it makes, by format and file name.
+    #[must_use]
+    pub fn sboms(&self) -> Vec<(SbomFormat, String)> {
+        if !self.build.lists_components() {
+            return Vec::new();
+        }
+        self.build.sbom.iter().map(|format| (*format, format!("{}{}", self.stem, format.extension()))).collect()
+    }
+
+    /// The names of the files that people install from, without those that say something about another file. Only the tool itself knows those of a wheel, of a source RPM or of a build made by commands.
+    #[must_use]
+    pub fn installable(&self) -> Vec<String> {
         let mut names: Vec<String> = match (self.build.makes(), self.archive()) {
             (Makes::Unknown, _) => return Vec::new(),
             (_, Some(archive)) => vec![archive],
@@ -306,6 +339,16 @@ impl<'a> Prepared<'a> {
         };
         names.extend(self.linux_packages().into_iter().map(|(_, name)| name));
         names.extend(self.self_extracting());
+        names.extend(self.mac_packages().into_iter().map(|(_, name)| name));
+        names.extend(self.msi());
+        names
+    }
+
+    /// The names of the files that the job makes for the release. Those that only the tool itself knows are not among them.
+    #[must_use]
+    pub fn assets(&self) -> Vec<String> {
+        let mut names = self.installable();
+        names.extend(self.sboms().into_iter().map(|(_, name)| name));
         if self.checksums != Checksums::One {
             let sums: Vec<String> = names.iter().map(|name| format!("{name}.sha256")).collect();
             names.extend(sums);
