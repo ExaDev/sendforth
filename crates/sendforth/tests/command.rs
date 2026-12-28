@@ -206,6 +206,17 @@ fn check_fails_when_the_configuration_or_a_manifest_is_wrong() {
 }
 
 #[test]
+fn check_finds_a_file_that_a_release_could_not_write_its_versions_into() {
+    let repository = released();
+    repository.commit("chore: lock", &[("pnpm-lock.yaml", "---\nimporters: {}\n---\nimporters: {}\n")]);
+    assert!(repository.run(&["check"]).status.success());
+    repository.commit("chore: break", &[("pnpm-lock.yaml", "importers: {")]);
+    let output = repository.run(&["check"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("the new versions: pnpm-lock.yaml"));
+}
+
+#[test]
 fn a_configuration_can_come_from_a_file_or_standard_input() {
     let repository = released();
     std::fs::write(repository.path().join("other.yaml"), "versioning: {types: {feat: patch}}").unwrap();
