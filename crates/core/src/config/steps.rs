@@ -57,8 +57,9 @@ pub struct CommitBack {
     pub mode: CommitMode,
     /// How many commits a run makes.
     pub per: CommitPer,
-    /// The subject. `{releases}` lists what the commit releases, as `name version`, or the version alone when the repository releases one thing.
-    pub message: Pattern,
+    /// The subject, `chore(release): {releases} [skip ci]` when left out, or in the `pull-request` mode the same without the marker, which would stop the checks and the run that tags the merged release. `{releases}` lists what the commit releases, as `name version`, or the version alone when the repository releases one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<Pattern>,
     /// The branch that releases are made from. The one checked out when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -78,12 +79,26 @@ pub struct CommitBack {
     pub files: Vec<String>,
 }
 
+impl CommitBack {
+    /// The subject of a release commit.
+    #[must_use]
+    pub fn subject(&self) -> Pattern {
+        self.message.clone().unwrap_or_else(|| {
+            Pattern::known(if self.mode == CommitMode::PullRequest {
+                "chore(release): {releases}"
+            } else {
+                "chore(release): {releases} [skip ci]"
+            })
+        })
+    }
+}
+
 impl Default for CommitBack {
     fn default() -> Self {
         Self {
             mode: CommitMode::default(),
             per: CommitPer::default(),
-            message: Pattern::known("chore(release): {releases} [skip ci]"),
+            message: None,
             branch: None,
             pull_request_branch: "sendforth/release".to_owned(),
             labels: Vec::new(),

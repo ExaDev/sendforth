@@ -63,14 +63,21 @@ const LOCKFILES: &[&str] = &["Cargo.lock", "uv.lock", "package-lock.json", "npm-
 /// Fails when a file does not parse, a dependency's range cannot be moved to the new version, or a configured version file does not hold a version.
 pub fn rewrite(plan: &Plan, releases: &[&Release], files: &mut Files) -> Result<BTreeSet<String>, RewriteError> {
     let ignored = filter::globs(plan.config.ignore.iter().map(String::as_str).chain(["**/node_modules/**", "target/**", "vendor/**"]))?;
+    // What lies here is no package, so a file that does not parse is a test's business.
+    let elsewhere = filter::globs(manifest::NOT_PACKAGES.iter().copied())?;
+    let crates = crates(plan, releases, files, &|path| ignored.is_match(path) || elsewhere.is_match(path));
     let mut changed = BTreeSet::new();
     let paths: Vec<String> =
         files.iter().filter(|(path, text)| text.is_some() && !ignored.is_match(path)).map(|(path, _)| path.clone()).collect();
     for path in paths {
         let Some(before) = files.get(&path).cloned().flatten() else { continue };
         let mut text = before.clone();
-        let rewriter = Rewriter { path: &path, releases, plan };
-        text = rewriter.manifest(&text)?.unwrap_or(text);
+        let rewriter = Rewriter { path: &path, releases, crates: &crates, plan };
+        text = match rewriter.manifest(&text) {
+            Err(RewriteError::Document(_)) if elsewhere.is_match(&path) => None,
+            result => result?,
+        }
+        .unwrap_or(text);
         text = rewriter.references(&text).unwrap_or(text);
         if text != before {
             files.insert(path.clone(), Some(text));
@@ -90,6 +97,24 @@ pub fn rewrite(plan: &Plan, releases: &[&Release], files: &mut Files) -> Result<
         }
     }
     Ok(changed)
+}
+
+/// The new version of each crate whose version a release writes, by the crate's name. Private crates that share a version file with a released one are among them.
+fn crates(plan: &Plan, releases: &[&Release], files: &Files, skipped: &dyn Fn(&str) -> bool) -> Vec<(String, Version)> {
+    let reader = manifest::Reader { files, repository: &plan.repository };
+    let manifests = files.iter().filter(|(path, _)| path.rsplit('/').next() == Some("Cargo.toml") && !skipped(path));
+    let new_version = |(path, text): (&String, &Option<String>)| {
+        let manifest = manifest::parse(path, text.as_deref()?).ok()?;
+        let name = manifest::text(&manifest, "/package/name")?.to_owned();
+        let file = if manifest.pointer("/package/version")?.is_string() {
+            path.clone()
+        } else {
+            reader.cargo_workspace(manifest::parent(path)).ok()??.0
+        };
+        let release = releases.iter().find(|release| release.package.version_file.as_ref() == Some(&file))?;
+        Some((name, release.version.clone()))
+    };
+    manifests.filter_map(new_version).collect()
 }
 
 /// The text of a configured version file with `version` in place.
@@ -120,6 +145,8 @@ fn version_file(entry: &VersionFile, text: &str, version: &Version) -> Result<St
 struct Rewriter<'a> {
     path: &'a str,
     releases: &'a [&'a Release],
+    /// The new version of each crate that gets one, by its name.
+    crates: &'a [(String, Version)],
     plan: &'a Plan,
 }
 
@@ -160,16 +187,16 @@ impl Rewriter<'_> {
 
     /// Moves the range `node` to `release`.
     fn range(&self, document: &mut Document, node: &Node, release: &Release) -> Result<(), RewriteError> {
+        self.range_of(document, node, &release.package.published_name, &release.version)
+    }
+
+    /// Moves the range `node` to this version of the package `name`.
+    fn range_of(&self, document: &mut Document, node: &Node, name: &str, version: &Version) -> Result<(), RewriteError> {
         let Some(range) = document.scalar(node).map(str::to_owned) else { return Ok(()) };
-        match retarget(&range, &release.version) {
+        match retarget(&range, version) {
             Some(new) => document.replace(node, &new),
             None => {
-                return Err(RewriteError::Range {
-                    file: self.path.to_owned(),
-                    name: release.package.published_name.clone(),
-                    range,
-                    version: release.version.clone(),
-                });
+                return Err(RewriteError::Range { file: self.path.to_owned(), name: name.to_owned(), range, version: version.clone() });
             }
         }
         Ok(())
@@ -192,8 +219,8 @@ impl Rewriter<'_> {
             // Without a path the range is of the crate on the registry, which this release does not change.
             let (Some(_), Some(range)) = (dependency.get("path"), dependency.get("version")) else { continue };
             let name = dependency.get("package").and_then(|name| document.scalar(name)).unwrap_or(key).to_owned();
-            if let Some(release) = self.of(Ecosystem::Cargo).find(|release| release.package.published_name == name) {
-                self.range(document, range, release)?;
+            if let Some((name, version)) = self.crates.iter().find(|(known, _)| *known == name) {
+                self.range_of(document, range, name, version)?;
             }
         }
         Ok(())
@@ -201,24 +228,16 @@ impl Rewriter<'_> {
 
     fn cargo_lock(&self, document: &mut Document) -> Result<(), RewriteError> {
         let root = document.root().clone();
-        // The crate of a wheel or npm package takes that package's version when it declares it.
-        let versions: Vec<(String, String)> = self
-            .releases
-            .iter()
-            .filter(|release| release.package.ecosystem == Ecosystem::Cargo)
-            .map(|release| (release.package.published_name.clone(), release.version.to_string()))
-            .chain(self.releases.iter().filter_map(|release| Some((release.package.version_crate.clone()?, release.version.to_string()))))
-            .collect();
         let packages = || root.get("package").into_iter().flat_map(Node::entries).map(|(_, package)| package);
         let mut moved = Vec::new();
         for package in packages().filter(|package| package.get("source").is_none()) {
             let (Some(name), Some(version)) = (package.get("name").and_then(|name| document.scalar(name)), package.get("version")) else {
                 continue;
             };
-            if let Some((name, new)) = versions.iter().find(|(known, _)| known == name) {
+            if let Some((name, new)) = self.crates.iter().find(|(known, _)| known == name) {
                 let old = document.scalar(version).unwrap_or_default();
                 moved.push((format!("{name} {old}"), format!("{name} {new}")));
-                document.replace(version, new);
+                document.replace(version, &new.to_string());
             }
         }
         // A dependency carries its version only where several versions of the crate are in the file.

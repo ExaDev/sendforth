@@ -11,7 +11,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+mod publish;
 mod steps;
+pub use publish::*;
 pub use steps::*;
 
 /// The file extensions of formats that hold data, in the order the search tries them.
@@ -86,6 +88,8 @@ pub struct Config {
     pub build: BTreeMap<String, Build>,
     /// The release on the forge.
     pub release: ForgeRelease,
+    /// The registries that packages are published to.
+    pub publish: Publish,
     /// The package manager files to write for each release.
     pub taps: Taps,
 }
@@ -432,6 +436,9 @@ pub struct PackageSettings {
     /// Whether sendforth releases the package. `false` leaves out one that discovery finds; `true` keeps one whose manifest marks it private.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<bool>,
+    /// Whether to publish the package, when `publish` names its registry. On unless its manifest marks it private.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish: Option<bool>,
     /// Files besides the manifest that hold the version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub version_files: Vec<VersionFile>,

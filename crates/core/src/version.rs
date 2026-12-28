@@ -59,6 +59,39 @@ pub fn python(version: &Version) -> String {
     }
 }
 
+/// Reads a version as Python writes it, where `2.3` is `2.3.0` and `1.0.0b2` is `1.0.0-beta.2`. `None` for a form with no counterpart, such as four numbers.
+#[must_use]
+pub fn from_python(text: &str) -> Option<Version> {
+    if let Ok(version) = Version::parse(text) {
+        return Some(version);
+    }
+    let text = text.trim().trim_start_matches('v').to_ascii_lowercase();
+    let end = text.find(|character: char| !(character.is_ascii_digit() || character == '.')).unwrap_or(text.len());
+    let (release, suffix) = text.split_at(end);
+    let numbers = release.trim_end_matches('.').split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u64>>>()?;
+    let mut version = match numbers.as_slice() {
+        [major] => Version::new(*major, 0, 0),
+        [major, minor] => Version::new(*major, *minor, 0),
+        [major, minor, patch] => Version::new(*major, *minor, *patch),
+        _ => return None,
+    };
+    if suffix.is_empty() {
+        return Some(version);
+    }
+    let suffix = suffix.trim_start_matches(['-', '_']);
+    let (channel, number) = suffix.split_at(suffix.find(|character: char| character.is_ascii_digit()).unwrap_or(suffix.len()));
+    let channel = match channel.trim_end_matches(['.', '-', '_']) {
+        "a" | "alpha" => "alpha",
+        "b" | "beta" => "beta",
+        "rc" | "c" | "pre" | "preview" => "rc",
+        "dev" => "dev",
+        _ => return None,
+    };
+    let number: u64 = if number.is_empty() { 0 } else { number.parse().ok()? };
+    version.pre = Prerelease::new(&format!("{channel}.{number}")).ok()?;
+    Some(version)
+}
+
 /// The next prerelease of `target` on `channel`, numbered after the highest one in `existing`.
 ///
 /// # Errors
@@ -109,6 +142,23 @@ mod tests {
         assert_eq!(next("2.0.0-beta.3", Bump::Major, &initial), "2.0.0");
         assert_eq!(next("1.3.0-beta.1", Bump::Major, &initial), "2.0.0");
         assert_eq!(next("1.3.0-beta.1", Bump::Patch, &initial), "1.3.0");
+    }
+
+    #[test]
+    fn a_python_version_is_read_as_it_is_written() {
+        for (written, version) in [
+            ("2.3", "2.3.0"),
+            ("2026.01.05", "2026.1.5"),
+            ("1.0.0b2", "1.0.0-beta.2"),
+            ("1.0rc1", "1.0.0-rc.1"),
+            ("1.0.0.dev3", "1.0.0-dev.3"),
+            ("1.2.3", "1.2.3"),
+        ] {
+            assert_eq!(from_python(written).unwrap().to_string(), version, "{written}");
+        }
+        for other in ["1.2.3.4", "1.0.post1", "x", ""] {
+            assert_eq!(from_python(other), None, "{other}");
+        }
     }
 
     #[test]

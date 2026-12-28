@@ -155,3 +155,14 @@ fn a_group_with_one_tag_is_one_release_with_every_commit_once() {
     let texts: Vec<&str> = units[0].commits().iter().map(|entry| entry.message.description.as_str()).collect();
     assert_eq!(texts, ["three", "two", "one"]);
 }
+
+#[test]
+fn a_changelog_keeps_its_line_endings() {
+    let fixture = Fixture::new(&[("run.sh", "")]).tag(&["v1.0.0"]).touch("feat: a", "run.sh");
+    let plan = fixture.plan("");
+    let older = "# Changelog\r\n\r\nWhat changed.\r\n\r\n## 1.0.0\r\n\r\n- x\r\n";
+    let added = changelog::add(&Default::default(), &plan, &plan.units()[0], Some(older));
+    let (head, rest) = older.split_at(older.find("## ").unwrap());
+    assert!(added.starts_with(head) && added.ends_with(rest) && added.contains("1.1.0"), "{added:?}");
+    assert_eq!(added.matches('\n').count(), added.matches("\r\n").count(), "{added:?}");
+}
