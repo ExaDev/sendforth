@@ -4,7 +4,7 @@ use crate::forge::Forge;
 use crate::git::{Author, Git};
 use crate::operation::{Context, Effect, Operation};
 use crate::releasing::{StepInput, newest_released};
-use crate::steps::{Report, Session};
+use crate::steps::{Report, Session, StepOutcome};
 use anyhow::{Context as _, Result, bail, ensure};
 use sendforth_core::build::Prepared;
 use sendforth_core::plan::Plan;
@@ -29,32 +29,42 @@ impl Operation for Tap {
     type Output = Report;
 
     fn run(input: StepInput, context: &Context) -> Result<Report> {
-        Session::open(context, input.plan())?.guard(Self::NAME, |session| {
-            let plan = session.plan.clone();
-            let taps = &plan.config.taps;
-            if plan.releases.is_empty() || (taps.formula.is_empty() && taps.cask.is_empty() && taps.scoop.is_empty()) {
-                return Ok(());
-            }
-            let forge = session.forge()?;
-            let assets = assets(forge.as_ref(), &plan, session.report.dry_run)?;
-            let mut repositories: BTreeMap<Option<String>, Vec<File>> = BTreeMap::new();
-            for file in tap::files(&plan, &|tag| assets.get(tag).cloned().unwrap_or_default())? {
-                let unit = plan.units().into_iter().find(|unit| unit.releases.iter().any(|release| release.package.id == file.package));
-                let unit = unit.with_context(|| format!("{} installs a package that does not release", file.path))?;
-                if !unit.version.pre.is_empty() {
-                    session.report.already(format!("leave {} at the newest release that is not a prerelease", file.path));
-                } else if newest_released(&session.git, &unit)?.is_some_and(|newest| newest > *unit.version) {
-                    session.report.already(format!("write {}, which has a newer release than {}", file.path, unit.tag));
-                } else {
-                    repositories.entry(file.repository.clone()).or_default().push(file);
-                }
-            }
-            for (repository, files) in repositories {
-                push(session, repository.as_deref(), &files)?;
-            }
-            Ok(())
-        })
+        Session::open(context, input.plan())?.guard(Self::NAME, write)
     }
+}
+
+/// Whether a tap lacks a file of these public releases, or has an older one.
+pub(crate) fn is_behind(git: &Git, plan: &Plan) -> Result<bool> {
+    let mut session = Session::rehearsal(git.clone(), plan.clone());
+    write(&mut session)?;
+    Ok(session.report.steps.iter().any(|step| step.outcome == StepOutcome::Planned))
+}
+
+/// Writes the files of every tap.
+fn write(session: &mut Session) -> Result<()> {
+    let plan = session.plan.clone();
+    let taps = &plan.config.taps;
+    if plan.releases.is_empty() || (taps.formula.is_empty() && taps.cask.is_empty() && taps.scoop.is_empty()) {
+        return Ok(());
+    }
+    let forge = session.forge()?;
+    let assets = assets(forge.as_ref(), &plan, session.report.dry_run)?;
+    let mut repositories: BTreeMap<Option<String>, Vec<File>> = BTreeMap::new();
+    for file in tap::files(&plan, &|tag| assets.get(tag).cloned().unwrap_or_default())? {
+        let unit = plan.units().into_iter().find(|unit| unit.releases.iter().any(|release| release.package.id == file.package));
+        let unit = unit.with_context(|| format!("{} installs a package that does not release", file.path))?;
+        if !unit.version.pre.is_empty() {
+            session.report.already(format!("leave {} at the newest release that is not a prerelease", file.path));
+        } else if newest_released(&session.git, &unit)?.is_some_and(|newest| newest > *unit.version) {
+            session.report.already(format!("write {}, which has a newer release than {}", file.path, unit.tag));
+        } else {
+            repositories.entry(file.repository.clone()).or_default().push(file);
+        }
+    }
+    for (repository, files) in repositories {
+        push(session, repository.as_deref(), &files)?;
+    }
+    Ok(())
 }
 
 /// The files of each release, by tag. A dry run before the release makes up the digests, so that everything else about the files is still checked.

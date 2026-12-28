@@ -8,7 +8,7 @@ use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::fmt::Display;
 use std::path::PathBuf;
 
@@ -146,9 +146,11 @@ pub const ALL: &[Definition] = &[
     define::<crate::planning::Identity>(),
     define::<crate::releasing::Prepare>(),
     define::<crate::building::MakeBuild>(),
+    define::<crate::packing::Pack>(),
     define::<crate::releasing::MakeRelease>(),
     define::<crate::assets::Upload>(),
     define::<crate::assets::Finalise>(),
+    define::<crate::registry::Publish>(),
     define::<crate::tapping::Tap>(),
     define::<crate::following::Status>(),
     define::<crate::converting::Init>(),
@@ -157,6 +159,47 @@ pub const ALL: &[Definition] = &[
     define::<crate::checking::Resolve>(),
     define::<crate::checking::ConfigurationSchema>(),
 ];
+
+/// What a call by name takes besides the operation's own input, each with its type and what it is for.
+pub const COMMON: [(&str, &str, &str); 3] = [
+    ("directory", "string", "A directory in the repository. The current one when left out."),
+    ("config", "string", "The configuration file to use instead of the one that the search finds."),
+    ("dry_run", "boolean", "Whether to say what would be done and change nothing."),
+];
+
+/// The schema of the input of a call by name: the operation's own, and [`COMMON`].
+#[must_use]
+pub fn call_schema(operation: &Definition) -> Map<String, Value> {
+    let mut schema = (operation.input_schema)().to_value().as_object().cloned().unwrap_or_default();
+    // A schema that only refers to another one has no type at the top, and the readers of these want one.
+    schema.entry("type").or_insert_with(|| "object".into());
+    let properties = schema.entry("properties").or_insert_with(|| json!({}));
+    if let Some(properties) = properties.as_object_mut() {
+        properties.extend(COMMON.map(|(name, kind, about)| (name.to_owned(), json!({ "type": kind, "description": about }))));
+    }
+    schema
+}
+
+impl Context {
+    /// This context with the fields of [`COMMON`] that `input` holds, which are taken out of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when one of them has another type.
+    pub fn take(mut self, input: &mut Map<String, Value>) -> Result<Self> {
+        let [directory, config, dry_run] = COMMON.map(|(name, ..)| input.remove(name).filter(|value| !value.is_null()));
+        if let Some(directory) = directory {
+            self.directory = Some(directory.as_str().context("`directory` is not text")?.into());
+        }
+        if let Some(config) = config {
+            self.source = Source::File(config.as_str().context("`config` is not text")?.into());
+        }
+        if let Some(dry_run) = dry_run {
+            self.dry_run = dry_run.as_bool().context("`dry_run` is neither true nor false")?;
+        }
+        Ok(self)
+    }
+}
 
 /// The operation with this name.
 #[must_use]

@@ -16,12 +16,39 @@ use std::process::{Command, Stdio};
 /// The object id git writes for a side of a change that does not exist.
 const ABSENT: &str = "0000000000000000000000000000000000000000";
 
+/// The trailer in the message of a release's tag that holds the commit the release was planned at.
+const PLANNED: &str = "Planned-At";
+
 /// A repository on disk.
 #[derive(Clone, Debug)]
 pub struct Git {
     directory: PathBuf,
     /// Settings that git gets through its environment, because other users of the machine can read a command's arguments.
     settings: Vec<(String, String)>,
+}
+
+/// A second working tree of a repository, at another commit.
+#[derive(Debug)]
+pub struct Checkout {
+    repository: Git,
+    git: Git,
+    // Held because dropping it removes the files.
+    _directory: tempfile::TempDir,
+}
+
+impl Checkout {
+    /// The working tree.
+    #[must_use]
+    pub const fn git(&self) -> &Git {
+        &self.git
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        // What stays behind when this fails is a record of a directory that no longer exists, which git removes by itself later.
+        self.repository.run([OsStr::new("worktree"), "remove".as_ref(), "--force".as_ref(), self.git.directory.as_ref()], &[]).ok();
+    }
 }
 
 impl Git {
@@ -53,6 +80,19 @@ impl Git {
         let credential = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
         self.settings.push((format!("http.{host}/.extraheader"), format!("authorization: basic {credential}")));
         self
+    }
+
+    /// Checks out a commit in a temporary directory of its own, which goes away with the result.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the commit does not exist.
+    pub fn checkout(&self, commit: &str) -> Result<Checkout> {
+        let directory = tempfile::tempdir()?;
+        // The system may give the directory a second name, and tools compare paths.
+        let root = std::fs::canonicalize(directory.path())?.join("checkout");
+        self.run([OsStr::new("worktree"), "add".as_ref(), "--detach".as_ref(), root.as_ref(), commit.as_ref()], &[])?;
+        Ok(Checkout { repository: self.clone(), git: Self { directory: root, settings: self.settings.clone() }, _directory: directory })
     }
 
     /// The repository's root.
@@ -119,14 +159,14 @@ impl Git {
             .context("the repository has no name")?;
         let graph = self.graph(&head)?;
         let mut tags = self.tags()?;
-        if config.commit.mode == CommitMode::Detached {
-            self.attach(&mut tags, &graph, &head);
-        }
+        self.attach(&mut tags, &graph, config.commit.mode);
         let files = self.files(&head)?;
-        let needed = plan::unreleased(config, &name, &head, &graph, &tags, &files)?;
+        // The commits of a release made from this very commit are needed too, to finish it.
+        let before: Vec<Tag> = tags.iter().filter(|tag| tag.planned.as_ref() != Some(&head)).cloned().collect();
+        let needed = plan::unreleased(config, &name, &head, &graph, &before, &files)?;
         let commits = self.commits(&needed)?;
         let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
-        Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files })
+        Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files, absent: Vec::new() })
     }
 
     /// The web address of the remote `origin`, or `None` when it has none.
@@ -160,29 +200,48 @@ impl Git {
         let listing = self.text([
             "for-each-ref",
             "refs/tags",
-            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname:strip=2)",
+            &format!(
+                "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname:strip=2) %(contents:trailers:key={PLANNED},valueonly,separator=%2C)"
+            ),
         ])?;
         let tag = |line: &str| {
-            let fields: Vec<&str> = line.splitn(5, ' ').collect();
-            match fields.as_slice() {
-                ["commit", id, _, _, name] | ["tag", _, "commit", id, name] => {
-                    Some(Tag { name: (*name).to_owned(), commit: (*id).to_owned() })
-                }
-                _ => None,
-            }
+            let fields: Vec<&str> = line.splitn(6, ' ').collect();
+            let (id, name, planned) = match fields.as_slice() {
+                ["commit", id, _, _, name, _] => (id, name, ""),
+                ["tag", _, "commit", id, name, planned] => (id, name, *planned),
+                _ => return None,
+            };
+            let planned = Some(planned.trim().to_owned()).filter(|planned| !planned.is_empty());
+            Some(Tag { name: (*name).to_owned(), commit: (*id).to_owned(), planned })
         };
         Ok(listing.lines().filter_map(tag).collect())
     }
 
-    /// Moves each tag that is on a release commit beside the branch to the commit of the branch that the release was made from.
-    fn attach(&self, tags: &mut [Tag], graph: &[Node], head: &str) {
+    /// Moves each tag that is on a release commit beside this history to the commit of the history that the release was made from. The tag of another branch's release stays where it is.
+    fn attach(&self, tags: &mut [Tag], graph: &[Node], mode: CommitMode) {
         let known: BTreeSet<&str> = graph.iter().map(|node| node.id.as_str()).collect();
         for tag in tags.iter_mut().filter(|tag| !known.contains(tag.commit.as_str())) {
-            // A tag of an unrelated history has no such commit, and stays where it is.
-            if let Ok(base) = self.text(["merge-base", &tag.commit, head]) {
-                tag.commit = base;
+            // A tag that sendforth did not make may still be on a commit made beside the branch.
+            let source = match &tag.planned {
+                None if mode == CommitMode::Detached => self.commit_of(&format!("{}^", tag.commit)),
+                planned => planned.clone(),
+            };
+            if let Some(source) = source.filter(|source| known.contains(source.as_str())) {
+                tag.commit = source;
             }
         }
+    }
+
+    /// The commit at which the release of this tag of the remote was planned, when sendforth made the tag.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the remote does not have the tag.
+    pub fn planned_at(&self, remote: &str, tag: &str) -> Result<Option<String>> {
+        self.run(["fetch", "--quiet", "--no-tags", remote, &format!("refs/tags/{tag}")], &[])?;
+        // A tag with no message of its own is a commit, and has none of these lines that sendforth wrote.
+        let Ok(text) = self.text(["cat-file", "tag", "FETCH_HEAD"]) else { return Ok(None) };
+        Ok(text.lines().find_map(|line| Some(line.strip_prefix(PLANNED)?.strip_prefix(": ")?.to_owned())))
     }
 
     /// The files at `revision`, with the text of those that package discovery reads.
@@ -380,13 +439,16 @@ impl Git {
         Ok(String::from_utf8(run(command, message.as_bytes())?)?.trim().to_owned())
     }
 
-    /// Makes an annotated tag, replacing a local one of the same name that was never pushed.
+    /// Makes an annotated tag, replacing a local one of the same name that was never pushed. The tag of a release says at which commit it was `planned`.
     ///
     /// # Errors
     ///
     /// Fails when git fails, or when it has no author to tag as.
-    pub fn tag(&self, name: &str, commit: &str, author: &Author) -> Result<()> {
-        let mut command = self.command(["tag", "--force", "--annotate", &format!("--message={name}"), "--", name, commit]);
+    pub fn tag(&self, name: &str, commit: &str, planned: Option<&str>, author: &Author) -> Result<()> {
+        // Each message is a paragraph, and git reads trailers from the last one.
+        let messages = [format!("--message={name}")].into_iter().chain(planned.map(|planned| format!("--message={PLANNED}: {planned}")));
+        let arguments = ["tag", "--force", "--annotate"].map(str::to_owned).into_iter().chain(messages);
+        let mut command = self.command(arguments.chain(["--", name, commit].map(str::to_owned)));
         author.apply(&mut command);
         run(command, &[]).map(|_| ())
     }

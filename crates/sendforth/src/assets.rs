@@ -3,7 +3,7 @@
 use crate::digest;
 use crate::forge::{Content, Forge, Published};
 use crate::operation::{Context, Effect, Operation};
-use crate::releasing::{StepInput, content, has_list, moving_tags};
+use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags};
 use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
@@ -63,7 +63,7 @@ fn collect(paths: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 /// The files that the builds of each tag make, by tag.
-fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>> {
+pub(crate) fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for job in &plan.jobs {
         let prepared = Prepared::new(plan, &job.build, &job.target)?;
@@ -72,17 +72,31 @@ fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(names)
 }
 
-/// Attaches `file`, unless the same file is there. A draft's file is replaced; a public release's never is, since people may have it already.
-fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &str, file: &Path) -> Result<()> {
-    if let Some(there) = release.assets.iter().find(|attached| attached.asset.name == name) {
+/// Attaches `file`, unless the same file is there. A draft's file is replaced; a public release's never is, since people may have it already. `rebuilt` files differ from one build to the next, so a public one that differs only means that this run repeats an earlier one.
+fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &str, file: &Path, rebuilt: bool) -> Result<()> {
+    let there = release.assets.iter().find(|attached| attached.asset.name == name);
+    if let Some(there) = there {
         if there.complete && there.asset.sha256 == digest::of(File::open(file)?)? {
             report.already(format!("attach {name}"));
             return Ok(());
         }
-        ensure!(release.draft, "the release {} is public and has a different `{name}`; a public file is never replaced", release.url);
-        forge.detach(there.id)?;
+        if !release.draft && there.complete && rebuilt {
+            report.already(format!("attach {name}"));
+            report.notes.push(format!("the release {} is public and keeps the `{name}` it has, which another build made", release.url));
+            return Ok(());
+        }
+        ensure!(
+            release.draft || !there.complete,
+            "the release {} is public and has a different `{name}`; a public file is never replaced",
+            release.url
+        );
     }
-    report.act(format!("attach {name}"), || forge.attach(release, file))?;
+    report.act(format!("attach {name}"), || {
+        if let Some(there) = there {
+            forge.detach(there.id)?;
+        }
+        forge.attach(release, file)
+    })?;
     Ok(())
 }
 
@@ -103,6 +117,7 @@ impl Operation for Upload {
             for (name, file) in collect(&input.files)? {
                 let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
                 let by_name = made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256")?));
+                let rebuilt = by_name.is_some();
                 let tag = match (by_name.or_else(|| input.tag.clone()), units.as_slice()) {
                     (Some(tag), _) => tag,
                     (None, [only]) => only.clone(),
@@ -118,7 +133,7 @@ impl Operation for Upload {
                     }
                 };
                 match release {
-                    Some(release) => attach(&mut session.report, forge.as_ref(), &release, &name, &file)?,
+                    Some(release) => attach(&mut session.report, forge.as_ref(), &release, &name, &file, rebuilt)?,
                     None if session.report.dry_run => {
                         session.report.act(format!("attach {name}"), || Ok(()))?;
                     }
@@ -152,9 +167,6 @@ impl Operation for Finalise {
                 forge.check_access()?;
                 let expected = expected(&plan)?;
                 for unit in plan.units() {
-                    if unit.releases.iter().all(|release| release.package.private) {
-                        continue;
-                    }
                     complete(session, forge.as_ref(), &plan, &unit, expected.get(unit.tag))?;
                 }
                 for unit in plan.units() {
@@ -189,7 +201,7 @@ fn complete(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'
     let files = if settings.assets.is_empty() { Vec::new() } else { walk::files(session.git.directory())? };
     for path in files.into_iter().filter(|path| extra.is_match(path)) {
         let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        attach(&mut session.report, forge, &release, &name, &session.git.directory().join(&path))?;
+        attach(&mut session.report, forge, &release, &name, &session.git.directory().join(&path), true)?;
     }
     let release = if session.report.dry_run { release } else { forge.find(unit.tag)?.context("the release is gone")? };
     let whole: BTreeSet<&str> =
@@ -214,10 +226,10 @@ fn complete(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(CHECKSUMS);
         std::fs::write(&file, list)?;
-        attach(&mut session.report, forge, &release, CHECKSUMS, &file)?;
+        attach(&mut session.report, forge, &release, CHECKSUMS, &file, false)?;
     }
     if release.draft {
-        let mut content = content(plan, unit)?;
+        let mut content = content(plan, unit, is_latest(&session.git, plan, unit)?)?;
         // A person may have edited the draft's notes, and those are the ones to publish.
         content.body.clone_from(&release.body);
         session.report.act(format!("make the release {} public", unit.tag), || forge.update(release.id, &content, false))?;
@@ -264,7 +276,7 @@ fn push_moving_tags(session: &mut Session, plan: &Plan, unit: &Unit<'_>) -> Resu
             _ => format!("--force-with-lease={reference}:"),
         };
         session.report.act(format!("move the tag {tag} to {}", unit.tag), || {
-            git.tag(&tag, &target, &author)?;
+            git.tag(&tag, &target, None, &author)?;
             git.run(["push", "--quiet", &lease, "origin", &format!("{reference}:{reference}")], &[])
         })?;
         moved.push((kind, tag));
@@ -292,8 +304,8 @@ fn move_tags(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<
         if kind != MovingTag::Major {
             continue;
         }
-        let release = content(plan, unit)?;
-        let content = Content { tag: tag.clone(), title: format!("{tag} ({})", unit.tag), latest: false, ..release };
+        let release = content(plan, unit, false)?;
+        let content = Content { tag: tag.clone(), title: format!("{tag} ({})", unit.tag), ..release };
         match forge.find(&tag)? {
             Some(page) if page.body == content.body => session.report.already(format!("describe {} on the page of {tag}", unit.tag)),
             Some(page) => {

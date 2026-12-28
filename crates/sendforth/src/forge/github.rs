@@ -2,7 +2,7 @@
 
 use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Published};
 use crate::digest;
-use crate::http::{self, Http, check_private, is_refused};
+use crate::http::{self, Http, check_private, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use sendforth_core::tap::Asset;
@@ -190,7 +190,12 @@ impl Forge for GitHub {
 
     fn create(&self, content: &Content, draft: bool) -> Result<Published> {
         let url = format!("{}/releases", self.api);
-        self.published(self.http.json(&Method::POST, &url, &Self::body(content, draft))?)
+        match self.http.json(&Method::POST, &url, &Self::body(content, draft)) {
+            Ok(release) => self.published(release),
+            // The release may be there although the answer was lost, and a second one would have the same tag.
+            Err(error) if is_uncertain(&error) => self.find(&content.tag)?.ok_or(error),
+            Err(error) => Err(error),
+        }
     }
 
     fn update(&self, id: u64, content: &Content, draft: bool) -> Result<Published> {
@@ -229,7 +234,10 @@ impl Forge for GitHub {
     }
 
     fn detach(&self, asset: u64) -> Result<()> {
-        self.http.tell(&Method::DELETE, &format!("{}/releases/assets/{asset}", self.api), None)
+        match self.http.tell(&Method::DELETE, &format!("{}/releases/assets/{asset}", self.api), None) {
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
+            result => result,
+        }
     }
 
     fn propose(&self, proposal: &Proposal) -> Result<String> {
@@ -274,7 +282,7 @@ impl Forge for GitHub {
         }
         let result = self.http.tell(&Method::POST, &format!("{}/issues/{issue}/labels", self.api), Some(&json!({ "labels": labels })));
         match result {
-            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) || is_refused(&error, StatusCode::GONE) => Ok(()),
             result => result,
         }
     }

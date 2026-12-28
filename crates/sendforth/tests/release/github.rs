@@ -14,6 +14,8 @@ pub struct State {
     files: Vec<(u64, Vec<u8>)>,
     /// Every request that changes something.
     pub changes: Vec<String>,
+    /// Whether to do the next change and then answer as a gateway that timed out.
+    pub lose_next_answer: bool,
     next: u64,
 }
 
@@ -35,7 +37,9 @@ impl GitHub {
                 let authorised =
                     request.headers().iter().any(|header| header.field.equiv("authorization") && header.value == "Bearer t0ken");
                 let (status, answer) = if authorised {
-                    shared.lock().unwrap().answer(&base, request.method(), request.url(), &body)
+                    let mut state = shared.lock().unwrap();
+                    let answer = state.answer(&base, request.method(), request.url(), &body);
+                    if *request.method() != Method::Get && std::mem::take(&mut state.lose_next_answer) { (504, Vec::new()) } else { answer }
                 } else {
                     (401, json!({"message": "Bad credentials"}).to_string().into_bytes())
                 };
@@ -130,6 +134,9 @@ impl State {
             }
             (_, ["issues", number, rest @ ..]) => {
                 let Some(issue) = self.issues.iter_mut().find(|issue| is(issue, "number", number)) else { return missing };
+                if issue["state"] == "gone" {
+                    return (410, json!({"message": "This issue was deleted"}).to_string().into_bytes());
+                }
                 match (method, rest) {
                     (Method::Get, ["comments"]) => ok(issue["comments"].clone()),
                     (Method::Post, ["comments"]) => {

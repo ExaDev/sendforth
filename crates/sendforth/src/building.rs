@@ -59,60 +59,73 @@ impl Operation for MakeBuild {
     fn run(input: BuildInput, context: &Context) -> Result<Report> {
         let mut session = Session::open(context, &input.plan)?;
         session.check_head()?;
-        let plan = session.plan.clone();
-        let name = match (&input.build, plan.config.build.keys().collect::<Vec<_>>().as_slice()) {
-            (Some(name), _) => name.clone(),
-            (None, [only]) => (*only).clone(),
-            (None, []) => bail!("the configuration has no `build`"),
-            (None, all) => {
-                bail!("say with `--build` which one to make: {}", all.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", "))
-            }
-        };
-        let job = Prepared::new(&plan, &name, &input.target)?;
-        write_manifests(&mut session)?;
-        let output = std::path::absolute(&input.output)?;
-        let root = session.git.directory().to_owned();
-        let compiled = tempfile::tempdir()?;
-        let Some(files) = session.report.act(format!("compile {name} for {}", input.target), || {
-            std::fs::create_dir_all(&output)?;
-            compile(&job, &plan, &root, compiled.path(), &output)
-        })?
-        else {
-            for file in job.assets() {
-                session.report.act(format!("write {file}"), || Ok(()))?;
-            }
-            return Ok(session.report);
-        };
-        let mut made: Vec<PathBuf> = Vec::new();
-        match job.build.kind {
-            BuildKind::Cargo | BuildKind::Go => {
-                made.extend(archive(&job, &plan, &root, &files, &output)?);
-                if let (Some(settings), Os::Linux) = (&job.build.linux, job.target.os) {
-                    let contents = Contents::gather(&job, settings, &plan, &root, &files)?;
-                    for (format, file) in job.linux_packages() {
-                        let path = output.join(file);
-                        linux::write(format, &contents, &path)?;
-                        made.push(path);
-                    }
-                }
-            }
-            BuildKind::Maturin | BuildKind::Command => made.extend(files),
-        }
-        for path in made {
-            let file = path.file_name().context("a file has no name")?.to_string_lossy().into_owned();
-            session.report.act(format!("write {file}"), || Ok(()))?;
-            if matches!(plan.config.release.checksums, Checksums::Each | Checksums::Both) {
-                let sha256 = digest::of(File::open(&path)?)?;
-                std::fs::write(output.join(format!("{file}.sha256")), format!("{sha256}  {file}\n"))?;
-                session.report.act(format!("write {file}.sha256"), || Ok(()))?;
-            }
+        let earlier =
+            session.plan.jobs.iter().find(|job| {
+                job.target == input.target && input.build.as_ref().is_none_or(|name| *name == job.build) && job.commit.is_some()
+            });
+        match earlier.and_then(|job| job.commit.clone()) {
+            Some(commit) => session.at(&commit, |session| make(session, &input))?,
+            None => make(&mut session, &input)?,
         }
         Ok(session.report)
     }
 }
 
+/// Does what `input` asks for in the session's working tree.
+fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
+    let plan = session.plan.clone();
+    let name = match (&input.build, plan.config.build.keys().collect::<Vec<_>>().as_slice()) {
+        (Some(name), _) => name.clone(),
+        (None, [only]) => (*only).clone(),
+        (None, []) => bail!("the configuration has no `build`"),
+        (None, all) => {
+            bail!("say with `--build` which one to make: {}", all.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", "))
+        }
+    };
+    let job = Prepared::new(&plan, &name, &input.target)?;
+    write_manifests(session)?;
+    let output = std::path::absolute(&input.output)?;
+    let root = session.git.directory().to_owned();
+    let compiled = tempfile::tempdir()?;
+    let Some(files) = session.report.act(format!("compile {name} for {}", input.target), || {
+        std::fs::create_dir_all(&output)?;
+        compile(&job, &plan, &root, compiled.path(), &output)
+    })?
+    else {
+        for file in job.assets() {
+            session.report.act(format!("write {file}"), || Ok(()))?;
+        }
+        return Ok(());
+    };
+    let mut made: Vec<PathBuf> = Vec::new();
+    match job.build.kind {
+        BuildKind::Cargo | BuildKind::Go => {
+            made.extend(archive(&job, &plan, &root, &files, &output)?);
+            if let (Some(settings), Os::Linux) = (&job.build.linux, job.target.os) {
+                let contents = Contents::gather(&job, settings, &plan, &root, &files)?;
+                for (format, file) in job.linux_packages() {
+                    let path = output.join(file);
+                    linux::write(format, &contents, &path)?;
+                    made.push(path);
+                }
+            }
+        }
+        BuildKind::Maturin | BuildKind::Command => made.extend(files),
+    }
+    for path in made {
+        let file = path.file_name().context("a file has no name")?.to_string_lossy().into_owned();
+        session.report.act(format!("write {file}"), || Ok(()))?;
+        if matches!(plan.config.release.checksums, Checksums::Each | Checksums::Both) {
+            let sha256 = digest::of(File::open(&path)?)?;
+            std::fs::write(output.join(format!("{file}.sha256")), format!("{sha256}  {file}\n"))?;
+            session.report.act(format!("write {file}.sha256"), || Ok(()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs a tool that shows its progress on standard error, and returns what it prints on standard output.
-fn tool(command: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn tool(command: &mut Command) -> Result<Vec<u8>> {
     let name = command.get_program().to_string_lossy().into_owned();
     let output = command
         .stdin(Stdio::null())

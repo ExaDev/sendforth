@@ -25,9 +25,10 @@ clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"
 flate2 = "1.1"
+httpdate = "1"
 jsonc-parser.workspace = true
 ratatui = "0.30"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
 schemars.workspace = true
@@ -39,6 +40,8 @@ serde_json.workspace = true
 serde_path_to_error = "0.1"
 sha1 = "0.11"
 sha2 = "0.11"
+sigstore-oidc = { version = "0.18", default-features = false, features = ["aws-lc-rs", "rustls"] }
+sigstore-sign = { version = "0.18", default-features = false, features = ["aws-lc-rs", "rustls", "tuf"] }
 tar = "0.4"
 tempfile = "3"
 thiserror.workspace = true

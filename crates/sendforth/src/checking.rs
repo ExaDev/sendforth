@@ -3,12 +3,15 @@
 use crate::configuration;
 use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
+use crate::planning::Draft;
 use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use schemars::JsonSchema;
 use sendforth_core::commit::Parser;
 use sendforth_core::config::Config;
 use sendforth_core::filter;
+use sendforth_core::packages::Package;
+use sendforth_core::publishable::obstacles;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt::{self, Display, Formatter};
@@ -26,6 +29,9 @@ pub struct Findings {
     checked: Vec<String>,
     /// What would make a release fail or go wrong. The check passes when there is none.
     problems: Vec<Problem>,
+    /// What a person should know, although nothing is wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 /// One problem.
@@ -46,6 +52,7 @@ impl Findings {
 impl Display for Findings {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.problems.iter().try_for_each(|problem| writeln!(formatter, "{}: {}", problem.subject, problem.message))?;
+        self.notes.iter().try_for_each(|note| writeln!(formatter, "note: {note}"))?;
         if self.passed() { writeln!(formatter, "No problems in {}.", self.checked.join(", ")) } else { Ok(()) }
     }
 }
@@ -65,9 +72,20 @@ impl Operation for Check {
         let mut findings = Findings {
             checked: vec!["the configuration".to_owned(), "the manifests".to_owned(), "the next release".to_owned()],
             problems: Vec::new(),
+            notes: Vec::new(),
         };
-        match crate::planning::make(context) {
-            Ok(plan) => findings.problems.extend(plan.warnings.into_iter().map(|message| Problem { subject: "plan".to_owned(), message })),
+        match crate::planning::draft(context) {
+            Ok(Draft { repository, plan, notes }) => {
+                let packages: Vec<&Package> = plan
+                    .pending()
+                    .map(|release| &release.package)
+                    .chain(plan.unchanged.iter().map(|unchanged| &unchanged.package))
+                    .collect();
+                let obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
+                findings.problems.extend(obstacles.into_iter().map(|found| Problem { subject: found.file, message: found.problem }));
+                findings.problems.extend(plan.warnings.into_iter().map(|message| Problem { subject: "plan".to_owned(), message }));
+                findings.notes = notes;
+            }
             Err(error) => findings.problems.push(Problem { subject: "plan".to_owned(), message: format!("{error:#}") }),
         }
         Ok(findings)
@@ -120,7 +138,7 @@ impl Operation for CheckMessage {
         for (subject, message) in &messages {
             problems.extend(problem(&parser, &loaded.config, message)?.map(|message| Problem { subject: subject.clone(), message }));
         }
-        Ok(Findings { checked: vec![format!("{} commit message(s)", messages.len())], problems })
+        Ok(Findings { checked: vec![format!("{} commit message(s)", messages.len())], problems, notes: Vec::new() })
     }
 
     fn passed(output: &Findings) -> bool {

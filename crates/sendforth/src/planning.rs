@@ -1,12 +1,16 @@
 //! The operations that say what a release would be.
 
+use crate::assets::expected;
+use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
+use crate::tapping::is_behind;
+use crate::{forge, registry};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
 use sendforth_core::notes;
-use sendforth_core::plan::{self, Cause, Plan, Release};
+use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
 use sendforth_core::unit::Unit;
 use sendforth_core::version::Bump;
 use serde::{Deserialize, Serialize};
@@ -14,15 +18,65 @@ use std::fmt::{self, Display, Formatter};
 use std::io::Write as _;
 use std::path::PathBuf;
 
+/// The plan of what `HEAD` would release, and what is known besides.
+pub(crate) struct Draft {
+    /// The repository it was made from.
+    pub repository: Repository,
+    /// The plan, with everything that is wrong with it among its warnings.
+    pub plan: Plan,
+    /// What a person should know about the registries, although nothing in the repository is wrong.
+    pub notes: Vec<String>,
+}
+
 /// Makes the plan of what `HEAD` would release, with everything worth a person's attention among its warnings.
 pub(crate) fn make(context: &Context) -> Result<Plan> {
-    let (repository, loaded) = context.read("HEAD")?;
+    let Draft { mut plan, notes, .. } = draft(context)?;
+    plan.warnings.extend(notes);
+    Ok(plan)
+}
+
+pub(crate) fn draft(context: &Context) -> Result<Draft> {
+    let (mut repository, loaded) = context.read("HEAD")?;
+    let mut notes = Vec::new();
+    if let Some(before) = repository.before_release() {
+        let made = plan::plan(&before, &loaded.config)?;
+        let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
+        match is_unfinished(&context.git()?, &repository, &made) {
+            Ok(true) => {
+                notes.push(format!("{tags} was tagged from this commit and its release is not finished, so this plan finishes it"));
+                repository = before;
+            }
+            Ok(false) => {}
+            Err(error) => notes.push(format!("could not see whether the release of {tags} is finished: {error:#}")),
+        }
+    }
+    notes.extend(registry::survey(&mut repository, &loaded.config)?);
     let mut plan = plan::plan(&repository, &loaded.config)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
     plan.config_file = loaded.file;
-    Ok(plan)
+    Ok(Draft { repository, plan, notes })
+}
+
+/// Whether a step after the tags of `plan` failed. The tags must be all that this plan makes, or another version of the configuration or of sendforth made them.
+fn is_unfinished(git: &Git, repository: &Repository, plan: &Plan) -> Result<bool> {
+    let units = plan.units();
+    let is_tagged = |tag: &str| repository.tags.iter().any(|made| made.name == tag && made.planned.as_ref() == Some(&repository.head));
+    if !plan.config.release.enabled || units.is_empty() || !units.iter().all(|unit| is_tagged(unit.tag)) {
+        return Ok(false);
+    }
+    let forge = forge::open(plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?)?;
+    let expected = expected(plan)?;
+    for unit in &units {
+        // Without a token that may write, a draft looks as if it did not exist. Both are unfinished.
+        let Some(release) = forge.find(unit.tag)?.filter(|release| !release.draft) else { return Ok(true) };
+        let whole = |name: &String| release.assets.iter().any(|attached| attached.complete && attached.asset.name == *name);
+        if !expected.get(unit.tag).into_iter().flatten().all(whole) {
+            return Ok(true);
+        }
+    }
+    is_behind(git, plan)
 }
 
 /// The releases of `plan`, or only the one of `package`.
@@ -30,7 +84,7 @@ fn select<'a>(plan: &'a Plan, package: Option<&str>) -> Result<Vec<&'a Release>>
     let Some(package) = package else { return Ok(plan.releases.iter().collect()) };
     let found: Vec<&Release> =
         plan.releases.iter().filter(|release| release.package.id == package || release.package.name == package).collect();
-    if found.is_empty() && !plan.unchanged.iter().any(|unchanged| unchanged.package == package) {
+    if found.is_empty() && !plan.unchanged.iter().any(|unchanged| unchanged.package.id == package || unchanged.package.name == package) {
         bail!("`{package}` is not a package of this repository; the packages are {}", names(plan).join(", "));
     }
     Ok(found)
@@ -40,7 +94,7 @@ fn names(plan: &Plan) -> Vec<&str> {
     plan.releases
         .iter()
         .map(|release| release.package.id.as_str())
-        .chain(plan.unchanged.iter().map(|unchanged| unchanged.package.as_str()))
+        .chain(plan.unchanged.iter().map(|unchanged| unchanged.package.id.as_str()))
         .collect()
 }
 
@@ -55,7 +109,7 @@ pub struct PlanInput {
     /// Also write the plan to this file, for the steps that carry it out.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
-    /// Also set the outputs of this GitHub Actions step: `release` and `build` say whether there is anything to do, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
+    /// Also set the outputs of this GitHub Actions step: `release`, `build` and `publish` say whether there is anything to do, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
     #[arg(long)]
     github_output: bool,
 }
@@ -67,6 +121,7 @@ fn write_outputs(plan: &Plan) -> Result<()> {
     let mut outputs = vec![
         ("release", (!plan.releases.is_empty()).to_string()),
         ("build", (!plan.jobs.is_empty()).to_string()),
+        ("publish", plan.pending().any(|release| release.package.published).to_string()),
         ("matrix", serde_json::json!({ "include": plan.jobs }).to_string()),
     ];
     if let [unit] = plan.units().as_slice() {
@@ -130,8 +185,13 @@ impl Display for PlanReport {
         for warning in &plan.warnings {
             writeln!(formatter, "Warning: {warning}")?;
         }
+        for entry in &plan.unpublished {
+            let release = &entry.release;
+            writeln!(formatter, "\n{}  {}  (tag {})", release.package.id, release.version, release.tag)?;
+            writeln!(formatter, "  because its registry does not have this version, although it is tagged")?;
+        }
         if plan.releases.is_empty() {
-            return writeln!(formatter, "Nothing to release.");
+            return writeln!(formatter, "Nothing {}to release.", if plan.unpublished.is_empty() { "" } else { "new " });
         }
         for release in &plan.releases {
             let previous = release.previous.as_ref().map_or_else(|| "first release".to_owned(), |previous| previous.version.to_string());

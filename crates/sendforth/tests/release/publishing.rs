@@ -1,0 +1,308 @@
+//! Packages on their way to registries, and people installing them from there.
+
+use crate::Demo;
+use crate::registries::Registries;
+use serde_json::{Value, json};
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+/// A demo whose jobs can prove who they are to registries that stand in for the real ones.
+fn publisher(files: &[(&str, &str)], tags: &[&str]) -> (Demo, Registries) {
+    let (mut demo, registries) = (Demo::new(), Registries::start());
+    demo.environment.extend(registries.identity());
+    let home = demo.directory.path().join("cargo");
+    std::fs::create_dir(&home).unwrap();
+    demo.environment.push(("CARGO_HOME", home.display().to_string()));
+    demo.environment.push(("npm_config_registry", format!("{}/npm/", registries.url)));
+    demo.environment.push(("npm_config_cache", demo.directory.path().join("npm").display().to_string()));
+    let ignored = "target\nnode_modules\n/dist\n/packages\n/plan.json\n";
+    let configuration = registries.configuration();
+    demo.commit("feat: start", &[files, &[(".gitignore", ignored), ("sendforth.toml", &configuration)]].concat());
+    for tag in tags {
+        demo.git(&["tag", tag]);
+    }
+    (demo, registries)
+}
+
+/// Makes Cargo find crates.io in the registry that stands in for it. Cargo cannot pack a crate together with another that it needs while a mirror is set.
+fn mirror(demo: &Demo, registries: &Registries) {
+    // Without multiplexing Cargo does not ask to go on in HTTP/2, which this server cannot do.
+    let settings = format!(
+        "[http]\nmultiplexing = false\n[source.crates-io]\nreplace-with = 'here'\n[source.here]\nregistry = 'sparse+{}/index/'\n",
+        registries.url
+    );
+    std::fs::write(demo.directory.path().join("cargo/config.toml"), settings).unwrap();
+}
+
+fn push(demo: &Demo) {
+    demo.git(&["push", "--quiet", "origin", "main", "--tags"]);
+}
+
+fn run(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn packages(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+const LOCK: &str = "version = 4\n\n[[package]]\nname = \"demo-core\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"demo-tool\"\nversion = \"1.0.0\"\ndependencies = [\n \"demo-core\",\n]\n";
+
+#[test]
+fn a_crate_that_did_not_reach_crates_io_is_published_by_the_next_run() {
+    let (demo, registries) = publisher(
+        &[
+            ("Cargo.toml", "[workspace]\nresolver = '2'\nmembers = ['core', 'tool']\n"),
+            ("Cargo.lock", LOCK),
+            ("core/Cargo.toml", "[package]\nname = 'demo-core'\nversion = '1.0.0'\nedition = '2021'\ndescription = 'A'\nlicense = 'MIT'\n"),
+            ("core/src/lib.rs", "pub fn text() -> &'static str {\n    \"old\"\n}\n"),
+            (
+                "tool/Cargo.toml",
+                "[package]\nname = 'demo-tool'\nversion = '1.0.0'\nedition = '2021'\ndescription = 'B'\nlicense = 'MIT'\nreadme = 'README.md'\n[dependencies]\ndemo-core = {path = '../core', version = '1.0.0'}\n",
+            ),
+            ("tool/README.md", "# Tool\n"),
+            ("tool/src/main.rs", "fn main() {\n    println!(\"{}\", demo_core::text());\n}\n"),
+        ],
+        &["demo-core-v1.0.0", "demo-tool-v1.0.0"],
+    );
+    demo.commit("feat: speak", &[("core/src/lib.rs", "pub fn text() -> &'static str {\n    \"new\"\n}\n")]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    assert_eq!(packages(&demo.path().join("packages")), ["demo-core-1.1.0.crate", "demo-tool-1.0.1.crate"]);
+    assert!(demo.ok(&["publish", "cargo", "--plan", "plan.json", "--dry-run"]).contains("would publish demo-tool 1.0.1"));
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    registries.state().busy = 1;
+    registries.state().refused.push("demo-tool".to_owned());
+    assert!(demo.error(&["publish", "cargo", "--plan", "plan.json"]).contains("refused for the test"));
+    assert_eq!(registries.state().published, ["demo-core 1.1.0"]);
+    demo.step("finalise");
+
+    // The next run starts from nothing but the repository and the registry.
+    mirror(&demo, &registries);
+    std::fs::remove_dir_all(demo.path().join("packages")).unwrap();
+    demo.sync();
+    let plan = demo.plan();
+    assert_eq!((&plan["releases"], &plan["unpublished"][0]["release"]["tag"]), (&json!([]), &json!("demo-tool-v1.0.1")));
+    demo.step("pack");
+    assert_eq!(packages(&demo.path().join("packages")), ["demo-tool-1.0.1.crate"]);
+    assert_eq!(demo.git(&["worktree", "list"]).lines().count(), 1);
+    demo.ok(&["publish", "cargo", "--plan", "plan.json"]);
+    assert_eq!(registries.state().published, ["demo-core 1.1.0", "demo-tool 1.0.1"]);
+    assert!(demo.ok(&["publish", "cargo", "--plan", "plan.json"]).contains("already done: publish demo-tool 1.0.1"));
+    assert_eq!(demo.plan()["unpublished"], Value::Null);
+
+    let root = demo.directory.path().join("installed");
+    run(demo.command("cargo", demo.directory.path()).args(["install", "--quiet", "demo-tool", "--root"]).arg(&root));
+    assert_eq!(run(&mut Command::new(root.join("bin/demo-tool"))), "new");
+}
+
+fn npm(directory: &Path, demo: &Demo) -> Command {
+    demo.command(if cfg!(windows) { "npm.cmd" } else { "npm" }, directory)
+}
+
+#[test]
+fn an_npm_package_is_published_after_the_one_it_needs() {
+    let manifest = |name: &str, rest: &str| format!("{{\"name\": \"{name}\", \"version\": \"1.0.0\", \"main\": \"index.js\"{rest}}}\n");
+    let (demo, registries) = publisher(
+        &[
+            ("package.json", "{\"private\": true, \"workspaces\": [\"text\", \"tool\"]}\n"),
+            ("text/package.json", &manifest("@demo/text", ", \"publishConfig\": {\"access\": \"public\"}, \"repository\": \"o/demo\"")),
+            ("text/index.js", "module.exports = 'old';\n"),
+            ("tool/package.json", &manifest("demo-tool", ", \"bin\": \"index.js\", \"dependencies\": {\"@demo/text\": \"^1.0.0\"}")),
+            ("tool/index.js", "#!/usr/bin/env node\nconsole.log(require('@demo/text'));\n"),
+            ("tool/README.md", "# Tool\n"),
+        ],
+        &["demo-text-v1.0.0", "@demo/text-v1.0.0", "demo-tool-v1.0.0"],
+    );
+    demo.commit("feat: speak", &[("text/index.js", "module.exports = 'new';\n")]);
+    push(&demo);
+    demo.plan();
+    demo.step("pack");
+    assert_eq!(packages(&demo.path().join("packages")), ["demo-text-1.1.0.tgz", "demo-tool-1.0.1.tgz"]);
+    demo.ok(&["publish", "npm", "--plan", "plan.json"]);
+    assert_eq!(registries.state().published, ["@demo/text 1.1.0", "demo-tool 1.0.1"]);
+    demo.ok(&["publish", "npm", "--plan", "plan.json"]);
+    assert_eq!(registries.state().published.len(), 2);
+    {
+        let state = registries.state();
+        let text = &state.npm["@demo/text"]["versions"]["1.1.0"];
+        assert_eq!((&text["_access"], &text["repository"]["url"]), (&json!("public"), &json!("git+https://github.com/o/demo.git")));
+        let tool = &state.npm["demo-tool"];
+        assert_eq!((&tool["dist-tags"]["latest"], &tool["versions"]["1.0.1"]["bin"]), (&json!("1.0.1"), &json!({"demo-tool": "index.js"})));
+        assert_eq!(tool["versions"]["1.0.1"]["readme"], "# Tool\n");
+    }
+    let user = demo.directory.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("package.json"), "{}").unwrap();
+    // The versions are newer than the week that a careful user waits.
+    run(npm(&user, &demo).args(["install", "--no-audit", "--no-fund", "--min-release-age=0", "demo-tool"]));
+    assert_eq!(run(Command::new("node").current_dir(&user).arg("node_modules/demo-tool/index.js")), "new");
+}
+
+#[test]
+fn a_package_that_lacks_its_entry_point_is_not_packed() {
+    let manifest =
+        "{\"name\": \"demo\", \"version\": \"1.0.0\", \"exports\": {\".\": {\"types\": \"./index.d.ts\", \"default\": \"./index.js\"}}}\n";
+    let (demo, _) = publisher(&[("package.json", manifest), ("index.js", "")], &["v1.0.0"]);
+    demo.commit("fix: more", &[("other.js", "")]);
+    push(&demo);
+    demo.plan();
+    assert!(demo.error(&["pack", "--plan", "plan.json"]).contains("does not hold ./index.d.ts"));
+}
+
+/// The files of a Python version that has a wheel and a source.
+fn distributions(directory: &Path, name: &str, version: &str) {
+    std::fs::create_dir_all(directory).unwrap();
+    let metadata = format!("Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nClassifier: A :: B\nClassifier: C\n\n# Demo\n");
+    let information = format!("{name}-{version}.dist-info");
+    let files = [
+        (format!("{name}.py"), "text = 'new'\n".to_owned()),
+        (format!("{information}/METADATA"), metadata.clone()),
+        (format!("{information}/WHEEL"), "Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\nTag: py3-none-any\n".to_owned()),
+        (
+            format!("{information}/RECORD"),
+            format!("{name}.py,,\n{information}/METADATA,,\n{information}/WHEEL,,\n{information}/RECORD,,\n"),
+        ),
+    ];
+    let mut wheel = zip::ZipWriter::new(std::fs::File::create(directory.join(format!("{name}-{version}-py3-none-any.whl"))).unwrap());
+    for (path, text) in files {
+        wheel.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+        wheel.write_all(text.as_bytes()).unwrap();
+    }
+    wheel.finish().unwrap();
+    let file = std::fs::File::create(directory.join(format!("{name}-{version}.tar.gz"))).unwrap();
+    let mut source = tar::Builder::new(flate2::write::GzEncoder::new(file, flate2::Compression::fast()));
+    let mut header = tar::Header::new_ustar();
+    header.set_size(metadata.len().try_into().unwrap());
+    header.set_mode(0o644);
+    source.append_data(&mut header, format!("{name}-{version}/PKG-INFO"), metadata.as_bytes()).unwrap();
+    source.into_inner().unwrap().finish().unwrap();
+}
+
+#[test]
+fn a_python_version_that_arrived_in_part_is_completed() {
+    let project = "[project]\nname = 'demo_text'\nversion = '1.0.0'\n[build-system]\nrequires = ['setuptools']\nbuild-backend = 'setuptools.build_meta'\n";
+    let (demo, registries) = publisher(&[("pyproject.toml", project), ("demo_text.py", "text = 'new'\n")], &["v1.0.0"]);
+    demo.commit("fix: more", &[("other.py", "")]);
+    push(&demo);
+    demo.plan();
+    assert!(
+        demo.run(&["publish", "python", "--plan", "plan.json", "."]).stderr.starts_with(b"error: no wheel or source of demo-text 1.0.1")
+    );
+    distributions(&demo.path().join("dist"), "demo_text", "1.0.1");
+    let publish = ["publish", "python", "--plan", "plan.json", "dist"];
+    registries.state().refused.push("demo_text-1.0.1.tar.gz".to_owned());
+    demo.error(&publish);
+    assert_eq!(registries.state().published, ["demo_text-1.0.1-py3-none-any.whl"]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    // A wheel alone looks like a whole version until the project has had a source, so this run finishes with the same plan.
+    demo.ok(&publish);
+    assert_eq!(registries.state().published, ["demo_text-1.0.1-py3-none-any.whl", "demo_text-1.0.1.tar.gz"]);
+    demo.ok(&publish);
+    {
+        let state = registries.state();
+        assert_eq!(state.published.len(), 2);
+        let (fields, _) = &state.python[0];
+        assert_eq!((&fields["filetype"], &fields["pyversion"]), (&vec!["bdist_wheel".to_owned()], &vec!["py3".to_owned()]));
+        assert_eq!(
+            (&fields["classifiers"], &fields["description"]),
+            (&vec!["A :: B".to_owned(), "C".to_owned()], &vec!["# Demo\n".to_owned()])
+        );
+    }
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let place = demo.directory.path().join("site");
+    run(demo
+        .command(python, demo.directory.path())
+        .args(["-m", "pip", "install", "--quiet", "--isolated", "--index-url", &format!("{}/simple", registries.url), "--target"])
+        .arg(&place)
+        .arg("demo-text"));
+    assert_eq!(run(Command::new(python).env("PYTHONPATH", &place).args(["-c", "import demo_text; print(demo_text.text)"])), "new");
+}
+
+/// Needs maturin, which not every machine has.
+#[test]
+#[ignore = "needs maturin; CI installs it for this test"]
+fn a_wheel_and_an_npm_package_follow_the_crate_they_are_built_from() {
+    let target = crate::host();
+    let lock = LOCK.replace("demo-tool", "demo-wheel");
+    let (demo, registries) = publisher(
+        &[
+            ("Cargo.toml", "[workspace]\nresolver = '2'\nmembers = ['core', 'python']\n"),
+            ("Cargo.lock", &lock),
+            (
+                "core/Cargo.toml",
+                "[package]\nname = 'demo-core'\nversion = '1.0.0'\nedition = '2021'\ndescription = 'A'\nlicense = 'MIT'\n[lib]\ncrate-type = ['rlib', 'cdylib']\n",
+            ),
+            ("core/src/lib.rs", "pub fn text() -> &'static str {\n    \"old\"\n}\n"),
+            (
+                "python/Cargo.toml",
+                "[package]\nname = 'demo-wheel'\nversion = '1.0.0'\nedition = '2021'\npublish = false\n[dependencies]\ndemo-core = {path = '../core', version = '1.0.0'}\n",
+            ),
+            ("python/src/main.rs", "fn main() {\n    println!(\"{}\", demo_core::text());\n}\n"),
+            (
+                "python/pyproject.toml",
+                "[project]\nname = 'demo-wheel'\ndynamic = ['version']\nrequires-python = '>=3.9'\n[build-system]\nrequires = ['maturin>=1']\nbuild-backend = 'maturin'\n[tool.maturin]\nbindings = 'bin'\n",
+            ),
+            (
+                "node/package.json",
+                "{\"name\": \"demo-node\", \"version\": \"1.0.0\", \"main\": \"core.bin\", \"files\": [\"core.bin\"], \"scripts\": {\"prepack\": \"cargo build --release --manifest-path ../core/Cargo.toml && node copy.js\"}}\n",
+            ),
+            (
+                "node/copy.js",
+                "require('fs').copyFileSync('../target/release/libdemo_core.' + (process.platform === 'darwin' ? 'dylib' : 'so'), 'core.bin');\n",
+            ),
+        ],
+        &["demo-core-v1.0.0", "demo-wheel-v1.0.0", "demo-node-v1.0.0"],
+    );
+    let configuration =
+        format!("{}[build.wheel]\nkind = 'maturin'\npackage = 'demo-wheel'\ntargets = ['{target}']\n", registries.configuration());
+    demo.commit(
+        "feat: speak",
+        &[("sendforth.toml", &configuration), ("core/src/lib.rs", "pub fn text() -> &'static str {\n    \"new\"\n}\n")],
+    );
+    push(&demo);
+    let plan = demo.plan();
+    let releases: Vec<(&str, &str)> = plan["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|release| (release["package"]["id"].as_str().unwrap(), release["version"].as_str().unwrap()))
+        .collect();
+    assert_eq!(releases[0], ("demo-core", "1.1.0"), "{releases:?}");
+    assert!(releases[1..].contains(&("demo-wheel", "1.0.1")) && releases[1..].contains(&("demo-node", "1.0.1")), "{releases:?}");
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.step("pack");
+    for registry in ["cargo", "npm", "python"] {
+        demo.ok(&["publish", registry, "--plan", "plan.json", "dist", "packages"]);
+    }
+    let published = registries.state().published.clone();
+    assert_eq!((published[0].as_str(), published[1].as_str(), published.len()), ("demo-core 1.1.0", "demo-node 1.0.1", 4), "{published:?}");
+    assert!(published[2].ends_with(".whl") && published[3] == "demo_wheel-1.0.1.tar.gz", "{published:?}");
+    let place = demo.directory.path().join("site");
+    run(demo
+        .command("python3", demo.directory.path())
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--isolated",
+            "--only-binary",
+            ":all:",
+            "--index-url",
+            &format!("{}/simple", registries.url),
+            "--target",
+        ])
+        .arg(&place)
+        .arg("demo-wheel"));
+    assert_eq!(run(&mut Command::new(place.join("bin/demo-wheel"))), "new");
+}

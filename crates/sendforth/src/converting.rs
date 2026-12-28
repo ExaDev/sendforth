@@ -162,7 +162,7 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
             }
             "@semantic-release/git" => git(&mut settings, &options),
             "@semantic-release/github" => github(&mut settings, &options),
-            "@semantic-release/npm" => {}
+            "@semantic-release/npm" => npm(&mut settings, &options, notes),
             "@semantic-release/exec" => exec(&mut settings, &options, notes),
             _ if name.contains("user-facing") => {
                 set(&mut settings, &["user_facing", "enabled"], true.into());
@@ -284,6 +284,17 @@ fn github(settings: &mut Value, options: &Value) {
     set(settings, &["release", "failure_issue"], (options["failComment"] != false && options["failTitle"] != false).into());
 }
 
+fn npm(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
+    if options["npmPublish"] == false {
+        return;
+    }
+    set(settings, &["publish", "npm"], json!({}));
+    notes.push("npm packages are published by steps of the workflow: `sendforth pack`, and then `sendforth publish npm`".to_owned());
+    for option in ["pkgRoot", "tarballDir"].into_iter().filter(|option| options.get(*option).is_some()) {
+        notes.push(format!("`{option}` of `@semantic-release/npm` is not converted"));
+    }
+}
+
 fn exec(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
     let mut hooks: Vec<(&str, Vec<String>)> = Vec::new();
     for (command, hook) in [("prepareCmd", "prepared"), ("publishCmd", "released"), ("successCmd", "released"), ("failCmd", "failed")] {
@@ -328,6 +339,7 @@ mod tests {
                 ["@semantic-release/git", { "assets": ["package.json", "dist/x.js"], "message": "chore: ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}" }],
                 ["@semantic-release/github", { "assets": [{ "path": "dist/*.zip", "label": "z" }], "successComment": false }],
                 ["@semantic-release/exec", { "prepareCmd": "make V=${nextRelease.version}", "publishCmd": "p", "successCmd": "s", "verifyReleaseCmd": "v" }],
+                ["@semantic-release/npm", { "pkgRoot": "dist" }],
                 "semantic-release-other"
             ]
         });
@@ -344,11 +356,13 @@ mod tests {
             "changelog": { "title": "# C" },
             "commit": { "mode": "commit", "message": "chore: {releases} [skip ci]", "files": ["dist/x.js"] },
             "release": { "assets": ["dist/*.zip"], "labels": ["released"], "failure_issue": true },
-            "hooks": { "prepared": ["make V=$SENDFORTH_VERSION"], "released": ["p", "s"] }
+            "hooks": { "prepared": ["make V=$SENDFORTH_VERSION"], "released": ["p", "s"] },
+            "publish": { "npm": {} }
         }))
         .unwrap();
         assert_eq!(config, expected);
         let about = |text: &str| notes.iter().any(|note| note.contains(text));
-        assert!(about("branches") && about("verifyReleaseCmd") && about("semantic-release-other") && notes.len() == 3, "{notes:?}");
+        assert!(about("branches") && about("verifyReleaseCmd") && about("semantic-release-other") && notes.len() == 5, "{notes:?}");
+        assert!(about("publish npm") && about("pkgRoot"), "{notes:?}");
     }
 }

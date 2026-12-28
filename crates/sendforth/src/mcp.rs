@@ -1,7 +1,7 @@
 //! The operations as tools for an agent, over the Model Context Protocol on standard input and output.
 
 use crate::digest;
-use crate::operation::{ALL, Context, Definition, Effect, Outcome, find};
+use crate::operation::{ALL, Context, Definition, Effect, Outcome, call_schema, find};
 use anyhow::{Context as _, Result, ensure};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -9,13 +9,10 @@ use rmcp::model::{
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt as _};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// What every tool takes besides its operation's own input.
-const COMMON: [&str; 3] = ["directory", "config", "dry_run"];
 
 /// The operations as an MCP server.
 #[derive(Clone, Debug, Default)]
@@ -33,22 +30,9 @@ fn fingerprint(plan: &Value) -> Result<String> {
 /// The tool for an operation.
 #[must_use]
 pub fn tool(operation: &Definition) -> Tool {
-    let object = |schema: schemars::Schema| {
-        let mut schema = schema.to_value().as_object().cloned().unwrap_or_default();
-        // The protocol wants the word at the top, where a schema that only refers to another one has none.
-        schema.entry("type").or_insert_with(|| "object".into());
-        Arc::new(schema)
-    };
-    let mut input = Arc::unwrap_or_clone(object((operation.input_schema)()));
-    let properties = input.entry("properties").or_insert_with(|| json!({}));
-    let common = [
-        json!({"type": "string", "description": "A directory in the repository. The server's own when left out."}),
-        json!({"type": "string", "description": "The configuration file to use instead of the one that the search finds."}),
-        json!({"type": "boolean", "description": "Whether to say what would be done and change nothing."}),
-    ];
-    if let Some(properties) = properties.as_object_mut() {
-        properties.extend(COMMON.map(str::to_owned).into_iter().zip(common));
-    }
+    let mut output = (operation.output_schema)().to_value().as_object().cloned().unwrap_or_default();
+    // The protocol wants the word at the top, where a schema that only refers to another one has none.
+    output.entry("type").or_insert_with(|| "object".into());
     let annotations = ToolAnnotations::new()
         .read_only(operation.effect == Effect::Read)
         .destructive(false)
@@ -58,8 +42,8 @@ pub fn tool(operation: &Definition) -> Tool {
     if operation.effect == Effect::Remote {
         about.push_str(". Takes the file of a plan that the `plan` tool returned in this session, and refuses any other");
     }
-    Tool::new(operation.name, about, Arc::new(input))
-        .with_raw_output_schema(object((operation.output_schema)()))
+    Tool::new(operation.name, about, Arc::new(call_schema(operation)))
+        .with_raw_output_schema(Arc::new(output))
         .with_annotations(annotations)
 }
 
@@ -77,17 +61,7 @@ impl Server {
     /// Fails when the operation does, or when it would release something that the caller has not been shown.
     pub fn call(&self, name: &str, mut input: Map<String, Value>) -> Result<Outcome> {
         let operation = find(name).with_context(|| format!("there is no tool `{name}`"))?;
-        let mut context = self.context.clone();
-        let [directory, config, dry_run] = COMMON.map(|name| input.remove(name).filter(|value| !value.is_null()));
-        if let Some(directory) = directory {
-            context.directory = Some(directory.as_str().context("`directory` is not text")?.into());
-        }
-        if let Some(config) = config {
-            context.source = crate::configuration::Source::File(config.as_str().context("`config` is not text")?.into());
-        }
-        if let Some(dry_run) = dry_run {
-            context.dry_run = dry_run.as_bool().context("`dry_run` is neither true nor false")?;
-        }
+        let context = self.context.clone().take(&mut input)?;
         if operation.effect == Effect::Remote && !context.dry_run {
             let path = input.get("plan").and_then(Value::as_str).context("`plan` is missing")?;
             let text = std::fs::read_to_string(Path::new(path)).with_context(|| format!("{path} cannot be read"))?;
