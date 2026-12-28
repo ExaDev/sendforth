@@ -3,11 +3,12 @@
 //! Each platform's runner makes the parts that only it can make, with [`library`]. One runner then puts them together, with [`packages`]. The files that people fetch by the release's tag come last, from [`tag`], because they hold the digests of others.
 
 use crate::release::{self, FRAMEWORK, Release, built};
-use crate::{action, go, jvm, model, ruby, swift};
+use crate::{action, go, jvm, model, python, ruby, swift};
 use anyhow::{Context as _, Result, ensure};
 use sendforth_core::build::{RECORD, Record};
 use sendforth_core::plan::Plan;
 use sendforth_core::target::{Arch, Os, Target};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,6 @@ const CRATE: &str = "crates/sendforth";
 const PARTS: &str = "library";
 /// Where the release's files go.
 const FILES: &str = "dist";
-
-/// The oldest version of glibc that the Linux libraries need, which is the one on the runner that builds them.
-const GLIBC: &str = "2_35";
 
 /// Runs a command, and fails when it does.
 fn run(command: &mut Command) -> Result<()> {
@@ -95,7 +93,7 @@ pub fn library(target: &str, tag: &str, output: &Path) -> Result<()> {
     copy(&shared, &output.join(release::library(tag, &target)))?;
     copy(&shared, &parts.join("native").join(&target.triple).join(built(&target)))?;
 
-    wheels(&target, output)?;
+    wheel(&target, output)?;
     java(&target, &shared, &parts.join("java"))?;
 
     // One runner makes the framework for both of a Mac's architectures.
@@ -109,8 +107,8 @@ pub fn library(target: &str, tag: &str, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Makes a wheel for each Python that `SENDFORTH_PYTHONS` names, or for the one on the path.
-fn wheels(target: &Target, output: &Path) -> Result<()> {
+/// Makes the wheel of this platform, for each Python that `SENDFORTH_PYTHONS` names or for the one on the path.
+fn wheel(target: &Target, output: &Path) -> Result<()> {
     let pythons = std::env::var_os("SENDFORTH_PYTHONS");
     let pythons: Vec<PathBuf> = pythons.as_deref().map(std::env::split_paths).into_iter().flatten().collect();
     let mut command = Command::new("boltffi");
@@ -119,18 +117,13 @@ fn wheels(target: &Target, output: &Path) -> Result<()> {
         command.arg("--python").arg(python);
     }
     run(&mut command)?;
-    let made = files(&Path::new(CRATE).join("dist/python/wheelhouse"))?;
-    for wheel in made {
-        copy(&wheel, &output.join(wheel.file_name().context("the wheel has no name")?))?;
+    let mut made = BTreeMap::new();
+    for path in files(&Path::new(CRATE).join("dist/python/wheelhouse"))? {
+        let name = path.file_name().and_then(|name| name.to_str()).context("a wheel has no usable name")?;
+        made.insert(name.to_owned(), std::fs::read(&path)?);
     }
-    if target.os == Os::Linux {
-        // Says which systems have a glibc that is new enough, where the plain name says nothing.
-        let machine = if target.arch == Arch::Arm64 { "aarch64" } else { "x86_64" };
-        let wheels = files(output)?.into_iter().filter(|path| path.extension().is_some_and(|extension| extension == "whl"));
-        let platform = format!("manylinux_{GLIBC}_{machine}");
-        run(Command::new("python3").args(["-m", "wheel", "tags", "--remove", "--platform-tag", &platform]).args(wheels))?;
-    }
-    Ok(())
+    let (name, content) = python::merge(&made, target, &std::fs::read("LICENSE")?)?;
+    write(&output.join(name), content)
 }
 
 /// Where the Java bindings look for the libraries of a platform in the jar.
