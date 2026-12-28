@@ -184,7 +184,12 @@ fn the_c_function_gives_what_the_command_line_does() {
         let output =
             Command::new(env!("CARGO_BIN_EXE_sendforth")).args([name, "--json", "--directory"]).arg(directory.path()).output().unwrap();
         let answer = call(&operation, &input);
-        assert_eq!(answer["value"], serde_json::from_slice::<Value>(&output.stdout).unwrap(), "{name}");
+        let mut expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+        // The clock may have moved on between the two plans.
+        if let Some(time) = expected.get_mut("time") {
+            *time = answer["value"]["time"].clone();
+        }
+        assert_eq!(answer["value"], expected, "{name}");
         assert_eq!(answer["passed"], output.status.success(), "{name}");
     }
     for (operation, input, reason) in [
