@@ -140,6 +140,7 @@ mod tests {
             commits: vec![commit],
             files: std::iter::once(("Cargo.toml".to_owned(), Some("[package]\nname='demo'\nversion='1.0.0'\n".to_owned()))).collect(),
             absent: Vec::new(),
+            branches: Vec::new(),
         };
         let configuration = serde_json::json!({
             "user_facing": {"enabled": false},

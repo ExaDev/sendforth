@@ -19,8 +19,12 @@ pub struct Published {
     pub id: u64,
     /// Whether only the repository's maintainers can see it.
     pub draft: bool,
+    /// Whether the forge says that it is not for everyone.
+    pub prerelease: bool,
     /// Its page.
     pub url: String,
+    /// Its title.
+    pub title: String,
     /// The notes it shows.
     pub body: String,
     /// The files attached to it.
@@ -49,7 +53,7 @@ pub struct Content {
     pub title: String,
     /// The notes.
     pub body: String,
-    /// Whether it is a prerelease.
+    /// Whether the forge should say that it is not for everyone.
     pub prerelease: bool,
     /// Whether the forge should call it the latest one.
     pub latest: bool,

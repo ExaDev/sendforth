@@ -79,6 +79,23 @@ sendforth finds the packages of a repository from their manifests: Cargo, npm, P
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
+### Branches
+
+Any branch can release until `branches` names the ones that may, in the order in which a change reaches people:
+
+```toml
+branches = ["[0-9]*.x", "main", "next", { name = "beta", prerelease = "beta" }]
+```
+
+| Branch | Releases |
+|---|---|
+| `main`, the first release branch | Versions for everyone, below any that `next` has released |
+| `next` | Versions for its own channel, which is the npm dist-tag `next` and a release marked as a prerelease on GitHub |
+| `beta` | `1.3.0-beta.1` and so on, for the channel `beta` |
+| `1.x` or `1.2.x` | Only versions in that range, for the npm dist-tag `release-1.x` |
+
+A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, and `finalise` changes the release. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on.
+
 ### Updates
 
 `sendforth update` takes new versions of the actions, crates, npm packages, Python distributions, Go modules and Claude Code plugins that a repository depends on, and opens a pull request for each update or group of them. It does nothing until the configuration names a kind:

@@ -98,7 +98,7 @@ fn a_commit_and_its_revert_cancel_out() {
 #[test]
 fn a_version_tagged_outside_this_history_is_refused() {
     let mut repository = script().tag(&["v1.0.0"]).touch("fix: a", "run.sh").repository();
-    repository.tags.push(sendforth_core::history::Tag { name: "v1.0.1".to_owned(), commit: "f".repeat(40), planned: None });
+    repository.tags.push(sendforth_core::history::Tag { name: "v1.0.1".to_owned(), commit: "f".repeat(40), planned: None, channel: None });
     assert!(matches!(sendforth_core::plan::plan(&repository, &crate::support::configuration("")), Err(PlanError::TagExists { .. })));
 }
 
@@ -154,10 +154,11 @@ fn a_release_that_was_only_tagged_can_be_planned_again() {
     let fixture = script().tag(&["v1.0.0"]).touch("feat: a", "run.sh");
     let plan = fixture.plan("");
     let mut repository = fixture.tag(&["v1.1.0"]).repository();
-    assert_eq!(repository.before_release(), None, "a person's tag is no unfinished release");
+    assert_eq!(repository.before_release("latest"), None, "a person's tag is no unfinished release");
     repository.tags[1].planned = Some(repository.head.clone());
-    let again = sendforth_core::plan::plan(&repository.before_release().unwrap(), &crate::support::configuration("")).unwrap();
+    let again = sendforth_core::plan::plan(&repository.before_release("latest").unwrap(), &crate::support::configuration("")).unwrap();
     assert_eq!(again, plan);
+    assert_eq!(repository.before_release("next"), None, "another channel's release is finished on its own branch");
 }
 
 #[test]

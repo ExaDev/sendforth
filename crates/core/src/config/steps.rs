@@ -61,10 +61,10 @@ pub struct CommitBack {
     /// The subject, `chore(release): {releases} [skip ci]` when left out, or in the `pull-request` mode the same without the marker, which would stop the checks and the run that tags the merged release. `{releases}` lists what the commit releases, as `name version`, or the version alone when the repository releases one thing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<Pattern>,
-    /// The branch that releases are made from. The one checked out when left out.
+    /// The branch that releases are made from, where it is one and `branches` names none. The one checked out when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// The branch of the pull request in the `pull-request` mode.
+    /// The branch of the pull request in the `pull-request` mode. For a release branch other than the first, the branch's own name follows after a hyphen.
     pub pull_request_branch: String,
     /// The labels of that pull request.
     #[serde(skip_serializing_if = "Vec::is_empty")]

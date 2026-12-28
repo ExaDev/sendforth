@@ -9,6 +9,7 @@ boltffi::scaffolding!();
 pub mod bindings;
 pub mod build;
 pub mod changelog;
+pub mod channel;
 pub mod commit;
 pub mod config;
 pub mod document;

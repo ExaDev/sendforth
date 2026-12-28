@@ -26,6 +26,9 @@ pub struct Tag {
     /// The commit that the release was planned at, where sendforth made the tag. It differs from the other one when a release commit is in between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned: Option<String>,
+    /// The channel that the release was made for, where sendforth made the tag on a branch that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 /// The last release of one package.
@@ -56,7 +59,7 @@ pub struct History<'a> {
 }
 
 impl<'a> History<'a> {
-    /// Reads `graph`, which must hold every commit reachable from `head`, newest first.
+    /// Reads `graph`, which must hold every commit reachable from `head`, newest first, and may hold others.
     #[must_use]
     pub fn new(head: &'a str, graph: &'a [Node], tags: &'a [Tag]) -> Self {
         let mut history = Self {
@@ -149,7 +152,7 @@ mod tests {
     }
 
     fn tag(name: &str, commit: &str) -> Tag {
-        Tag { name: name.to_owned(), commit: commit.to_owned(), planned: None }
+        Tag { name: name.to_owned(), commit: commit.to_owned(), planned: None, channel: None }
     }
 
     fn format(text: &str) -> TagFormat {

@@ -9,6 +9,7 @@
 )]
 
 mod building;
+mod channels;
 mod github;
 mod publishing;
 mod registries;
@@ -537,9 +538,12 @@ fn the_plan_sets_the_outputs_of_a_workflow_step() {
         std::fs::read_to_string(&file).unwrap()
     };
     let matrix = json!({"include": [{"build": "demo", "target": target, "runner": "own"}]});
-    assert_eq!(outputs(&demo.path()), format!("release=true\nbuild=true\npublish=false\nmatrix={matrix}\ntag=v1.3.0\nversion=1.3.0\n"));
+    assert_eq!(
+        outputs(&demo.path()),
+        format!("release=true\nbuild=true\npublish=false\npromote=false\nmatrix={matrix}\ntag=v1.3.0\nversion=1.3.0\n")
+    );
     demo.git(&["tag", "v1.3.0"]);
-    assert_eq!(outputs(&demo.path()), "release=false\nbuild=false\npublish=false\nmatrix={\"include\":[]}\n");
+    assert_eq!(outputs(&demo.path()), "release=false\nbuild=false\npublish=false\npromote=false\nmatrix={\"include\":[]}\n");
 }
 
 #[test]

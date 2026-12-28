@@ -12,11 +12,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod affected;
+mod branches;
 mod build;
 mod publish;
 mod steps;
 mod update;
 pub use affected::*;
+pub use branches::*;
 pub use build::*;
 pub use publish::*;
 pub use steps::*;
@@ -56,6 +58,11 @@ pub struct Config {
     /// Configurations this one builds on. A later one overrides an earlier one, and this file overrides them all. Tables merge key by key; any other value is replaced.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<Preset>,
+    /// The branches that releases are made from. Any branch when left out. On another branch than these there is nothing to release.
+    ///
+    /// Release branches come in the order in which a change reaches people: each may only release versions below the ones that the next has released. A branch with a `prerelease` releases prereleases, and one with a `range` or a name such as `1.x` or `1.2.x` releases further versions of an older line.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<Branch>,
     /// How commits turn into versions.
     pub versioning: Versioning,
     /// How commit messages are read.
