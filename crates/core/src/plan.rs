@@ -1,10 +1,10 @@
 //! The release plan: which packages release, at which versions, and why.
 
 use crate::build::{self, BuildError, Job};
+use crate::channel::{ChannelError, DEFAULT, Place, Standing, Tip, Track, TrackKind};
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
 use crate::config::{CommitMode, Config, FirstRelease, Group, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
-use crate::manifest::Files;
 use crate::packages::{Package, Packages, PackagesError};
 use crate::tag::TagFormat;
 use crate::version::{self, Bump};
@@ -36,6 +36,9 @@ pub struct Repository {
     pub graph: Vec<Node>,
     /// Every tag.
     pub tags: Vec<Tag>,
+    /// The newest commit of each branch that the configuration may name, whose history the graph must hold too. Needed only when it names some.
+    #[serde(default)]
+    pub branches: Vec<Tip>,
     /// The details of at least the commits that [`unreleased`] names.
     pub commits: Vec<Commit>,
     /// The files at the head.
@@ -46,11 +49,11 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// The repository as it was before the releases planned at its head were tagged, or `None` when none were. A plan of it is the plan that made those tags, which finishes them if a step failed after the tags were pushed.
+    /// The repository as it was before the releases planned at its head for this channel were tagged, or `None` when none were. A plan of it is the plan that made those tags, which finishes them if a step failed after the tags were pushed.
     #[must_use]
-    pub fn before_release(&self) -> Option<Self> {
+    pub fn before_release(&self, channel: &str) -> Option<Self> {
         let mut before = self.clone();
-        before.tags.retain(|tag| tag.planned.as_ref() != Some(&self.head));
+        before.tags.retain(|tag| tag.planned.as_ref() != Some(&self.head) || tag.channel.as_deref().unwrap_or(DEFAULT) != channel);
         (before.tags.len() < self.tags.len()).then_some(before)
     }
 }
@@ -67,6 +70,9 @@ pub struct Plan {
     pub url: Option<String>,
     /// The branch being released.
     pub branch: Option<String>,
+    /// What that branch releases, and for whom. Absent when the configuration names no branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
     /// The commit being released. Every later step refuses to run if the branch has moved from it.
     pub head: String,
     /// When the plan was made, in seconds since the Unix epoch.
@@ -79,6 +85,9 @@ pub struct Plan {
     /// Versions that were tagged before and never reached their registry, each after those it depends on. They are published from their tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpublished: Vec<Unpublished>,
+    /// Versions that were released for another channel and that a merge has brought to this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promotions: Vec<Release>,
     /// The packages that do not release.
     pub unchanged: Vec<Unchanged>,
     /// What to compile, one entry for each CI job.
@@ -126,6 +135,24 @@ impl Plan {
         let unchanged =
             self.unchanged.iter().filter_map(|unchanged| Some(Release::before(unchanged.package.clone(), unchanged.last.clone()?)));
         self.unpublished.iter().map(|entry| entry.release.clone()).chain(unchanged).collect()
+    }
+
+    /// Says that the releases are only proposed. What a merge has brought waits too, for the run after the proposal's own merge.
+    pub fn propose(&mut self) {
+        self.proposed = true;
+        self.promotions.clear();
+    }
+
+    /// The plan with the versions that a merge has brought to this branch as its releases, except where the package has a newer one now.
+    #[must_use]
+    pub fn brought(&self) -> Self {
+        let mut plan = self.clone();
+        plan.releases = std::mem::take(&mut plan.promotions);
+        plan.releases.retain(|brought| !self.releases.iter().any(|release| release.package.id == brought.package.id));
+        plan.unchanged.retain(|unchanged| !plan.releases.iter().any(|release| release.package.id == unchanged.package.id));
+        plan.unchanged
+            .extend(self.releases.iter().map(|release| Unchanged { package: release.package.clone(), last: release.previous.clone() }));
+        plan
     }
 
     /// The plan that releases again what was tagged at `commit` and never published, from that commit.
@@ -257,6 +284,9 @@ pub enum PlanError {
     /// The channel of a prerelease is not usable.
     #[error(transparent)]
     Channel(#[from] semver::Error),
+    /// The branches are not usable, or the next version does not belong on this one.
+    #[error(transparent)]
+    Branch(#[from] ChannelError),
     /// The next version already has a tag that is not part of this history.
     #[error("`{package}` would be released as {tag}, but that tag already exists at {commit}, which is not in the history of {head}")]
     TagExists {
@@ -271,24 +301,18 @@ pub enum PlanError {
     },
 }
 
-/// The ids of the commits whose details a plan needs, newest first.
+/// The ids of the commits whose details a plan of `repository` needs, newest first. The details that it holds already are not looked at.
 ///
 /// # Errors
 ///
-/// Fails when the packages cannot be determined.
-pub fn unreleased(
-    config: &Config,
-    repository: &str,
-    head: &str,
-    graph: &[Node],
-    tags: &[Tag],
-    files: &Files,
-) -> Result<Vec<String>, PlanError> {
-    let packages = Packages::find(config, repository, files)?;
-    let history = History::new(head, graph, tags);
+/// Fails when the packages or the branches cannot be determined.
+pub fn unreleased(repository: &Repository, config: &Config) -> Result<Vec<String>, PlanError> {
+    let packages = Packages::find(config, &repository.name, &repository.files)?;
+    let history = History::new(&repository.head, &repository.graph, &repository.tags);
+    let standing = Standing::find(config, repository)?;
     let mut needed: HashSet<&str> = HashSet::new();
     let ranges: BTreeSet<Option<String>> =
-        packages.ordered.iter().map(|package| history.base(&package.tag_name, &package.tag).map(|release| release.commit)).collect();
+        packages.ordered.iter().map(|package| standing.base(&history, package).map(|release| release.commit)).collect();
     for range in &ranges {
         needed.extend(history.since(range.as_deref()));
     }
@@ -302,6 +326,10 @@ struct State<'a> {
     bump: Option<Bump>,
     causes: BTreeSet<Cause>,
     commits: Vec<Entry>,
+    /// Every version of the package that has a tag, on any branch.
+    tagged: Vec<Version>,
+    /// The highest prerelease that the branch holds.
+    leading: Option<Version>,
 }
 
 impl State<'_> {
@@ -313,20 +341,40 @@ impl State<'_> {
     }
 }
 
-/// The last release of every package, by id.
+/// Every package, with the release that its next one counts on from.
+///
+/// # Errors
+///
+/// Fails when the packages or the branches cannot be determined.
+pub fn last_releases(repository: &Repository, config: &Config) -> Result<Vec<(Package, Option<Released>)>, PlanError> {
+    let packages = Packages::find(config, &repository.name, &repository.files)?;
+    let history = History::new(&repository.head, &repository.graph, &repository.tags);
+    let standing = Standing::find(config, repository)?;
+    Ok(packages
+        .ordered
+        .into_iter()
+        .map(|package| {
+            let last = standing.base(&history, &package);
+            (package, last)
+        })
+        .collect())
+}
+
+/// Every package, with the version whose tag is on the head itself.
 ///
 /// # Errors
 ///
 /// Fails when the packages cannot be determined.
-pub fn last_releases(repository: &Repository, config: &Config) -> Result<Vec<(Package, Option<Released>)>, PlanError> {
+pub fn tagged_at_head(repository: &Repository, config: &Config) -> Result<Vec<(Package, Option<Version>)>, PlanError> {
     let packages = Packages::find(config, &repository.name, &repository.files)?;
     let history = History::new(&repository.head, &repository.graph, &repository.tags);
     Ok(packages
         .ordered
         .into_iter()
         .map(|package| {
-            let last = history.last_release(&package.tag_name, &package.tag, true);
-            (package, last)
+            let here = history.releases(&package.tag_name, &package.tag).filter(|release| release.commit == repository.head);
+            let version = here.map(|release| release.version).max();
+            (package, version)
         })
         .collect())
 }
@@ -341,15 +389,22 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let history = History::new(&repository.head, &repository.graph, &repository.tags);
     let commits = Commits::new(&repository.commits);
     let parser = Parser::new(&config.commits)?;
+    let standing = Standing::find(config, repository)?;
+    let place = standing.place();
+    let listed = !matches!(standing, Standing::Unlisted);
 
     let mut states: BTreeMap<&str, State<'_>> = BTreeMap::new();
     for package in &packages.ordered {
-        let last = history.base(&package.tag_name, &package.tag);
+        let last = standing.base(&history, package);
         let range = history.since(last.as_ref().map(|release| release.commit.as_str()));
         let range = range.into_iter().map(|id| commits.get(id)).collect::<Result<Vec<_>, _>>()?;
         let (bump, entries) = analyse(&packages, package, config, &parser, &without_reverted(range));
+        let bump = bump.filter(|_| listed);
         let causes = bump.map(|bump| Cause::Commits { bump }).into_iter().collect();
-        states.insert(&package.id, State { package, last, bump, causes, commits: entries });
+        let tagged = repository.tags.iter().filter_map(|tag| package.tag.parse(&package.tag_name, &tag.name)).collect();
+        let held = history.releases(&package.tag_name, &package.tag).map(|release| release.version);
+        let leading = held.filter(|version| !version.pre.is_empty()).max();
+        states.insert(&package.id, State { package, last, bump, causes, commits: entries, tagged, leading });
     }
     spread(&packages, &mut states);
     check_unclaimed(config, &history, &states)?;
@@ -363,17 +418,19 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             "`commit.message` holds `{marker}`, so the checks of the release's pull request do not run, nor the run that tags it once it has merged"
         ));
     }
-    let versions = versions(config, &packages.groups, &states, &mut warnings)?;
+    let versions = versions(config, place, &packages.groups, &states, &mut warnings)?;
     let mut plan = Plan {
         format: FORMAT,
         repository: repository.name.clone(),
         url: repository.url.clone(),
         branch: repository.branch.clone(),
+        track: place.map(|place| place.track.clone()),
         head: repository.head.clone(),
         time: repository.time,
         releases: Vec::new(),
         proposed: false,
         unpublished: Vec::new(),
+        promotions: Vec::new(),
         unchanged: Vec::new(),
         jobs: Vec::new(),
         warnings,
@@ -382,15 +439,24 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     };
     for package in &packages.ordered {
         let Some(state) = states.remove(package.id.as_str()) else { continue };
+        let promoted = place.and_then(|place| {
+            // On a maintenance branch the next version takes the channel over by itself.
+            let superseded = place.track.kind == TrackKind::Maintenance && versions.contains_key(package.id.as_str());
+            place.promoted(package, &history, &repository.tags).filter(|_| !superseded)
+        });
+        plan.promotions.extend(promoted.map(|released| Release::before(package.clone(), released)));
         let Some(version) = versions.get(package.id.as_str()) else {
             match state.last {
-                Some(last) if repository.absent.contains(&package.id) => {
+                Some(last) if listed && repository.absent.contains(&package.id) => {
                     plan.unpublished.push(Unpublished { commit: last.commit.clone(), release: Release::before(package.clone(), last) })
                 }
                 last => plan.unchanged.push(Unchanged { package: package.clone(), last }),
             }
             continue;
         };
+        if let Some(place) = place {
+            place.check(package, state.last.as_ref(), version, &history, &repository.tags)?;
+        }
         let tag = package.tag.render(&package.tag_name, version);
         if let Some(existing) = repository.tags.iter().find(|existing| existing.name == tag) {
             return Err(PlanError::TagExists {
@@ -555,6 +621,7 @@ fn spread(packages: &Packages, states: &mut BTreeMap<&str, State<'_>>) {
 /// The next version of each releasing package, by id.
 fn versions<'a>(
     config: &Config,
+    place: Option<&Place<'_>>,
     groups: &BTreeMap<String, Group>,
     states: &BTreeMap<&'a str, State<'_>>,
     warnings: &mut Vec<String>,
@@ -573,10 +640,13 @@ fn versions<'a>(
         let last = counted.iter().filter_map(|state| state.last.as_ref()).map(|release| &release.version);
         let different: BTreeSet<&Version> = last.clone().collect();
         let version = match last.max() {
-            Some(highest) => following(config, highest, bump, counted.iter().filter_map(|state| state.package.version.as_ref()).max())?,
+            Some(highest) => {
+                let declared = counted.iter().filter_map(|state| state.package.version.as_ref()).max();
+                following(config, place, highest, bump, declared, counted.iter().flat_map(|state| &state.tagged))?
+            }
             None => counted
                 .iter()
-                .map(|state| first(config, state))
+                .map(|state| first(config, place, state))
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .max()
@@ -609,17 +679,30 @@ fn versions<'a>(
         let Some(bump) = state.bump else { continue };
         let version = match (state.package.group.as_deref().and_then(|group| shared.get(group)), &state.last) {
             (Some(version), _) => version.clone(),
-            (None, Some(last)) => following(config, &last.version, bump, state.package.version.as_ref())?,
-            (None, None) => first(config, state)?,
+            (None, Some(last)) => following(config, place, &last.version, bump, state.package.version.as_ref(), &state.tagged)?,
+            (None, None) => first(config, place, state)?,
         };
         next.insert(*id, version);
     }
     Ok(next)
 }
 
-/// The version after `last`. A package that has only had prereleases stays on its channel for as long as its manifest, which declares `declared`, does.
-fn following(config: &Config, last: &Version, bump: Bump, declared: Option<&Version>) -> Result<Version, PlanError> {
+/// The version after `last`, where `tagged` are the versions that exist. Where no branch has a channel, a package that has only had prereleases stays on its channel for as long as its manifest, which declares `declared`, does.
+fn following<'a>(
+    config: &Config,
+    place: Option<&Place<'_>>,
+    last: &Version,
+    bump: Bump,
+    declared: Option<&Version>,
+    tagged: impl IntoIterator<Item = &'a Version>,
+) -> Result<Version, PlanError> {
     let next = version::apply(last, bump, &config.versioning.initial_development);
+    if let Some(place) = place {
+        return Ok(match &place.track.prerelease {
+            Some(channel) => version::prerelease(&next, channel, tagged)?,
+            None => next,
+        });
+    }
     match declared.filter(|_| !last.pre.is_empty()) {
         Some(declared) if declared > last => Ok(declared.clone()),
         Some(declared) if !declared.pre.is_empty() => {
@@ -630,8 +713,18 @@ fn following(config: &Config, last: &Version, bump: Bump, declared: Option<&Vers
     }
 }
 
-/// The version of a package that has never been released.
-fn first(config: &Config, state: &State<'_>) -> Result<Version, PlanError> {
+/// The version of a package that has never been released, or that has had prereleases only and leaves them behind on this branch.
+fn first(config: &Config, place: Option<&Place<'_>>, state: &State<'_>) -> Result<Version, PlanError> {
+    let Some(place) = place else { return initial(config, state) };
+    let version = version::finished(&state.leading.clone().map_or_else(|| initial(config, state), Ok)?);
+    Ok(match &place.track.prerelease {
+        Some(channel) => version::prerelease(&version, channel, &state.tagged)?,
+        None => version,
+    })
+}
+
+/// The version that the configuration gives a package to start with.
+fn initial(config: &Config, state: &State<'_>) -> Result<Version, PlanError> {
     let unset = Version::new(0, 0, 0);
     match &config.versioning.first_release {
         FirstRelease::Version(version) => Ok(version.clone()),

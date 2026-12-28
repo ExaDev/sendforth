@@ -9,7 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use reqwest::{Method, Url};
-use semver::Version;
+use semver::{Version, VersionReq};
+use sendforth_core::channel::Track;
 use sendforth_core::config::{Access, NpmRegistry};
 use sendforth_core::plan::{Plan, Release};
 use serde::Deserialize;
@@ -62,6 +63,19 @@ impl Npm {
         }
     }
 
+    /// What the registry says about a package to everyone, or else to the holder of the stored token.
+    fn visible(&self, name: &str) -> Result<Option<Known>> {
+        let known = self.known(name, None)?;
+        if known.is_none()
+            && Self::may_hide(name, self.access)
+            && let Some(token) = token(TOKENS)
+            && self.check().is_ok()
+        {
+            return self.known(name, Some(&token));
+        }
+        Ok(known)
+    }
+
     /// Whether a package that the registry does not show may be there all the same. Only one in a scope can be private.
     fn may_hide(name: &str, access: Option<Access>) -> bool {
         name.starts_with('@') && access != Some(Access::Public)
@@ -98,15 +112,7 @@ impl Registry for Npm {
     }
 
     fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
-        let mut known = self.known(wanted.name, None)?;
-        if known.is_none()
-            && Self::may_hide(wanted.name, self.access)
-            && let Some(token) = token(TOKENS)
-            && self.check().is_ok()
-        {
-            known = self.known(wanted.name, Some(&token))?;
-        }
-        Ok(match known {
+        Ok(match self.visible(wanted.name)? {
             None if Self::may_hide(wanted.name, self.access) => Presence::Hidden,
             None => Presence::Nothing,
             Some(known) if known.versions.contains_key(&wanted.version.to_string()) => Presence::Version,
@@ -142,6 +148,7 @@ impl Registry for Npm {
             (None, Some("restricted")) => Some(Access::Restricted),
             (None, Some(other)) => bail!("the `publishConfig.access` of {name} is `{other}`, which is neither `public` nor `restricted`"),
         };
+        let channel = plan.track.as_ref().filter(|track| !track.is_default()).map(|track| dist_tag(&track.channel));
         // A dry run asks for no credential, so it cannot tell whether a private package has the version.
         let credential = if report.dry_run { None } else { Some(self.credential(name)?) };
         if known.is_none()
@@ -155,13 +162,13 @@ impl Registry for Npm {
             }
             // A trusted publisher is set up on a package that exists, so this answer only means that its credential cannot read.
             ensure!(
-                known.is_some() || configured("tag").is_some() || token(TOKENS).is_some(),
+                known.is_some() || channel.is_some() || configured("tag").is_some() || token(TOKENS).is_some(),
                 "{} does not say which version of {name} is the latest, so nothing decides whether this one is; set `publishConfig.tag`, or give an NPM_TOKEN that may read the package",
                 self.host
             );
         }
         let known = known.unwrap_or_default();
-        let tag = configured("tag").unwrap_or_else(|| tag(&release.version, &known.tags));
+        let tag = channel.or_else(|| configured("tag")).unwrap_or_else(|| tag(&release.version, &known.tags));
         let sha512 = Sha512::digest(&tarball);
         manifest.extend([
             ("_id".to_owned(), format!("{name}@{version}").into()),
@@ -219,6 +226,37 @@ impl Registry for Npm {
         })?;
         Ok(())
     }
+
+    fn promote(&self, release: &Release, track: &Track, report: &mut Report) -> Result<()> {
+        let (name, version, tag) = (&release.package.published_name, release.version.to_string(), dist_tag(&track.channel));
+        let known = self.visible(name)?;
+        if known.is_none() && Self::may_hide(name, self.access) {
+            report.notes.push(format!(
+                "{} does not show {name}, so its tag {tag} stays as it is; an NPM_TOKEN that may read it moves the tag",
+                self.host
+            ));
+        }
+        // A version that never arrived is published for this channel in the first place.
+        let Some(known) = known.filter(|known| known.versions.contains_key(&version)) else { return Ok(()) };
+        let action = format!("move the tag {tag} of {name} to {version} on {}", self.host);
+        let current = known.tags.get(&tag).and_then(Value::as_str).and_then(|current| Version::parse(current).ok());
+        if current.is_some_and(|current| current >= release.version) {
+            report.already(action);
+            return Ok(());
+        }
+        report.act(action, || {
+            let http = Http::new(Some(format!("Bearer {}", self.credential(name)?)))?;
+            let address = format!("{}/-/package/{}/dist-tags/{}", self.address, escaped(name), escaped(&tag));
+            http.tell(&Method::PUT, &address, Some(&json!(version)))
+                .context("a trusted publisher may do this only when its setting `Allow npm dist-tag` is on")
+        })?;
+        Ok(())
+    }
+}
+
+/// The dist-tag of a channel. A tag cannot look like a range of versions, so one that does gets a word in front.
+fn dist_tag(channel: &str) -> String {
+    if VersionReq::parse(channel).is_ok() { format!("release-{channel}") } else { channel.to_owned() }
 }
 
 /// The name of one version of an npm package, as attestations write it.
@@ -351,6 +389,13 @@ mod tests {
         assert_eq!(tag("1.9.1", &tags("2.0.0")), "release-1.9.x");
         assert_eq!(tag("1.0.0", &tags("2.0.0-rc.1")), "latest");
         assert_eq!((tag("2.0.0-rc.1", &Map::new()), tag("2.0.0-1", &Map::new())), ("rc".to_owned(), "next".to_owned()));
+    }
+
+    #[test]
+    fn a_channel_that_looks_like_a_range_gets_a_word_in_front() {
+        for (channel, tag) in [("next", "next"), ("latest", "latest"), ("1.x", "release-1.x"), ("1.2.x", "release-1.2.x")] {
+            assert_eq!(dist_tag(channel), tag);
+        }
     }
 
     #[test]

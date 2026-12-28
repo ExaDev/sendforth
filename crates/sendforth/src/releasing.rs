@@ -1,15 +1,17 @@
 //! The operations that write a plan's versions, commit them, tag them and make the forge's releases.
 
 use crate::forge::{Content, Proposal};
-use crate::git::Git;
+use crate::git::{self, Git};
 use crate::operation::{Context, Effect, Operation};
 use crate::steps::{Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
+use sendforth_core::channel::{Track, TrackKind};
 use sendforth_core::config::{Checksums, CommitMode, CommitPer, Ecosystem, MovingTag};
 use sendforth_core::manifest::Files;
+use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
 use sendforth_core::unit::Unit;
 use sendforth_core::{changelog, filter, manifest, notes, rewrite, tap};
@@ -230,10 +232,17 @@ impl Operation for MakeRelease {
     }
 }
 
-/// Whether `unit` is what people should find first: the last one in the plan, which nothing else in it depends on, unless its package has a newer version.
+/// Whether `unit` is what people should find first: the last one in the plan, which nothing else in it depends on, unless it is for another channel or its package has a newer version.
 pub(crate) fn is_latest(git: &Git, plan: &Plan, unit: &Unit<'_>) -> Result<bool> {
-    Ok(plan.units().last().is_some_and(|last| last.tag == unit.tag)
-        && newest_released(git, unit)?.is_none_or(|newest| newest <= *unit.version))
+    let package = unit.releases.first().map(|release| &release.package).context("a release has no package")?;
+    Ok(plan.track.as_ref().is_none_or(Track::is_default)
+        && plan.units().last().is_some_and(|last| last.tag == unit.tag)
+        && is_newest(git, plan, package, unit.version)?)
+}
+
+/// Whether the forge should say that a version from this plan's branch is not for everyone.
+pub(crate) fn is_for_some(plan: &Plan, version: &Version) -> bool {
+    !version.pre.is_empty() || plan.track.as_ref().is_some_and(|track| track.kind != TrackKind::Maintenance && !track.is_default())
 }
 
 /// What the forge's release of `unit` says.
@@ -244,7 +253,7 @@ pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Cont
         tag: unit.tag.to_owned(),
         title,
         body: notes::document(plan, unit).to_string(),
-        prerelease: !unit.version.pre.is_empty(),
+        prerelease: is_for_some(plan, unit.version),
         latest,
     })
 }
@@ -347,12 +356,14 @@ fn tag(session: &mut Session) -> Result<bool> {
     }
 
     let names = tags.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let mut trailers = vec![(git::PLANNED, plan.head.as_str())];
+    trailers.extend(plan.track.iter().filter(|track| !track.is_default()).map(|track| (git::CHANNEL, track.channel.as_str())));
     session.report.act(format!("push the tags {names}"), || {
         // The branch is in the push even when it does not move, so that one which has moved meanwhile stops the tags too.
         let tip = if settings.mode == CommitMode::Detached { tip } else { &parent };
         let mut updates = vec![format!("{tip}:{branch_reference}")];
         for (tag, commit) in &commits {
-            git.tag(tag, commit, Some(&plan.head), &author)?;
+            git.tag(tag, commit, &trailers, &author)?;
             updates.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
         }
         git.push("origin", &updates)
@@ -367,12 +378,17 @@ fn holds_versions(plan: &Plan) -> bool {
         || plan.config.packages.values().any(|settings| !settings.version_files.is_empty())
 }
 
-/// The newest version of the unit's package among the remote's tags, prereleases left out.
-pub(crate) fn newest_released(git: &Git, unit: &Unit<'_>) -> Result<Option<Version>> {
-    let package = unit.releases.first().map(|release| &release.package).context("a release has no package")?;
+/// Whether no tag of the remote is a higher version of the package, prereleases left out. Where branches have channels, a version counts only once it is on this plan's branch.
+pub(crate) fn is_newest(git: &Git, plan: &Plan, package: &Package, version: &Version) -> Result<bool> {
     let tags = git.text(["ls-remote", "--tags", "--refs", "origin"])?;
-    let versions = tags.lines().filter_map(|line| package.tag.parse(&package.tag_name, line.split_once("\trefs/tags/")?.1));
-    Ok(versions.filter(|version| version.pre.is_empty()).max())
+    let tags = tags.lines().filter_map(|line| Some(line.split_once("\trefs/tags/")?.1));
+    let parsed = |tag: &&str| package.tag.parse(&package.tag_name, tag);
+    let newer: Vec<&str> = tags.filter(|tag| parsed(tag).is_some_and(|other| other.pre.is_empty() && other > *version)).collect();
+    let (Some(_), Some(branch), [_, ..]) = (&plan.track, &plan.branch, newer.as_slice()) else { return Ok(newer.is_empty()) };
+    let commits = newer.iter().map(|tag| git.released_from("origin", tag)).collect::<Result<Vec<_>>>()?;
+    git.run(["fetch", "--quiet", "--no-tags", "origin", &format!("refs/heads/{branch}")], &[])?;
+    let tip = git.commit_of("FETCH_HEAD").with_context(|| format!("the remote has no branch `{branch}`"))?;
+    Ok(!commits.iter().any(|commit| git.run(["merge-base", "--is-ancestor", commit, &tip], &[]).is_ok()))
 }
 
 /// Whether the branch has moved to `tip` only because the tap files of an earlier release were written. They change nothing that this plan releases, and a workflow's own push starts no run that would release the rest.
@@ -411,7 +427,9 @@ fn listed(paths: &BTreeSet<String>) -> String {
 fn propose(session: &mut Session, base: &str, commit: &str, tags: &BTreeSet<String>) -> Result<()> {
     let plan = session.plan.clone();
     let settings = &plan.config.commit;
-    let head = settings.pull_request_branch.clone();
+    // Each release branch has a pull request of its own.
+    let first = plan.track.as_ref().is_none_or(Track::is_default);
+    let head = if first { settings.pull_request_branch.clone() } else { format!("{}-{base}", settings.pull_request_branch) };
     ensure!(head != base, "`commit.pull_request_branch` is the branch releases are made from");
     let git = session.git.clone();
     session.report.act(format!("push the branch {head}"), || {

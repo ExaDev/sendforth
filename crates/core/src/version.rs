@@ -24,7 +24,7 @@ pub enum Bump {
 #[must_use]
 pub fn apply(current: &Version, bump: Bump, initial: &InitialDevelopment) -> Version {
     let bump = if current.major == 0 { initial.effective(bump) } else { bump };
-    let release = Version::new(current.major, current.minor, current.patch);
+    let release = finished(current);
     if !current.pre.is_empty() {
         let carried = match (release.minor, release.patch) {
             (0, 0) => Bump::Major,
@@ -92,6 +92,18 @@ pub fn from_python(text: &str) -> Option<Version> {
     Some(version)
 }
 
+/// The number of a prerelease on `channel`: 2 for `1.0.0-beta.2` on `beta`. `None` for any other version.
+#[must_use]
+pub fn number(version: &Version, channel: &str) -> Option<u64> {
+    version.pre.as_str().strip_prefix(channel)?.strip_prefix('.')?.parse().ok()
+}
+
+/// The version without what makes it a prerelease.
+#[must_use]
+pub const fn finished(version: &Version) -> Version {
+    Version::new(version.major, version.minor, version.patch)
+}
+
 /// The next prerelease of `target` on `channel`, numbered after the highest one in `existing`.
 ///
 /// # Errors
@@ -101,10 +113,10 @@ pub fn prerelease<'a>(target: &Version, channel: &str, existing: impl IntoIterat
     let next = existing
         .into_iter()
         .filter(|version| (version.major, version.minor, version.patch) == (target.major, target.minor, target.patch))
-        .filter_map(|version| version.pre.as_str().strip_prefix(channel)?.strip_prefix('.')?.parse::<u64>().ok())
+        .filter_map(|version| number(version, channel))
         .max()
         .map_or(1, |number| number + 1);
-    let mut version = Version::new(target.major, target.minor, target.patch);
+    let mut version = finished(target);
     version.pre = Prerelease::new(&format!("{channel}.{next}"))?;
     Ok(version)
 }

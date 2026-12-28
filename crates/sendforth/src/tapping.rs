@@ -3,10 +3,11 @@
 use crate::forge::Forge;
 use crate::git::{Author, Git};
 use crate::operation::{Context, Effect, Operation};
-use crate::releasing::{StepInput, newest_released};
+use crate::releasing::{StepInput, is_newest};
 use crate::steps::{Report, Session, StepOutcome};
 use anyhow::{Context as _, Result, bail, ensure};
 use sendforth_core::build::Prepared;
+use sendforth_core::channel::Track;
 use sendforth_core::plan::Plan;
 use sendforth_core::tap::{self, Asset, File};
 use std::collections::BTreeMap;
@@ -40,8 +41,17 @@ pub(crate) fn is_behind(git: &Git, plan: &Plan) -> Result<bool> {
     Ok(session.report.steps.iter().any(|step| step.outcome == StepOutcome::Planned))
 }
 
-/// Writes the files of every tap.
+/// Writes the files of every tap, for what the plan releases and for what a merge has brought to its branch.
 fn write(session: &mut Session) -> Result<()> {
+    write_files(session)?;
+    let brought = session.plan.brought();
+    let own = std::mem::replace(&mut session.plan, brought);
+    let result = write_files(session);
+    session.plan = own;
+    result
+}
+
+fn write_files(session: &mut Session) -> Result<()> {
     let plan = session.plan.clone();
     let taps = &plan.config.taps;
     if plan.releases.is_empty() || plan.proposed || (taps.formula.is_empty() && taps.cask.is_empty() && taps.scoop.is_empty()) {
@@ -53,9 +63,12 @@ fn write(session: &mut Session) -> Result<()> {
     for file in tap::files(&plan, &|tag| assets.get(tag).cloned().unwrap_or_default())? {
         let unit = plan.units().into_iter().find(|unit| unit.releases.iter().any(|release| release.package.id == file.package));
         let unit = unit.with_context(|| format!("{} installs a package that does not release", file.path))?;
-        if !unit.version.pre.is_empty() {
+        let package = unit.releases.first().map(|release| &release.package).context("a release has no package")?;
+        if !plan.track.as_ref().is_none_or(Track::is_default) {
+            session.report.already(format!("leave {} at the newest release for everyone", file.path));
+        } else if !unit.version.pre.is_empty() {
             session.report.already(format!("leave {} at the newest release that is not a prerelease", file.path));
-        } else if newest_released(&session.git, &unit)?.is_some_and(|newest| newest > *unit.version) {
+        } else if !is_newest(&session.git, &plan, package, unit.version)? {
             session.report.already(format!("write {}, which has a newer release than {}", file.path, unit.tag));
         } else {
             repositories.entry(file.repository.clone()).or_default().push(file);

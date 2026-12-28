@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
+use sendforth_core::channel::DEFAULT;
 use sendforth_core::config::{Config, Ecosystem, SCRIPT_EXTENSIONS, file_names};
 use sendforth_core::manifest::{self, Files};
 use sendforth_core::tag::TagFormat;
@@ -135,12 +136,7 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
     if let Some(format) = source["tagFormat"].as_str() {
         set(&mut settings, &["tag"], format.replace("${version}", "{version}").into());
     }
-    match &source["branches"] {
-        Value::Null => {}
-        Value::String(_) => {}
-        Value::Array(branches) if branches.len() < 2 && branches.iter().all(Value::is_string) => {}
-        _ => notes.push("`branches` names several release branches or a prerelease channel; set those up by hand".to_owned()),
-    }
+    branches(&mut settings, &source["branches"], notes);
     let defaults = json!([
         "@semantic-release/commit-analyzer",
         "@semantic-release/release-notes-generator",
@@ -212,6 +208,53 @@ pub fn one_version(settings: &mut Value, repository: &str, files: &Files, tags: 
     let (name, ecosystem) = npm.map_or((repository, Ecosystem::Generic), |manifest| (manifest.name.as_str(), Ecosystem::Npm));
     set(settings, &["packages", name], json!({ "path": ".", "ecosystem": ecosystem, "sources": ["**"] }));
     Ok(())
+}
+
+/// The forms in which semantic-release's documentation writes "every maintenance branch".
+const EVERY_RANGE: [&str; 2] = ["+([0-9])?(.{+([0-9]),x}).x", "+([0-9])?(.+([0-9])).x"];
+
+/// The branches that releases are made from, which are these when the configuration names none.
+fn branches(settings: &mut Value, given: &Value, notes: &mut Vec<String>) {
+    let entries = match given {
+        Value::Null => vec![
+            json!(EVERY_RANGE[0]),
+            json!("master"),
+            json!("main"),
+            json!("next"),
+            json!("next-major"),
+            json!({ "name": "beta", "prerelease": true }),
+            json!({ "name": "alpha", "prerelease": true }),
+        ],
+        Value::Array(entries) => entries.clone(),
+        one => vec![one.clone()],
+    };
+    let mut converted = Vec::new();
+    for entry in entries {
+        let field = |name: &str| entry.get(name).unwrap_or(&Value::Null);
+        let name = entry.as_str().or_else(|| field("name").as_str()).unwrap_or_default();
+        let name = if EVERY_RANGE.contains(&name) { "[0-9]*.x" } else { name };
+        // These start the forms that only a shell's extended globs have.
+        if name.is_empty() || ["+(", "?(", "*(", "@(", "!"].iter().any(|form| name.contains(form)) {
+            notes.push(format!("the branch {entry} is not converted; write it under `branches`"));
+            continue;
+        }
+        let mut fields = Map::from_iter([("name".to_owned(), Value::from(name))]);
+        let mut take = |field: &str, value: Option<&str>| {
+            let Some(value) = value.map(|value| value.replace("${name}", "{name}")) else { return };
+            if value.contains("${") {
+                notes.push(format!("the `{field}` of the branch `{name}` holds more than its name; write it under `branches`"));
+                return;
+            }
+            fields.insert(field.to_owned(), value.into());
+        };
+        let (prerelease, channel) = (field("prerelease"), field("channel"));
+        take("range", field("range").as_str());
+        take("prerelease", if *prerelease == true { Some("{name}") } else { prerelease.as_str() });
+        // `false` and an empty name both stand for the channel of people who ask for none.
+        take("channel", if *channel == false || *channel == "" { Some(DEFAULT) } else { channel.as_str() });
+        converted.push(if fields.len() == 1 { name.into() } else { Value::Object(fields) });
+    }
+    set(settings, &["branches"], converted.into());
 }
 
 fn analyzer(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
@@ -400,6 +443,7 @@ mod tests {
         let config: Config = serde_json::from_value(convert(&source, &mut notes)).unwrap();
         let expected: Config = serde_json::from_value(json!({
             "tag": "x@{version}",
+            "branches": ["main", { "name": "next", "prerelease": "{name}" }],
             "versioning": {
                 "types": { "docs": "patch", "feat": "none" }, "breaking": "minor", "first_release": "1.0.0", "initial_development": { "major": "major" },
                 "rules": [{ "scope": "api", "release": "minor" }, { "type": "fix", "scope": "ci", "release": "none" }]
@@ -415,7 +459,32 @@ mod tests {
         .unwrap();
         assert_eq!(config, expected);
         let about = |text: &str| notes.iter().any(|note| note.contains(text));
-        assert!(about("branches") && about("verifyReleaseCmd") && about("semantic-release-other") && notes.len() == 5, "{notes:?}");
+        assert!(about("verifyReleaseCmd") && about("semantic-release-other") && notes.len() == 4, "{notes:?}");
         assert!(about("publish npm") && about("pkgRoot"), "{notes:?}");
+    }
+
+    #[test]
+    fn semantic_releases_branches_keep_their_ranges_and_channels() {
+        let converted = |given: Value| {
+            let mut notes = Vec::new();
+            let config: Config = serde_json::from_value(convert(&json!({ "branches": given, "plugins": [] }), &mut notes)).unwrap();
+            (config.branches, notes)
+        };
+        let expected = |branches: Value| serde_json::from_value::<Config>(json!({ "branches": branches })).unwrap().branches;
+        let (branches, notes) = converted(json!([
+            "+([0-9])?(.{+([0-9]),x}).x", "main", { "name": "next", "channel": false }, { "name": "old", "range": "1.x", "channel": "" },
+            { "name": "feature/*", "prerelease": "pre-${name}", "channel": "x-${name}" }, { "name": "b", "prerelease": false }
+        ]));
+        let wanted = json!([
+            "[0-9]*.x", "main", { "name": "next", "channel": "latest" }, { "name": "old", "range": "1.x", "channel": "latest" },
+            { "name": "feature/*", "prerelease": "pre-{name}", "channel": "x-{name}" }, "b"
+        ]);
+        assert_eq!((branches, notes), (expected(wanted), Vec::new()));
+        let beta = |name: &str| json!({ "name": name, "prerelease": "{name}" });
+        let defaults = json!(["[0-9]*.x", "master", "main", "next", "next-major", beta("beta"), beta("alpha")]);
+        assert_eq!(converted(Value::Null).0, expected(defaults));
+        assert_eq!(converted(json!("trunk")).0, expected(json!(["trunk"])));
+        let (branches, notes) = converted(json!(["main", "+(a|b)", { "name": "c", "prerelease": "${name.replace(/x/, 'y')}" }]));
+        assert_eq!((branches, notes.len()), (expected(json!(["main", "c"])), 2));
     }
 }

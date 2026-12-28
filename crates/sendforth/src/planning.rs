@@ -5,11 +5,12 @@ use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::releasing::is_proposal;
 use crate::tapping::is_behind;
-use crate::{forge, registry};
+use crate::{forge, promoting, registry};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
+use sendforth_core::channel;
 use sendforth_core::notes;
 use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
 use sendforth_core::unit::Unit;
@@ -40,7 +41,12 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
     let (mut repository, loaded) = context.read("HEAD")?;
     let git = context.git()?;
     let mut notes = Vec::new();
-    if let Some(before) = repository.before_release() {
+    if !channel::is_listed(&repository, &loaded.config)? {
+        let branch =
+            repository.branch.as_ref().map_or_else(|| "this checkout is on none".to_owned(), |name| format!("`{name}` is none of them"));
+        notes.push(format!("releases are made from the branches that `branches` names, and {branch}, so there is nothing to release"));
+    }
+    if let Some(before) = repository.before_release(&channel::channel(&repository, &loaded.config)?) {
         let made = plan::plan(&before, &loaded.config)?;
         let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
         match is_unfinished(&git, &repository, &made) {
@@ -54,11 +60,14 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
     }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
     let mut plan = plan::plan(&repository, &loaded.config)?;
-    plan.proposed = is_proposal(&git, &plan)?;
+    if is_proposal(&git, &plan)? {
+        plan.propose();
+    }
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
     plan.config_file = loaded.file;
+    notes.extend(promoting::outstanding(context, &mut plan)?);
     Ok(Draft { repository, plan, notes })
 }
 
@@ -112,7 +121,7 @@ pub struct PlanInput {
     /// Also write the plan to this file, for the steps that carry it out.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
-    /// Also set the outputs of this GitHub Actions step: `release`, `build` and `publish` say whether there is anything to do, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
+    /// Also set the outputs of this GitHub Actions step: `release`, `build` and `publish` say whether there is anything to do, `promote` whether a merge has brought versions from another channel, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
     #[arg(long)]
     github_output: bool,
 }
@@ -130,7 +139,8 @@ fn write_outputs(plan: &Plan) -> Result<()> {
     let mut outputs = vec![
         ("release", (!plan.releases.is_empty()).to_string()),
         ("build", (!plan.jobs.is_empty()).to_string()),
-        ("publish", plan.pending().any(|release| release.package.published).to_string()),
+        ("publish", plan.pending().chain(&plan.promotions).any(|release| release.package.published).to_string()),
+        ("promote", (!plan.promotions.is_empty()).to_string()),
         ("matrix", serde_json::json!({ "include": plan.jobs }).to_string()),
     ];
     if let [unit] = plan.units().as_slice() {
@@ -197,8 +207,14 @@ impl Display for PlanReport {
             writeln!(formatter, "\n{}  {}  (tag {})", release.package.id, release.version, release.tag)?;
             writeln!(formatter, "  because its registry does not have this version, although it is tagged")?;
         }
+        for release in &plan.promotions {
+            let channel = plan.track.as_ref().map(|track| track.channel.as_str()).unwrap_or_default();
+            writeln!(formatter, "\n{}  {}  (tag {})", release.package.id, release.version, release.tag)?;
+            writeln!(formatter, "  because a merge brought it to the channel {channel}")?;
+        }
         if plan.releases.is_empty() {
-            return writeln!(formatter, "Nothing {}to release.", if plan.unpublished.is_empty() { "" } else { "new " });
+            let new = if plan.unpublished.is_empty() && plan.promotions.is_empty() { "" } else { "new " };
+            return writeln!(formatter, "Nothing {new}to release.");
         }
         if plan.proposed {
             writeln!(formatter, "\nThese are proposed in a pull request, and released once it has merged.")?;
@@ -369,14 +385,10 @@ impl Operation for Identity {
         let plan = plan::plan(&repository, &loaded.config)?;
         select(&plan, input.package.as_deref())?;
         let next = |id: &str| plan.releases.iter().find(|release| release.package.id == id).map(|release| release.version.clone());
-        let packages = plan::last_releases(&repository, &loaded.config)?
+        let packages = plan::tagged_at_head(&repository, &loaded.config)?
             .into_iter()
             .filter(|(package, _)| input.package.as_ref().is_none_or(|wanted| *wanted == package.id || *wanted == package.name))
-            .map(|(package, last)| PackageIdentity {
-                next: next(&package.id),
-                package: package.id,
-                release: last.filter(|last| last.commit == repository.head).map(|last| last.version),
-            })
+            .map(|(package, release)| PackageIdentity { next: next(&package.id), package: package.id, release })
             .collect();
         Ok(BuildIdentity { commit: repository.head, packages })
     }

@@ -3,6 +3,7 @@
 use crate::digest;
 use crate::forge::{Content, Forge, Published};
 use crate::operation::{Context, Effect, Operation};
+use crate::promoting;
 use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags};
 use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -192,7 +193,7 @@ impl Operation for Finalise {
     fn run(input: StepInput, context: &Context) -> Result<Report> {
         Session::open(context, input.plan(), Self::NAME)?.guard(|session| {
             let plan = session.plan.clone();
-            if plan.releases.is_empty() || plan.proposed {
+            if (plan.releases.is_empty() && plan.promotions.is_empty()) || plan.proposed {
                 return Ok(());
             }
             if plan.config.release.enabled {
@@ -207,7 +208,7 @@ impl Operation for Finalise {
                         ready.push((unit, release));
                     }
                 }
-                if ready.iter().any(|(_, release)| release.draft) || session.report.dry_run {
+                if ready.iter().any(|(_, release)| release.draft) || (session.report.dry_run && !plan.releases.is_empty()) {
                     let file = tempfile::NamedTempFile::new()?;
                     std::fs::write(file.path(), listed)?;
                     let more = [("SENDFORTH_CHECKSUMS", file.path().as_os_str())];
@@ -220,7 +221,8 @@ impl Operation for Finalise {
                     move_tags(session, forge.as_ref(), &plan, &unit)?;
                     announce(session, forge.as_ref(), &plan, &unit)?;
                 }
-                if plan.config.release.failure_issue {
+                promoting::on_forge(forge.as_ref(), &session.git, &plan, &mut session.report)?;
+                if plan.config.release.failure_issue && !plan.releases.is_empty() {
                     let text = format!("Released {}.", plan.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", "));
                     session
                         .report
@@ -230,6 +232,9 @@ impl Operation for Finalise {
                 for unit in plan.units() {
                     push_moving_tags(session, &plan, &unit)?;
                 }
+            }
+            if plan.releases.is_empty() {
+                return Ok(());
             }
             session.hooks("released", &plan.config.hooks.released, &[])
         })
@@ -373,7 +378,7 @@ fn push_moving_tags(session: &mut Session, plan: &Plan, unit: &Unit<'_>) -> Resu
             _ => format!("--force-with-lease={reference}:"),
         };
         session.report.act(format!("move the tag {tag} to {}", unit.tag), || {
-            git.tag(&tag, &target, None, &author)?;
+            git.tag(&tag, &target, &[], &author)?;
             git.run(["push", "--quiet", &lease, "origin", &format!("{reference}:{reference}")], &[])
         })?;
         moved.push((kind, tag));

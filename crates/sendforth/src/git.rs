@@ -2,6 +2,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
+use sendforth_core::channel::Tip;
 use sendforth_core::commit::{Change, Commit};
 use sendforth_core::config::{CommitMode, Config};
 use sendforth_core::history::{Node, Tag};
@@ -17,7 +18,10 @@ use std::process::{Command, Stdio};
 const ABSENT: &str = "0000000000000000000000000000000000000000";
 
 /// The trailer in the message of a release's tag that holds the commit the release was planned at.
-const PLANNED: &str = "Planned-At";
+pub(crate) const PLANNED: &str = "Planned-At";
+
+/// The trailer in the message of a release's tag that holds the channel it was made for.
+pub(crate) const CHANNEL: &str = "Channel";
 
 /// A repository on disk.
 #[derive(Clone, Debug)]
@@ -155,16 +159,23 @@ impl Git {
         let head = self.text(["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")])?;
         let url = self.address();
         let name = self.name(url.as_deref())?;
-        let graph = self.graph(&head)?;
+        let names: Vec<String> = config.branches.iter().map(|branch| branch.settings().name).collect();
+        let named = filter::globs(names.iter().map(String::as_str))?;
+        let mut branches = if names.is_empty() { Vec::new() } else { self.tips()? };
+        branches.retain(|tip| named.is_match(&tip.name) || names.contains(&tip.name));
+        let heads: Vec<&str> = std::iter::once(head.as_str()).chain(branches.iter().map(|tip| tip.head.as_str())).collect();
+        let graph = self.graph(&heads)?;
         let mut tags = self.tags()?;
         self.attach(&mut tags, &graph, config.commit.mode);
         let files = self.files(&head)?;
         // The commits of a release made from this very commit are needed too, to finish it.
         let before: Vec<Tag> = tags.iter().filter(|tag| tag.planned.as_ref() != Some(&head)).cloned().collect();
-        let needed = plan::unreleased(config, &name, &head, &graph, &before, &files)?;
-        let commits = self.commits(&needed)?;
         let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
-        Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files, absent: Vec::new() })
+        let time = surroundings.time;
+        let (commits, absent) = (Vec::new(), Vec::new());
+        let unread = Repository { name, url, branch, head, time, graph, tags: before, branches, commits, files, absent };
+        let commits = self.commits(&plan::unreleased(&unread, config)?)?;
+        Ok(Repository { tags, commits, ..unread })
     }
 
     /// Checks that the clone has the whole history.
@@ -208,13 +219,24 @@ impl Git {
         remotes.into_iter().find_map(|command| web_address(&self.text(command).ok()?))
     }
 
-    /// Every commit reachable from `head`, newest first.
+    /// The newest commit of each branch of the remote `origin`, as the last fetch found it.
     ///
     /// # Errors
     ///
     /// Fails when git fails.
-    pub fn graph(&self, head: &str) -> Result<Vec<Node>> {
-        let listing = self.text(["rev-list", "--parents", head])?;
+    pub fn tips(&self) -> Result<Vec<Tip>> {
+        let listing = self.text(["for-each-ref", "--format=%(objectname) %(refname:lstrip=3)", "refs/remotes/origin"])?;
+        let tips = listing.lines().filter_map(|line| line.split_once(' ')).filter(|(_, name)| *name != "HEAD");
+        Ok(tips.map(|(head, name)| Tip { name: name.to_owned(), head: head.to_owned() }).collect())
+    }
+
+    /// Every commit reachable from any of `heads`, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn graph(&self, heads: &[&str]) -> Result<Vec<Node>> {
+        let listing = self.text(["rev-list", "--parents"].iter().chain(heads))?;
         let node = |line: &str| {
             let mut ids = line.split(' ').map(str::to_owned);
             Some(Node { id: ids.next()?, parents: ids.collect() })
@@ -232,18 +254,19 @@ impl Git {
             "for-each-ref",
             "refs/tags",
             &format!(
-                "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname:strip=2) %(contents:trailers:key={PLANNED},valueonly,separator=%2C)"
+                "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname:strip=2) %(contents:trailers:key={PLANNED},valueonly,separator=%2C)%00%(contents:trailers:key={CHANNEL},valueonly,separator=%2C)"
             ),
         ])?;
         let tag = |line: &str| {
             let fields: Vec<&str> = line.splitn(6, ' ').collect();
-            let (id, name, planned) = match fields.as_slice() {
-                ["commit", id, _, _, name, _] => (id, name, ""),
-                ["tag", _, "commit", id, name, planned] => (id, name, *planned),
+            let (id, name, trailers) = match fields.as_slice() {
+                ["commit", id, _, _, name, _] => (id, name, "\0"),
+                ["tag", _, "commit", id, name, trailers] => (id, name, *trailers),
                 _ => return None,
             };
-            let planned = Some(planned.trim().to_owned()).filter(|planned| !planned.is_empty());
-            Some(Tag { name: (*name).to_owned(), commit: (*id).to_owned(), planned })
+            let (planned, channel) = trailers.split_once('\0')?;
+            let given = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+            Some(Tag { name: (*name).to_owned(), commit: (*id).to_owned(), planned: given(planned), channel: given(channel) })
         };
         Ok(listing.lines().filter_map(tag).collect())
     }
@@ -273,6 +296,16 @@ impl Git {
         // A tag with no message of its own is a commit, and has none of these lines that sendforth wrote.
         let Ok(text) = self.text(["cat-file", "tag", "FETCH_HEAD"]) else { return Ok(None) };
         Ok(text.lines().find_map(|line| Some(line.strip_prefix(PLANNED)?.strip_prefix(": ")?.to_owned())))
+    }
+
+    /// The commit of the branch that the release of this tag of the remote was made from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the remote does not have the tag.
+    pub fn released_from(&self, remote: &str, tag: &str) -> Result<String> {
+        let planned = self.planned_at(remote, tag)?;
+        planned.or_else(|| self.commit_of("FETCH_HEAD")).with_context(|| format!("the tag {tag} leads to no commit"))
     }
 
     /// The files at `revision`, with the text of those that package discovery reads.
@@ -480,14 +513,15 @@ impl Git {
         Ok(String::from_utf8(run(command, message.as_bytes())?)?.trim().to_owned())
     }
 
-    /// Makes an annotated tag, replacing a local one of the same name that was never pushed. The tag of a release says at which commit it was `planned`.
+    /// Makes an annotated tag, replacing a local one of the same name that was never pushed. `trailers` are the names and values that its message ends with.
     ///
     /// # Errors
     ///
     /// Fails when git fails, or when it has no author to tag as.
-    pub fn tag(&self, name: &str, commit: &str, planned: Option<&str>, author: &Author) -> Result<()> {
+    pub fn tag(&self, name: &str, commit: &str, trailers: &[(&str, &str)], author: &Author) -> Result<()> {
         // Each message is a paragraph, and git reads trailers from the last one.
-        let messages = [format!("--message={name}")].into_iter().chain(planned.map(|planned| format!("--message={PLANNED}: {planned}")));
+        let trailers = trailers.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join("\n");
+        let messages = [format!("--message={name}")].into_iter().chain((!trailers.is_empty()).then(|| format!("--message={trailers}")));
         let arguments = ["tag", "--force", "--annotate"].map(str::to_owned).into_iter().chain(messages);
         let mut command = self.command(arguments.chain(["--", name, commit].map(str::to_owned)));
         author.apply(&mut command);
@@ -648,7 +682,7 @@ impl Author {
 /// What a plan takes from outside the repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Surroundings {
-    /// The branch a CI service says it is building, for a checkout with no branch.
+    /// The branch a CI service says it is building, for a checkout with no branch. In the run of a pull request it is the one that the pull request merges into, so that the plan is the one that merging it would give.
     pub branch: Option<String>,
     /// The time, in seconds since the Unix epoch.
     pub time: i64,
@@ -661,7 +695,10 @@ impl Surroundings {
     ///
     /// Fails when the clock is set before 1970.
     pub fn read() -> Result<Self> {
-        let branch = std::env::var("GITHUB_REF_NAME").ok().filter(|_| std::env::var("GITHUB_REF_TYPE").is_ok_and(|kind| kind == "branch"));
+        let base = std::env::var("GITHUB_BASE_REF").ok().filter(|name| !name.is_empty());
+        let built =
+            || std::env::var("GITHUB_REF_NAME").ok().filter(|_| std::env::var("GITHUB_REF_TYPE").is_ok_and(|kind| kind == "branch"));
+        let branch = base.or_else(built);
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the clock is set before 1970")?;
         Ok(Self { branch, time: time.as_secs().try_into()? })
     }

@@ -21,6 +21,7 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use semver::Version;
 use sendforth_core::build::wheels;
+use sendforth_core::channel::Track;
 use sendforth_core::config::{Config, Ecosystem};
 use sendforth_core::manifest;
 use sendforth_core::plan::{Plan, Release, Repository, last_releases};
@@ -75,6 +76,11 @@ pub(crate) trait Registry {
 
     /// Uploads a file, unless the registry has it.
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()>;
+
+    /// Gives a version that it has to the people of another channel. Most registries know no channels.
+    fn promote(&self, _: &Release, _: &Track, _: &mut Report) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The registries, as the command line names them.
@@ -88,6 +94,9 @@ pub enum Kind {
     /// PyPI, or the index that the configuration names.
     Python,
 }
+
+/// Every registry.
+pub(crate) const KINDS: [Kind; 3] = [Kind::Cargo, Kind::Npm, Kind::Python];
 
 impl Kind {
     const fn ecosystem(self) -> Ecosystem {
@@ -142,7 +151,7 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) ->
     let mut warnings = Vec::new();
     let packages = last_releases(repository, config)?;
     let ids: Vec<(&str, &str)> = packages.iter().map(|(package, _)| (package.id.as_str(), package.name.as_str())).collect();
-    for kind in [Kind::Cargo, Kind::Npm, Kind::Python] {
+    for kind in KINDS {
         if !config.publish.takes(kind.ecosystem()) {
             continue;
         }
@@ -247,6 +256,7 @@ impl Operation for Publish {
         let releases: Vec<&Release> =
             plan.pending().filter(|release| release.package.published && release.package.ecosystem == input.registry.ecosystem()).collect();
         if releases.is_empty() {
+            promote(&plan, &[input.registry], &mut report)?;
             return Ok(report);
         }
         let registry = open(&plan.config, input.registry)?;
@@ -268,8 +278,24 @@ impl Operation for Publish {
         if !report.dry_run {
             settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
+        promote(&plan, &[input.registry], &mut report)?;
         Ok(report)
     }
+}
+
+/// Gives the versions that a merge has brought to the plan's branch to the people of its channel.
+pub(crate) fn promote(plan: &Plan, kinds: &[Kind], report: &mut Report) -> Result<()> {
+    let Some(track) = &plan.track else { return Ok(()) };
+    for kind in kinds {
+        // A newer version of the package takes the channel over by itself, and moving it here could move it back.
+        let is_newer = |release: &Release| plan.releases.iter().any(|newer| newer.package.id == release.package.id);
+        let takes = |release: &&Release| release.package.published && release.package.ecosystem == kind.ecosystem();
+        let releases = plan.promotions.iter().filter(takes).filter(|release| !is_newer(release));
+        for release in releases {
+            open(&plan.config, *kind)?.promote(release, track, report)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every file among `paths` and in those that are directories.

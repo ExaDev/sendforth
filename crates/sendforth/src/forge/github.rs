@@ -28,6 +28,8 @@ struct Release {
     id: u64,
     tag_name: String,
     draft: bool,
+    prerelease: bool,
+    name: Option<String>,
     html_url: String,
     body: Option<String>,
     upload_url: String,
@@ -171,7 +173,15 @@ impl GitHub {
                 },
             })
             .collect();
-        Ok(Published { id: release.id, draft: release.draft, url: release.html_url, body: release.body.unwrap_or_default(), assets })
+        Ok(Published {
+            id: release.id,
+            draft: release.draft,
+            prerelease: release.prerelease,
+            url: release.html_url,
+            title: release.name.unwrap_or_default(),
+            body: release.body.unwrap_or_default(),
+            assets,
+        })
     }
 
     /// Fills in the digests that GitHub did not give, which it leaves out for files from before it kept them.

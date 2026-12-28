@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// A demo whose jobs can prove who they are to registries that stand in for the real ones.
-fn publisher(files: &[(&str, &str)], tags: &[&str]) -> (Demo, Registries) {
+pub fn publisher(files: &[(&str, &str)], tags: &[&str]) -> (Demo, Registries) {
     let (mut demo, registries) = (Demo::new(), Registries::start());
     demo.environment.extend(registries.identity());
     let home = demo.directory.path().join("cargo");

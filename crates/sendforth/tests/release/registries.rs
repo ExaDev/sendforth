@@ -204,6 +204,14 @@ impl State {
                 Some(_) => refuse(404, "no such package"),
                 None => refuse(404, "no such package"),
             },
+            (Method::Put, path) if path.starts_with("/npm/-/package/") => {
+                let (name, tag) = path.trim_start_matches("/npm/-/package/").split_once("/dist-tags/").unwrap();
+                if let Some(answer) = self.stop(bearer, name) {
+                    return answer;
+                }
+                self.npm.get_mut(name).unwrap()["dist-tags"][tag] = sent;
+                ok(&json!({"ok": true}))
+            }
             (Method::Put, path) if path.starts_with("/npm/") => self.npm_upload(base, bearer, path.trim_start_matches("/npm/"), &sent),
             // npm asks for advisories, which are none of this server's concern.
             (Method::Post, path) if path.starts_with("/npm/-/npm/v1/security/") => ok(&json!({})),

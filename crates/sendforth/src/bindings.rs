@@ -39,7 +39,9 @@ pub fn plan_with(directory: String, config: Config) -> Result<Plan, Failure> {
     let planned = || -> anyhow::Result<Plan> {
         let git = Git::open(Path::new(&directory))?;
         let mut plan = plan::plan(&git.repository("HEAD", &config, &Surroundings::read()?)?, &config)?;
-        plan.proposed = is_proposal(&git, &plan)?;
+        if is_proposal(&git, &plan)? {
+            plan.propose();
+        }
         Ok(plan)
     };
     Ok(planned()?)
