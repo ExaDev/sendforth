@@ -132,9 +132,9 @@ fn configured_version_files_hold_the_version_by_key_or_pattern() {
 
 #[test]
 fn every_crate_that_shares_the_version_moves_with_it() {
-    let root = "[workspace]\nmembers = ['app', 'inner']\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\ninner = { path = \"inner\", version = \"1.0.0\" }\n";
+    let root = "[workspace]\nmembers = ['app', 'inner', 'tests/harness']\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\ninner = { path = \"inner\", version = \"1.0.0\" }\n";
     let member = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion.workspace = true\n{more}");
-    let lock = "[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"inner\"\nversion = \"1.0.0\"\n";
+    let lock = "[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"inner\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"harness\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n";
     // Whether the program goes to a registry or everything is private, what is built from this holds one version.
     for app in ["", "publish = false\n"] {
         let fixture = Fixture::new(&[
@@ -142,6 +142,9 @@ fn every_crate_that_shares_the_version_moves_with_it() {
             ("Cargo.lock", lock),
             ("app/Cargo.toml", &member("app", app)),
             ("inner/Cargo.toml", &member("inner", "publish = false\n")),
+            // Cargo refuses a stale lockfile whatever the directory of the crate is.
+            ("tests/harness/Cargo.toml", &member("harness", "publish = false\n")),
+            ("tests/sample/Cargo.toml", "[package]\nname = 'sample'\nversion = '0.1.0'\n"),
         ]);
         let fixture = fixture.tag(&["v1.0.0"]).touch("feat: x", "app/src/main.rs");
         assert_eq!(fixture.tags(""), ["v1.1.0"]);
