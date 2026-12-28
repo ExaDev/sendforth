@@ -9,8 +9,25 @@ use std::process::{Command, Stdio};
 /// The system's shell, about to run `command` in `directory`.
 #[must_use]
 pub fn shell(directory: &Path, command: &str) -> Command {
-    let mut shell = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-    shell.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(command).current_dir(directory).stdin(Stdio::null());
+    let mut shell = given(command);
+    shell.current_dir(directory).stdin(Stdio::null());
+    shell
+}
+
+#[cfg(not(windows))]
+fn given(command: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command);
+    shell
+}
+
+/// `cmd` does not read the escapes that an argument gets, so the command goes to it as it is. With `/S` it takes away the outer quotes and no others.
+#[cfg(windows)]
+fn given(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut shell = Command::new("cmd");
+    shell.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
     shell
 }
 
