@@ -208,7 +208,7 @@ impl Registry for Npm {
         );
         report.act(action, || {
             if self.attestations
-                && let Some(bundle) = attestation::provenance(&package_url(name, &version), &digest::hex(&sha512))?
+                && let Some(bundle) = attestation::provenance(&package_url(name, &version), "sha512", &digest::hex(&sha512))?
             {
                 let text = bundle.to_string();
                 let kind = bundle.get("mediaType").cloned().unwrap_or(Value::Null);
@@ -289,9 +289,10 @@ impl Registry for Npm {
         token(TOKENS).is_some()
     }
 
-    fn first(&self, name: &str) -> First {
+    fn first(&self, name: &str) -> Option<First> {
         let official = self.host == "registry.npmjs.org";
-        First {
+        Some(First {
+            before: None,
             token: if official {
                 "make a granular one that may write packages, as https://docs.npmjs.com/creating-and-viewing-access-tokens says, and set it in NPM_TOKEN".to_owned()
             } else {
@@ -299,7 +300,7 @@ impl Registry for Npm {
             },
             instead: None,
             afterwards: official.then(|| format!("https://www.npmjs.com/package/{name}/access")),
-        }
+        })
     }
 }
 

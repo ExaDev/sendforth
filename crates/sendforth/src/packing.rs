@@ -1,6 +1,6 @@
 //! The operation that makes the files that registries take.
 
-use crate::building::tool;
+use crate::building::{Content, Member, tool, write_zip};
 use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::registry;
@@ -16,6 +16,8 @@ use sendforth_core::plan::{Plan, Release};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -67,7 +69,8 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
         plan.releases.iter().filter(|release| release.package.published && release.package.ecosystem == ecosystem).collect()
     };
     let (crates, npm, python, galaxy) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python), of(Ecosystem::Galaxy));
-    if [&crates, &npm, &python, &galaxy].iter().all(|releases| releases.is_empty()) {
+    let (maven, dart, pods, jsr) = (of(Ecosystem::Maven), of(Ecosystem::Dart), of(Ecosystem::Cocoapods), of(Ecosystem::Jsr));
+    if [&crates, &npm, &python, &galaxy, &maven, &dart, &pods, &jsr].iter().all(|releases| releases.is_empty()) {
         return Ok(());
     }
     let written = write_manifests(session)?;
@@ -89,6 +92,20 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     for release in galaxy {
         let git = session.git.clone();
         session.report.act(named(release), || pack_collection(&git, &plan, &written, release, output))?;
+    }
+    if let (Some(settings), false) = (&plan.config.publish.maven, maven.is_empty()) {
+        let names: Vec<&str> = maven.iter().map(|release| release.package.published_name.as_str()).collect();
+        session.report.act(format!("pack {}", names.join(", ")), || pack_maven(&root, &maven, &settings.arguments, output))?;
+    }
+    for release in dart {
+        session.report.act(named(release), || pack_dart(&root, release, output))?;
+    }
+    for release in pods {
+        session.report.act(named(release), || pack_pod(&root, release, output))?;
+    }
+    for release in jsr {
+        let settings = plan.config.publish.jsr.clone().unwrap_or_default();
+        session.report.act(named(release), || registry::pack_jsr(&settings, &root.join(&release.package.directory), release, output))?;
     }
     Ok(())
 }
@@ -227,4 +244,117 @@ fn pack_python(root: &Path, release: &Release, output: &Path) -> Result<()> {
         command.args(["-m", "build", "--outdir"]);
     }
     tool(command.arg(output).current_dir(&directory)).map(|_| ())
+}
+
+/// A program of the repository itself, such as `mvnw`, or the one of the machine. On Windows both are scripts, which have to be named in full.
+fn wrapped(directory: &Path, wrapper: &str, program: &str, extensions: (&str, &str)) -> Command {
+    let (theirs, ours) = if cfg!(windows) { extensions } else { ("", "") };
+    let wrapper = directory.join(format!("{wrapper}{theirs}"));
+    if wrapper.is_file() { Command::new(wrapper) } else { Command::new(format!("{program}{ours}")) }
+}
+
+/// The highest directory above `directory`, or itself, that holds one of these files.
+fn highest(root: &Path, directory: &str, files: &[&str]) -> PathBuf {
+    let above = Path::new(directory).ancestors().map(|above| root.join(above));
+    let holding = above.filter(|above| files.iter().any(|file| above.join(file).is_file()));
+    holding.last().unwrap_or_else(|| root.join(directory))
+}
+
+/// Has Maven or Gradle put the packages into a repository of files, and packs the files of each version from there.
+fn pack_maven(root: &Path, releases: &[&Release], arguments: &[String], output: &Path) -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let mut builds: BTreeSet<(bool, PathBuf)> = BTreeSet::new();
+    for release in releases {
+        let gradle = release.package.manifest.as_deref().is_some_and(|manifest| manifest.contains("build.gradle"));
+        let files: &[&str] = if gradle { &["settings.gradle.kts", "settings.gradle"] } else { &["pom.xml"] };
+        builds.insert((gradle, highest(root, &release.package.directory, files)));
+    }
+    for (gradle, directory) in builds {
+        let mut command;
+        if gradle {
+            command = wrapped(&directory, "gradlew", "gradle", (".bat", ".bat"));
+            command.arg("publishToMavenLocal").arg(format!("-Dmaven.repo.local={}", staging.path().display()));
+        } else {
+            command = wrapped(&directory, "mvnw", "mvn", (".cmd", ".cmd"));
+            // The goal is named in full, because a project can have another plugin in the place of `deploy`, which would publish at once.
+            command.args([
+                "--batch-mode",
+                "-DskipTests",
+                "-Dgpg.skip",
+                "verify",
+                "org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy",
+            ]);
+            command.arg(format!("-DaltDeploymentRepository=here::{}", file_address(staging.path())));
+        }
+        // What they print is no result of this step.
+        std::io::stderr().write_all(&tool(command.args(arguments).current_dir(&directory))?)?;
+    }
+    for release in releases {
+        let (name, version) = (&release.package.published_name, release.version.to_string());
+        let (group, artifact) = name.split_once(':').with_context(|| format!("`{name}` has no group"))?;
+        let place = format!("{}/{artifact}/{version}", group.replace('.', "/"));
+        let made = staging.path().join(&place);
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&made).with_context(|| format!("neither Maven nor Gradle made {name} {version}"))? {
+            let entry = entry?;
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let is_derived = [".md5", ".sha1", ".sha256", ".sha512", ".asc"].iter().any(|end| file.ends_with(end));
+            if file.starts_with(&format!("{artifact}-{version}")) && !is_derived {
+                files.push(Member { name: format!("{place}/{file}"), content: Content::File(std::fs::read(entry.path())?, 0o644) });
+            }
+        }
+        files.sort_by(|one, other| one.name.cmp(&other.name));
+        let has = |end: &str| files.iter().any(|file| file.name == format!("{place}/{artifact}-{version}{end}"));
+        ensure!(has(".pom"), "neither Maven nor Gradle made a POM of {name} {version}");
+        for (what, end) in [("sources", "-sources.jar"), ("documentation", "-javadoc.jar")] {
+            ensure!(
+                !has(".jar") || has(end),
+                "{name} has no jar of its {what}, and Maven Central refuses it; have the build make one, with `publish.maven.arguments` if it takes a profile"
+            );
+        }
+        write_zip(File::create(output.join(registry::bundle_name(name, &release.version)))?, &files, "")?;
+    }
+    Ok(())
+}
+
+/// A directory as an address.
+fn file_address(path: &Path) -> String {
+    let path = path.display().to_string().replace('\\', "/");
+    format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" })
+}
+
+/// Packs a Dart package with its own tool, which leaves out what `.pubignore` names.
+fn pack_dart(root: &Path, release: &Release, output: &Path) -> Result<()> {
+    let directory = root.join(&release.package.directory);
+    let manifest = parse("pubspec.yaml", &std::fs::read_to_string(directory.join("pubspec.yaml"))?).map_err(anyhow::Error::msg)?;
+    // Only Flutter's copy of the tool knows the packages that come with Flutter.
+    let flutter = manifest.pointer("/environment/flutter").or_else(|| manifest.pointer("/dependencies/flutter")).is_some();
+    let program = if flutter { "flutter" } else { "dart" };
+    let mut command = Command::new(if cfg!(windows) { format!("{program}.bat") } else { program.to_owned() });
+    let file = output.join(format!("{}-{}.pub.tar.gz", release.package.published_name, release.version));
+    command.args(["pub", "publish", "--to-archive"]).arg(&file).current_dir(directory);
+    std::io::stderr().write_all(&tool(&mut command)?)?;
+    ensure!(file.is_file(), "`{program}` did not make {}", file.display());
+    Ok(())
+}
+
+/// Writes a podspec as JSON, which a repository of podspecs can hold without anybody running it as Ruby.
+fn pack_pod(root: &Path, release: &Release, output: &Path) -> Result<()> {
+    let manifest = root.join(release.package.manifest.as_deref().context("the package has no podspec")?);
+    let text = if manifest.extension().is_some_and(|extension| extension == "json") {
+        std::fs::read(&manifest)?
+    } else {
+        tool(Command::new("pod").args(["ipc", "spec"]).arg(&manifest))?
+    };
+    let specification: Value = serde_json::from_slice(&text).context("`pod ipc spec` printed no JSON")?;
+    let version = specification.get("version").and_then(Value::as_str).unwrap_or_default();
+    ensure!(
+        version == release.version.to_string(),
+        "{} has the version `{version}`, and the plan has {}",
+        manifest.display(),
+        release.version
+    );
+    let file = output.join(format!("{}-{}.podspec.json", release.package.published_name, release.version));
+    std::fs::write(file, serde_json::to_vec_pretty(&specification)?)?;
+    Ok(())
 }

@@ -25,6 +25,8 @@ pub struct State {
     /// The versions that JSR has, and the last package with its address and credential.
     pub jsr: Vec<String>,
     pub package: (String, String, Vec<u8>),
+    /// How many of the next uploads to JSR come too soon after the ones before.
+    pub limited: u32,
     /// The versions that the Go proxy has fetched, and those with a tag.
     pub fetched: Vec<String>,
     pub tagged: Vec<String>,
@@ -213,6 +215,10 @@ impl State {
                 if versions.is_empty() { refuse(404) } else { ok(&json!({"versions": versions})) }
             }
             (Method::Get, "@demo/text/1.1.0_meta.json") => ok(&json!({"manifest": {}})),
+            (Method::Post, _) if self.limited > 0 => {
+                self.limited -= 1;
+                refuse(429)
+            }
             (Method::Post, "api/scopes/demo/packages/text/versions/1.1.0") => {
                 assert_eq!((request.header)("content-encoding"), "gzip");
                 self.package = (query.to_owned(), authorization.to_owned(), request.body.to_vec());

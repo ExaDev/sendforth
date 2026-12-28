@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+pub(crate) mod others;
+
 /// The tracked files at the planned commit: every path, with the text of those that [`is_read`] names.
 pub type Files = BTreeMap<String, Option<String>>;
 
@@ -57,6 +59,10 @@ pub struct Manifest {
     pub version: Option<Version>,
     /// The manifest the version is inherited from. Packages that share one always have one version.
     pub version_from: Option<String>,
+    /// The manifest, from the repository's root, for a kind of package whose manifest can have several names.
+    pub path: Option<String>,
+    /// The name its registry knows it by, when that is another one, such as `com.example:demo`.
+    pub coordinates: Option<String>,
     /// One sentence about it.
     pub description: Option<String>,
     /// Its licence, as an SPDX expression.
@@ -83,10 +89,17 @@ impl Manifest {
             Ecosystem::ClaudePlugin => ".claude-plugin/plugin.json",
             Ecosystem::ClaudeMarketplace => ".claude-plugin/marketplace.json",
             Ecosystem::Galaxy => "galaxy.yml",
+            Ecosystem::Maven | Ecosystem::Dart | Ecosystem::Cocoapods | Ecosystem::Jsr => return self.path.clone(),
             // The file that describes a role holds no version.
             Ecosystem::GalaxyRole | Ecosystem::Action | Ecosystem::Generic => return None,
         };
         join(&self.directory, name)
+    }
+
+    /// The name its registry knows it by.
+    #[must_use]
+    pub fn published_name(&self) -> &str {
+        self.coordinates.as_deref().unwrap_or(&self.name)
     }
 
     /// The file that declares the version.
@@ -111,22 +124,30 @@ pub fn is_read(path: &str) -> bool {
     let name = file_name(path);
     matches!(name, "Cargo.toml" | "package.json" | "pyproject.toml" | "setup.py" | "go.mod" | "pnpm-workspace.yaml" | "galaxy.yml")
         || ROLES.contains(&path)
+        || others::is_read(name)
         || (path.contains(".claude-plugin/") && matches!(name, "plugin.json" | "marketplace.json"))
         || (path.starts_with(".github/workflows/") && (name.ends_with(".yml") || name.ends_with(".yaml")))
 }
 
-/// Reads every manifest outside the ignored directories.
+/// Reads every manifest outside the ignored directories, of those kinds that `wanted` names.
 ///
 /// # Errors
 ///
 /// Fails when a manifest does not parse, or when a pattern in `ignore` is not a valid glob.
-pub fn read(files: &Files, repository: &str, ignore: &[String]) -> Result<Vec<Manifest>, ManifestError> {
+pub fn read(
+    files: &Files,
+    repository: &str,
+    ignore: &[String],
+    wanted: &dyn Fn(Ecosystem) -> bool,
+) -> Result<Vec<Manifest>, ManifestError> {
     let ignored = filter::globs(NOT_PACKAGES.iter().copied().chain(ignore.iter().map(String::as_str)))
         .map_err(|error| ManifestError { path: "ignore".to_owned(), problem: error.to_string() })?;
     let reader = Reader { files, repository };
     let mut found = Vec::new();
     for path in files.keys().filter(|path| !ignored.is_match(path)) {
         let manifest = match file_name(path) {
+            name if others::kind(name).is_some_and(|kind| !wanted(kind)) => None,
+            name if others::kind(name).is_some() => reader.other(path)?,
             "Cargo.toml" => reader.cargo(path)?,
             "package.json" => reader.npm(path)?,
             "pyproject.toml" => reader.python(path)?,
@@ -217,6 +238,10 @@ fn version_of(text: Option<&str>) -> Option<Version> {
 pub fn parse(path: &str, text: &str) -> Result<Value, ManifestError> {
     let failed = |problem: String| ManifestError { path: path.to_owned(), problem };
     match path.rsplit('.').next() {
+        // Deno and JSR allow comments in theirs.
+        Some("jsonc") | Some("json") if others::kind(file_name(path)) == Some(Ecosystem::Jsr) => {
+            jsonc_parser::parse_to_serde_value(text, &jsonc_parser::ParseOptions::default()).map_err(|error| failed(error.to_string()))
+        }
         Some("json") => serde_json::from_str(text).map_err(|error| failed(error.to_string())),
         Some("toml") => toml::from_str(text).map_err(|error| failed(error.to_string())),
         _ => serde_saphyr::from_str(text).map_err(|error| failed(error.to_string())),
@@ -242,6 +267,8 @@ impl Reader<'_> {
             directory: directory.to_owned(),
             version: None,
             version_from: None,
+            path: None,
+            coordinates: None,
             description: None,
             license: None,
             private: false,

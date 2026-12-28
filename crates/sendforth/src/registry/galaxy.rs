@@ -316,12 +316,13 @@ impl Registry for Galaxy {
         token(TOKENS).is_some()
     }
 
-    fn first(&self, _: &str) -> First {
-        First {
+    fn first(&self, _: &str) -> Option<First> {
+        Some(First {
+            before: None,
             token: "make one at https://galaxy.ansible.com/ui/token/, as an owner of the namespace, and set it in ANSIBLE_GALAXY_TOKEN"
                 .to_owned(),
             instead: None,
             afterwards: None,
-        }
+        })
     }
 }

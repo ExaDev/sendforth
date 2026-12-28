@@ -127,6 +127,17 @@ pub struct Config {
     pub update: Updates,
 }
 
+impl Config {
+    /// Whether to look for packages of this kind.
+    #[must_use]
+    pub fn looks_for(&self, ecosystem: Ecosystem) -> bool {
+        let named = |(key, settings): (&String, &PackageSettings)| {
+            settings.ecosystem == Some(ecosystem) || key.split_once(':').is_some_and(|(kind, _)| kind == ecosystem.as_str())
+        };
+        !ecosystem.is_asked_for() || self.publish.takes(ecosystem) || self.packages.iter().any(named)
+    }
+}
+
 /// A configuration to build on.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -494,6 +505,14 @@ pub enum Ecosystem {
     Python,
     /// A Go module with a `go.mod`.
     Go,
+    /// A Java or Kotlin library with a `pom.xml` or a Gradle build that publishes it.
+    Maven,
+    /// A Dart package with a `pubspec.yaml`.
+    Dart,
+    /// A CocoaPods library with a `.podspec`.
+    Cocoapods,
+    /// A JSR package with a `jsr.json` or `deno.json`.
+    Jsr,
     /// A Claude Code plugin with a `.claude-plugin/plugin.json`.
     ClaudePlugin,
     /// A Claude Code plugin marketplace with a `.claude-plugin/marketplace.json`.
@@ -509,6 +528,30 @@ pub enum Ecosystem {
 }
 
 impl Ecosystem {
+    /// Every kind.
+    pub const ALL: [Self; 14] = [
+        Self::Cargo,
+        Self::Npm,
+        Self::Python,
+        Self::Go,
+        Self::Maven,
+        Self::Dart,
+        Self::Cocoapods,
+        Self::Jsr,
+        Self::ClaudePlugin,
+        Self::ClaudeMarketplace,
+        Self::Galaxy,
+        Self::GalaxyRole,
+        Self::Action,
+        Self::Generic,
+    ];
+
+    /// Whether packages of this kind are looked for only when the configuration speaks of them: `publish` names their registry, or `packages` one of them. Their manifests often stand in packages of another kind, as a podspec does in a Flutter plugin.
+    #[must_use]
+    pub const fn is_asked_for(self) -> bool {
+        matches!(self, Self::Maven | Self::Dart | Self::Cocoapods | Self::Jsr)
+    }
+
     /// The name used in configuration and in a package id.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -517,6 +560,10 @@ impl Ecosystem {
             Self::Npm => "npm",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Maven => "maven",
+            Self::Dart => "dart",
+            Self::Cocoapods => "cocoapods",
+            Self::Jsr => "jsr",
             Self::ClaudePlugin => "claude-plugin",
             Self::ClaudeMarketplace => "claude-marketplace",
             Self::Galaxy => "galaxy",

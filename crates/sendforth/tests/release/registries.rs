@@ -142,6 +142,22 @@ impl Registries {
     }
 }
 
+/// A part of an address without its escapes.
+pub fn decoded(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        let (byte, after) = match first {
+            b'+' => (b' ', after),
+            b'%' => (u8::from_str_radix(std::str::from_utf8(&after[..2]).unwrap(), 16).unwrap(), &after[2..]),
+            byte => (*byte, after),
+        };
+        bytes.push(byte);
+        rest = after;
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
 /// The audience of an identity token this server made.
 fn audience(token: &Value) -> String {
     let claims = URL_SAFE_NO_PAD.decode(token.as_str().unwrap().split('.').nth(1).unwrap()).unwrap();
@@ -194,7 +210,7 @@ impl State {
         match (&request.method, path) {
             (Method::Get, "/identity") => {
                 assert_eq!(bearer, Some("request"));
-                let audience = query.rsplit('=').next().unwrap().replace("%3A", ":");
+                let audience = decoded(query.rsplit('=').next().unwrap());
                 // A private repository's packages get no public signature, which needs a service that is not here.
                 let claims = json!({"aud": audience, "repository_visibility": "private"}).to_string();
                 ok(&json!({"value": format!("e30.{}.c2ln", URL_SAFE_NO_PAD.encode(claims))}))

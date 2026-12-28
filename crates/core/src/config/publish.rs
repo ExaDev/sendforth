@@ -20,6 +20,21 @@ pub struct Publish {
     /// Ansible Galaxy, or another server with its interface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub galaxy: Option<GalaxyServer>,
+    /// Maven Central.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maven: Option<MavenCentral>,
+    /// pub.dev, or another repository of Dart packages with its interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dart: Option<DartRepository>,
+    /// A repository of podspecs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cocoapods: Option<SpecsRepository>,
+    /// JSR, or another registry with its interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsr: Option<JsrRegistry>,
+    /// The proxy that Go modules are downloaded from. It takes a version from its tag as soon as it is asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub go: Option<GoProxy>,
 }
 
 /// A registry of crates. One other than crates.io gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
@@ -102,6 +117,88 @@ impl Default for GalaxyServer {
     }
 }
 
+/// Maven Central, through its Publisher Portal. Another portal gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MavenCentral {
+    /// The address of the portal, which takes uploads.
+    pub portal: String,
+    /// The address that packages are downloaded from, which says what exists.
+    pub repository: String,
+    /// Arguments that `pack` adds to Maven's or Gradle's, such as `-Prelease`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+}
+
+impl Default for MavenCentral {
+    fn default() -> Self {
+        Self {
+            portal: "https://central.sonatype.com".to_owned(),
+            repository: "https://repo1.maven.org/maven2".to_owned(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+/// A repository of Dart packages. One other than pub.dev gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DartRepository {
+    /// Its address.
+    pub server: String,
+}
+
+impl Default for DartRepository {
+    fn default() -> Self {
+        Self { server: "https://pub.dev".to_owned() }
+    }
+}
+
+/// A git repository of podspecs. CocoaPods' own, the trunk, takes no new versions since 2 December 2026.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecsRepository {
+    /// The repository, as `owner/name` on the forge that hosts this one. The token comes from `SENDFORTH_TAP_TOKEN`, which a forge other than GitHub gets only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
+    pub repository: String,
+}
+
+/// A registry with the interface of JSR. One other than JSR gets a credential only in a job whose variable `SENDFORTH_REGISTRIES` names its host.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct JsrRegistry {
+    /// Its address.
+    pub registry: String,
+    /// Whether to publish a signed statement of where each package was built.
+    pub attestations: bool,
+    /// Whether to publish a package although JSR cannot tell the types of all its exports without running a compiler.
+    pub allow_slow_types: bool,
+}
+
+impl Default for JsrRegistry {
+    fn default() -> Self {
+        Self { registry: "https://jsr.io".to_owned(), attestations: true, allow_slow_types: false }
+    }
+}
+
+/// A proxy of Go modules.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoProxy {
+    /// Its address.
+    pub proxy: String,
+}
+
+impl Default for GoProxy {
+    fn default() -> Self {
+        Self { proxy: "https://proxy.golang.org".to_owned() }
+    }
+}
+
 impl Publish {
     /// Whether packages of this kind go to a registry.
     #[must_use]
@@ -111,6 +208,11 @@ impl Publish {
             super::Ecosystem::Npm => self.npm.is_some(),
             super::Ecosystem::Python => self.python.is_some(),
             super::Ecosystem::Galaxy | super::Ecosystem::GalaxyRole => self.galaxy.is_some(),
+            super::Ecosystem::Maven => self.maven.is_some(),
+            super::Ecosystem::Dart => self.dart.is_some(),
+            super::Ecosystem::Cocoapods => self.cocoapods.is_some(),
+            super::Ecosystem::Jsr => self.jsr.is_some(),
+            super::Ecosystem::Go => self.go.is_some(),
             _ => false,
         }
     }

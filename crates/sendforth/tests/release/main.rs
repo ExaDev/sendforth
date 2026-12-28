@@ -15,6 +15,7 @@ mod galaxy;
 mod github;
 mod imaging;
 mod installing;
+mod libraries;
 mod listing;
 mod plugins;
 mod publishing;
