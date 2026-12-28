@@ -297,7 +297,7 @@ fn a_python_package_without_a_manifest_is_the_wheels_of_a_build() {
     let (demo, registries) = publisher(&[("demo.c", "")], &["v1.0.0"]);
     let configuration = |build: &str| {
         format!(
-            "{}[packages.demo_text]\npath = '.'\necosystem = 'python'\ntag = 'v{{version}}'\nwheels = '{build}'\n[build.bindings]\nkind = 'command'\nrun = ['true']\ntargets = ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin']\n",
+            "{}[packages.demo_text]\npath = '.'\necosystem = 'python'\ntag = 'v{{version}}'\nbuild = '{build}'\n[build.bindings]\nkind = 'command'\nrun = ['true']\ntargets = ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin']\n",
             registries.configuration()
         )
     };
@@ -326,6 +326,38 @@ fn a_python_package_without_a_manifest_is_the_wheels_of_a_build() {
     std::fs::copy(dist.join("demo_text-1.1.0-py3-none-any.whl"), dist.join("demo_text-1.1.0-py3-none-macosx_11_0_arm64.whl")).unwrap();
     demo.ok(&publish);
     assert_eq!(demo.plan()["unpublished"], Value::Null);
+}
+
+#[test]
+fn an_npm_package_without_a_manifest_is_put_together_after_its_build() {
+    let (demo, registries) = publisher(&[("demo.c", "")], &["v1.0.0"]);
+    registries.know_npm("demo");
+    let build = "[build.bindings]\nkind = 'command'\nrun = ['true']\ntargets = ['x86_64-unknown-linux-gnu']\n";
+    let package = "[packages.demo]\npath = 'npm'\necosystem = 'npm'\nsources = ['*.c']\ntag = 'v{version}'\nbuild = 'bindings'\n";
+    let configuration = format!("{}{package}{build}", registries.configuration());
+    demo.commit("feat: more", &[("demo.c", "1"), ("sendforth.toml", &configuration)]);
+    push(&demo);
+    demo.ok(&["check"]);
+    let plan = demo.plan();
+    assert_eq!((&plan["releases"][0]["tag"], plan["jobs"].as_array().unwrap().len()), (&json!("v1.1.0"), 1));
+    // A job that has the tools of another language packs for that one alone.
+    demo.ok(&["pack", "--plan", "plan.json", "python"]);
+    assert!(demo.error(&["pack", "--plan", "plan.json", "npm"]).contains("npm has no package.json"));
+    let together = demo.path().join("npm");
+    std::fs::create_dir(&together).unwrap();
+    std::fs::write(together.join("package.json"), "{\"name\": \"demo\", \"version\": \"1.1.0\", \"main\": \"index.js\"}\n").unwrap();
+    std::fs::write(together.join("index.js"), "").unwrap();
+    demo.ok(&["pack", "--plan", "plan.json", "npm"]);
+    assert_eq!(packages(&demo.path().join("packages")), ["demo-1.1.0.tgz"]);
+    std::fs::remove_dir_all(together).unwrap();
+    demo.step("release");
+    demo.sync();
+    demo.commit("ci: test more", &[("test.yml", "")]);
+    push(&demo);
+    // No commit holds what the build made, so nothing can pack that version again.
+    let plan = demo.plan();
+    assert!(plan["warnings"].to_string().contains("does not have demo 1.1.0"), "{plan}");
+    assert_eq!(plan["unpublished"], Value::Null);
 }
 
 /// The files of a Python version that has a wheel and a source.

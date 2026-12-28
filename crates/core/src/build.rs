@@ -1,7 +1,8 @@
 //! What the builds of a plan are and what their files are called.
 
 use crate::config::{
-    ArchiveFormat, Build, BuildKind, Checksums, Config, ForgeKind, JvmPackage, LinuxFormat, Listing, MacFormat, Makes, SbomFormat,
+    ArchiveFormat, Build, BuildKind, Checksums, Config, Ecosystem, ForgeKind, JvmPackage, LinuxFormat, Listing, MacFormat, Makes,
+    PackageSettings, SbomFormat,
 };
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
@@ -102,7 +103,10 @@ fn wheels_for(config: &Config, name: &str, build: &Build, ids: &[(&str, &str)]) 
     if build.kind == BuildKind::Maturin {
         return package_of(name, build, ids).map(Some);
     }
-    let Some((key, _)) = config.packages.iter().find(|(_, settings)| settings.wheels.as_deref() == Some(name)) else { return Ok(None) };
+    // An npm package is one file for all targets, which another step packs.
+    let makes =
+        |(key, settings): &(&String, &PackageSettings)| settings.build.as_deref() == Some(name) && !settings.is_for(key, Ecosystem::Npm);
+    let Some((key, _)) = config.packages.iter().find(makes) else { return Ok(None) };
     // A package has its kind in its id only when another has its name.
     let bare = key.split_once(':').map_or(key.as_str(), |(_, bare)| bare);
     let found = ids.iter().find(|(id, _)| id == key).or_else(|| ids.iter().find(|(_, known)| *known == bare));
@@ -145,7 +149,7 @@ pub fn jobs(
     unpublished: &[Unpublished],
 ) -> Result<Vec<Job>, BuildError> {
     if let Some(missing) =
-        config.packages.values().filter_map(|settings| settings.wheels.as_ref()).find(|name| !config.build.contains_key(*name))
+        config.packages.values().filter_map(|settings| settings.build.as_ref()).find(|name| !config.build.contains_key(*name))
     {
         return Err(BuildError::Unknown(missing.clone()));
     }

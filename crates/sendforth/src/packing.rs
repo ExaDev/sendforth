@@ -212,6 +212,12 @@ fn pack_crates(root: &Path, releases: &[&Release], output: &Path) -> Result<()> 
 /// Packs an npm package with the package manager that the repository uses, since only that one knows its `workspace:` ranges.
 fn pack_npm(root: &Path, release: &Release, output: &Path) -> Result<()> {
     let has = |file: &str| root.join(file).is_file();
+    let directory = root.join(&release.package.directory);
+    ensure!(
+        directory.join("package.json").is_file(),
+        "{} has no package.json; put the package together there, with what its build made, before this step",
+        release.package.directory
+    );
     let (program, arguments): (&str, &[&str]) = if has("pnpm-lock.yaml") {
         ("pnpm", &["pack", "--pack-destination"])
     } else if has("bun.lock") || has("bun.lockb") {
@@ -223,7 +229,7 @@ fn pack_npm(root: &Path, release: &Release, output: &Path) -> Result<()> {
     };
     // On Windows all but Bun are scripts, which have to be named in full.
     let mut command = Command::new(if cfg!(windows) && program != "bun" { format!("{program}.cmd") } else { program.to_owned() });
-    command.args(arguments).current_dir(root.join(&release.package.directory));
+    command.args(arguments).current_dir(directory);
     let file = format!("{}-{}.tgz", release.package.published_name.trim_start_matches('@').replace('/', "-"), release.version);
     // Yarn wants the file's name where the others want its directory.
     command.arg(if program == "yarn" { output.join(&file) } else { output.to_owned() });
