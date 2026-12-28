@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["release", "semver", "changelog", "publish", "ci"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "../../README.md"
+# Neither works without the rest of the repository.
+exclude = ["/tests", "/boltffi.toml"]
 
 [lints]
 workspace = true
