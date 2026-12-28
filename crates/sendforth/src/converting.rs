@@ -190,7 +190,7 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
 ///
 /// Fails when a manifest among `files` does not parse, or the configured tag format is not valid.
 pub fn one_version(settings: &mut Value, repository: &str, files: &Files, tags: &[String]) -> Result<()> {
-    let manifests = manifest::read(files, repository, &[])?;
+    let manifests = manifest::read(files, repository, &[], &|ecosystem| !ecosystem.is_asked_for())?;
     let format = TagFormat::try_from(settings["tag"].as_str().unwrap_or("v{version}").to_owned())?;
     let is_version = |tag: &str| {
         tag.match_indices(['v', '@', '-', '/']).any(|(at, _)| tag.get(at + 1..).is_some_and(|rest| Version::parse(rest).is_ok()))

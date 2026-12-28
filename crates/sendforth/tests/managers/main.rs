@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, reason = "a failed step in a fixture is a failed test")]
 
 mod install;
+mod pack;
 
 use sendforth_core::plan::Plan;
 use sendforth_core::tap::{Asset, Destination, File, assumed_assets, deliveries};

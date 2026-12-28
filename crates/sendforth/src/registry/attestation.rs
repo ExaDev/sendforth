@@ -158,8 +158,8 @@ pub(crate) fn built() -> Result<Value> {
     workflow("https://actions.github.io/buildtypes/workflow/v1", &builder)
 }
 
-/// The statement of which workflow built an npm package. `None` where nothing vouches for it.
-pub fn provenance(subject: &str, sha512: &str) -> Result<Option<Value>> {
+/// The statement of which workflow built a package. `None` where nothing vouches for it.
+pub fn provenance(subject: &str, algorithm: &'static str, digest: &str) -> Result<Option<Value>> {
     // The statement describes a GitHub workflow, which is the only kind this knows how to describe.
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         return Ok(None);
@@ -167,7 +167,7 @@ pub fn provenance(subject: &str, sha512: &str) -> Result<Option<Value>> {
     let Some(signer) = publisher()? else { return Ok(None) };
     let builder = format!("https://github.com/actions/runner/{}", variable("RUNNER_ENVIRONMENT")?);
     let predicate = workflow("https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1", &builder)?;
-    let subject = Subject { name: subject.to_owned(), algorithm: "sha512", digest: sha512.to_owned() };
+    let subject = Subject { name: subject.to_owned(), algorithm, digest: digest.to_owned() };
     signer.state(&[subject], PROVENANCE, &predicate).map(Some)
 }
 

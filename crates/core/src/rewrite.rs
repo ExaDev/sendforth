@@ -3,7 +3,7 @@
 use crate::config::{Config, Ecosystem, VersionFile};
 use crate::document::{Document, DocumentError, Node};
 use crate::filter::{self, GlobError};
-use crate::manifest::{self, Files};
+use crate::manifest::{self, Files, others};
 use crate::plan::{Plan, Release};
 use crate::tag::TagFormat;
 use crate::version;
@@ -166,6 +166,16 @@ impl Rewriter<'_> {
         if name == "go.mod" {
             return Ok(Some(self.go(text)));
         }
+        // These files are read only where the configuration asks for their kind of package, and are nobody's business elsewhere.
+        let theirs = others::kind(name).or_else(|| (name == "gradle.properties").then_some(Ecosystem::Maven));
+        if theirs.is_some_and(|kind| self.of(kind).next().is_none()) {
+            return Ok(None);
+        }
+        match theirs {
+            Some(Ecosystem::Maven) if name != "pom.xml" => return Ok(self.gradle(text)),
+            Some(Ecosystem::Cocoapods) if !name.ends_with(".json") => return Ok(self.pod(text)),
+            _ => {}
+        }
         let apply: fn(&Self, &mut Document) -> Result<(), RewriteError> = match name {
             "Cargo.toml" => Self::cargo,
             "Cargo.lock" => Self::cargo_lock,
@@ -179,6 +189,10 @@ impl Rewriter<'_> {
             "galaxy.yml" => Self::collection,
             "plugin.json" if self.path.contains(".claude-plugin/") => Self::plugin,
             "marketplace.json" if self.path.contains(".claude-plugin/") => Self::marketplace,
+            "pom.xml" => Self::maven,
+            "pubspec.yaml" => Self::dart,
+            _ if theirs == Some(Ecosystem::Jsr) => Self::jsr,
+            _ if theirs == Some(Ecosystem::Cocoapods) => Self::plugin,
             _ => return Ok(None),
         };
         let mut document = Document::read(self.path, text)?;
@@ -401,6 +415,85 @@ impl Rewriter<'_> {
         Ok(())
     }
 
+    /// Writes the version of a Maven project, of the parent it names, and of the projects of this repository that it needs.
+    fn maven(&self, document: &mut Document) -> Result<(), RewriteError> {
+        let root = document.root().clone();
+        let Some(project) = root.get("project") else { return Ok(()) };
+        if let Some(release) = self.owner()
+            && let Some(version) = project.get("version")
+        {
+            // A version that names a property is written where the property is.
+            let property = document.scalar(version).and_then(|text| text.strip_prefix("${")?.strip_suffix('}')).map(str::to_owned);
+            let property = property.and_then(|name| project.at(&["properties", &name]));
+            document.replace(property.unwrap_or(version), &release.version.to_string());
+        } else if let Some(release) = self.owner()
+            && let Some(node) = project.at(&["properties", "revision"])
+        {
+            document.replace(node, &release.version.to_string());
+        }
+        let lists = [&["dependencies"][..], &["dependencyManagement", "dependencies"]];
+        let needed = lists.iter().filter_map(|keys| project.at(keys)).flat_map(Node::entries).map(|(_, dependency)| dependency);
+        for node in project.get("parent").into_iter().chain(needed) {
+            let field = |name: &str| node.get(name).and_then(|node| document.scalar(node));
+            let own_group = project.get("groupId").or_else(|| project.at(&["parent", "groupId"])).and_then(|node| document.scalar(node));
+            let group = field("groupId").and_then(|group| if group == "${project.groupId}" { own_group } else { Some(group) });
+            let (Some(group), Some(artifact)) = (group, field("artifactId")) else { continue };
+            let name = format!("{group}:{artifact}");
+            let release = self.of(Ecosystem::Maven).find(|release| release.package.published_name == name);
+            if let (Some(release), Some(version)) = (release, node.get("version"))
+                && !document.scalar(version).is_some_and(|version| version.starts_with("${"))
+            {
+                self.range(document, version, release)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dart(&self, document: &mut Document) -> Result<(), RewriteError> {
+        let root = document.root().clone();
+        if let Some(release) = self.owner()
+            && let Some(version) = root.get("version")
+        {
+            document.replace(version, &release.version.to_string());
+        }
+        for (name, dependency) in ["dependencies", "dev_dependencies"].iter().filter_map(|kind| root.get(kind)).flat_map(Node::entries) {
+            if let Some(release) = self.of(Ecosystem::Dart).find(|release| release.package.published_name == name) {
+                self.range(document, dependency.get("version").unwrap_or(dependency), release)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn jsr(&self, document: &mut Document) -> Result<(), RewriteError> {
+        let root = document.root().clone();
+        if let Some(release) = self.owner() {
+            document.set(&root, "version", "name", &release.version.to_string());
+        }
+        for (_, target) in root.get("imports").into_iter().flat_map(Node::entries) {
+            let Some(text) = document.scalar(target).map(str::to_owned) else { continue };
+            let Some((name, range)) = others::jsr_import(&text).filter(|(_, range)| !range.is_empty()) else { continue };
+            let Some(release) = self.of(Ecosystem::Jsr).find(|release| release.package.published_name == name) else { continue };
+            let new = retarget(range, &release.version).ok_or_else(|| RewriteError::Range {
+                file: self.path.to_owned(),
+                name: name.to_owned(),
+                range: range.to_owned(),
+                version: release.version.clone(),
+            })?;
+            document.replace(target, &text.replacen(&format!("{name}@{range}"), &format!("{name}@{new}"), 1));
+        }
+        Ok(())
+    }
+
+    /// Writes the version of a Gradle module where it is written out.
+    fn gradle(&self, text: &str) -> Option<String> {
+        let version = self.owner()?.version.to_string();
+        others::gradle_versions(self.path).iter().find_map(|name| put(text, &others::gradle_pattern(self.path, name), &version))
+    }
+
+    fn pod(&self, text: &str) -> Option<String> {
+        put(text, &others::pod_pattern("version"), &self.owner()?.version.to_string())
+    }
+
     fn go(&self, text: &str) -> String {
         let line = |line: &str| {
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -438,6 +531,14 @@ impl Rewriter<'_> {
         }
         Some(text)
     }
+}
+
+/// The text with `value` in place of the first group of the first match of `pattern`, or `None` when nothing matches.
+fn put(text: &str, pattern: &str, value: &str) -> Option<String> {
+    let place = Regex::new(pattern).ok()?.captures(text)?.get(1)?.range();
+    let mut text = text.to_owned();
+    text.replace_range(place, value);
+    Some(text)
 }
 
 /// The tag to use in place of `tag`, with as many parts of the version as it had. `None` for a branch, a commit or another package's tag.

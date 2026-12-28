@@ -195,9 +195,10 @@ impl Registry for Crates {
         token(TOKENS).is_some()
     }
 
-    fn first(&self, name: &str) -> First {
+    fn first(&self, name: &str) -> Option<First> {
         let official = self.name == "crates.io";
-        First {
+        Some(First {
+            before: None,
             token: if official {
                 "make one with the scope `publish-new` at https://crates.io/settings/tokens and set it in CARGO_REGISTRY_TOKEN".to_owned()
             } else {
@@ -205,7 +206,7 @@ impl Registry for Crates {
             },
             instead: None,
             afterwards: official.then(|| format!("https://crates.io/crates/{name}/settings")),
-        }
+        })
     }
 }
 

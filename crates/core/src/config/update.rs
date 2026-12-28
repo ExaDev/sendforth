@@ -85,7 +85,14 @@ impl Updates {
             Ecosystem::Python => self.python.as_ref(),
             Ecosystem::Go => self.go.as_ref(),
             Ecosystem::ClaudePlugin => self.claude_plugin.as_ref(),
-            Ecosystem::ClaudeMarketplace | Ecosystem::Galaxy | Ecosystem::GalaxyRole | Ecosystem::Generic => None,
+            Ecosystem::Maven
+            | Ecosystem::Dart
+            | Ecosystem::Cocoapods
+            | Ecosystem::Jsr
+            | Ecosystem::ClaudeMarketplace
+            | Ecosystem::Galaxy
+            | Ecosystem::GalaxyRole
+            | Ecosystem::Generic => None,
         }
     }
 }

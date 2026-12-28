@@ -59,7 +59,8 @@ fn is_workspace(path: &str, files: &Files) -> bool {
 ///
 /// Fails when a manifest does not parse, or the configuration names something that does not exist.
 pub fn affected(config: &Config, repository: &str, files: &Files, changed: &BTreeSet<String>) -> Result<Vec<Affected>, PackagesError> {
-    let selection = Selection::new(config, repository, manifest::read(files, repository, &config.ignore)?, Scope::Every)?;
+    let manifests = manifest::read(files, repository, &config.ignore, &|ecosystem| config.looks_for(ecosystem))?;
+    let selection = Selection::new(config, repository, manifests, Scope::Every)?;
     let needs = needs(config, &selection)?;
     let touched = touched(config, &selection, files, changed)?;
     let mut reached = touched.clone();

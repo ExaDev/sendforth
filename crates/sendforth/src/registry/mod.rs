@@ -2,12 +2,19 @@
 
 pub(crate) mod attestation;
 mod cargo;
+mod cocoapods;
+mod dart;
 mod galaxy;
+mod go;
 mod identity;
+mod jsr;
+mod maven;
 mod npm;
 mod python;
 
 pub(crate) use cargo::index_path;
+pub(crate) use jsr::pack as pack_jsr;
+pub(crate) use maven::bundle_name;
 pub(crate) use npm::missing_files;
 pub(crate) use python::split as wheel_or_source;
 
@@ -97,8 +104,8 @@ pub(crate) trait Registry {
     /// Whether the environment holds what a package needs that the registry does not know yet.
     fn has_credential(&self) -> bool;
 
-    /// How the first version of the package `name` gets there.
-    fn first(&self, name: &str) -> First;
+    /// How the first version of the package `name` gets there. `None` where it gets there like every other.
+    fn first(&self, name: &str) -> Option<First>;
 
     /// Uploads a file, unless the registry has it.
     fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()>;
@@ -111,6 +118,8 @@ pub(crate) trait Registry {
 
 /// How the first version of a package gets to a registry.
 pub(crate) struct First {
+    /// What a person does before that, whatever the credential is.
+    pub before: Option<String>,
     /// Where the token comes from and where it goes.
     pub token: String,
     /// What does without a token.
@@ -128,7 +137,8 @@ impl First {
         } else {
             ""
         };
-        format!("{registry} has no package named `{name}` yet; its first version needs a token{reason}: {}{instead}", self.token)
+        let before = self.before.as_ref().map(|before| format!("{before}. After that, ")).unwrap_or_default();
+        format!("{registry} has no package named `{name}` yet; {before}its first version needs a token{reason}: {}{instead}", self.token)
     }
 
     /// What is left to do once the first version is there.
@@ -153,12 +163,23 @@ pub enum Kind {
     Python,
     /// Ansible Galaxy, or the server that the configuration names.
     Galaxy,
+    /// Maven Central.
+    Maven,
+    /// pub.dev, or the repository that the configuration names.
+    Dart,
+    /// The repository of podspecs that the configuration names.
+    Cocoapods,
+    /// JSR, or the registry that the configuration names.
+    Jsr,
+    /// The proxy of Go modules, which fetches the tag.
+    Go,
     /// Whatever the plugins that take part in this step publish to.
     Plugins,
 }
 
 /// Every registry that sendforth itself knows.
-pub(crate) const KINDS: [Kind; 4] = [Kind::Cargo, Kind::Npm, Kind::Python, Kind::Galaxy];
+pub(crate) const KINDS: [Kind; 9] =
+    [Kind::Cargo, Kind::Npm, Kind::Python, Kind::Galaxy, Kind::Maven, Kind::Dart, Kind::Cocoapods, Kind::Jsr, Kind::Go];
 
 impl Kind {
     /// The kinds of packages that it takes, the first of which has its name.
@@ -168,6 +189,11 @@ impl Kind {
             Self::Npm => &[Ecosystem::Npm],
             Self::Python => &[Ecosystem::Python],
             Self::Galaxy => &[Ecosystem::Galaxy, Ecosystem::GalaxyRole],
+            Self::Maven => &[Ecosystem::Maven],
+            Self::Dart => &[Ecosystem::Dart],
+            Self::Cocoapods => &[Ecosystem::Cocoapods],
+            Self::Jsr => &[Ecosystem::Jsr],
+            Self::Go => &[Ecosystem::Go],
             Self::Plugins => &[],
         }
     }
@@ -212,6 +238,11 @@ fn open(config: &Config, kind: Kind, url: Option<&str>) -> Result<Box<dyn Regist
         Kind::Npm => Box::new(npm::Npm::new(config.publish.npm.as_ref().with_context(missing)?)?),
         Kind::Python => Box::new(python::Index::new(config.publish.python.as_ref().with_context(missing)?)?),
         Kind::Galaxy => Box::new(galaxy::Galaxy::new(config.publish.galaxy.as_ref().with_context(missing)?, url)?),
+        Kind::Maven => Box::new(maven::Central::new(config.publish.maven.as_ref().with_context(missing)?)?),
+        Kind::Dart => Box::new(dart::Pub::new(config.publish.dart.as_ref().with_context(missing)?)?),
+        Kind::Cocoapods => Box::new(cocoapods::Specs::new(config.publish.cocoapods.as_ref().with_context(missing)?, config, url)),
+        Kind::Jsr => Box::new(jsr::Jsr::new(config.publish.jsr.as_ref().with_context(missing)?)?),
+        Kind::Go => Box::new(go::Proxy::new(config.publish.go.as_ref().with_context(missing)?)?),
         Kind::Plugins => bail!("plugins are no registry of sendforth's own"),
     })
 }
@@ -256,8 +287,10 @@ pub(crate) fn survey(repository: &mut Repository, config: &Config, git: &Git) ->
                     if last.is_some() {
                         repository.absent.push(package.id.clone());
                     }
-                    if presence == Presence::Nothing {
-                        warnings.push(registry.first(&package.published_name).needed(&package.published_name, registry.name()));
+                    if presence == Presence::Nothing
+                        && let Some(first) = registry.first(&package.published_name)
+                    {
+                        warnings.push(first.needed(&package.published_name, registry.name()));
                     }
                 }
                 Err(error) => {
@@ -385,7 +418,7 @@ impl PublishInput {
             }
         }
         if !report.dry_run {
-            report.notes.extend(new.iter().filter_map(|name| registry.first(name).left(name)));
+            report.notes.extend(new.iter().filter_map(|name| registry.first(name)?.left(name)));
             settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
         promote(plan, &[self.registry], &mut report)?;
@@ -420,7 +453,7 @@ fn unknown(registry: &dyn Registry, found: &[(&Release, Wanted<'_>, Vec<PathBuf>
         }
     }
     if !new.is_empty() && !registry.has_credential() {
-        let needed: Vec<String> = new.iter().map(|name| registry.first(name).needed(name, registry.name())).collect();
+        let needed: Vec<String> = new.iter().filter_map(|name| Some(registry.first(name)?.needed(name, registry.name()))).collect();
         ensure!(report.dry_run, "{}", needed.join("\n"));
         report.notes.extend(needed);
     }
@@ -493,6 +526,35 @@ fn settle<'a>(registry: &dyn Registry, versions: impl Iterator<Item = &'a Wanted
     }
 }
 
+/// Checks that a file holds what is wanted, by the name and the version that it gives itself.
+fn check_content(file: &Path, name: Option<&str>, version: Option<&str>, wanted: &Wanted<'_>) -> Result<()> {
+    let held = format!("{} {}", name.unwrap_or("nothing"), version.unwrap_or("without a version"));
+    let planned = format!("{} {}", wanted.package.published_name, wanted.version);
+    ensure!(held == planned, "{} holds {held}, and the plan has {planned}; run `sendforth pack` again", file.display());
+    Ok(())
+}
+
+/// The manifest called `wanted` at the root of a `.tar.gz`.
+fn packed_manifest(file: &Path, wanted: &str) -> Result<serde_json::Value> {
+    for entry in tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(file)?)).entries()? {
+        let mut entry = entry?;
+        // Some tools put `./` before every name.
+        let is_wanted =
+            entry.path()?.components().filter(|part| *part != std::path::Component::CurDir).collect::<PathBuf>() == Path::new(wanted);
+        if is_wanted {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)?;
+            return Ok(manifest::parse(wanted, &text)?);
+        }
+    }
+    bail!("{} holds no {wanted}", file.display())
+}
+
+/// The text of a manifest's field.
+fn field<'a>(manifest: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    manifest.get(name)?.as_str()
+}
+
 /// The one file among `files` with this name.
 fn only(files: &[PathBuf], name: &str) -> Result<Vec<PathBuf>> {
     let mut found = files.iter().filter(|file| file.file_name().is_some_and(|other| other == name));
@@ -516,11 +578,11 @@ mod tests {
 
     #[test]
     fn a_first_version_is_explained_for_each_registry() {
-        let publish = serde_json::json!({ "publish": { "cargo": {}, "npm": {}, "python": {}, "galaxy": {} } });
+        let publish = serde_json::json!({ "publish": { "cargo": {}, "npm": {}, "python": {}, "galaxy": {}, "maven": {}, "dart": {}, "jsr": {}, "go": {}, "cocoapods": { "repository": "o/specs" } } });
         let config: Config = serde_json::from_value(publish).unwrap();
         let needed = |kind| {
             let registry = open(&config, kind, None).unwrap();
-            registry.first("demo").needed("demo", registry.name())
+            registry.first("demo").unwrap().needed("demo", registry.name())
         };
         let cargo = needed(Kind::Cargo);
         assert!(
@@ -536,7 +598,19 @@ mod tests {
             "{python}"
         );
         assert!(needed(Kind::Galaxy).contains("ANSIBLE_GALAXY_TOKEN"));
-        let left = open(&config, Kind::Cargo, None).unwrap().first("demo").left("demo").unwrap();
-        assert!(left.contains("https://crates.io/crates/demo/settings"), "{left}");
+        let maven = needed(Kind::Maven);
+        assert!(
+            maven.contains("https://central.sonatype.com/publishing/namespaces") && maven.contains("MAVEN_CENTRAL_PASSWORD"),
+            "{maven}"
+        );
+        assert!(needed(Kind::Dart).contains("dart pub publish"));
+        assert!(needed(Kind::Cocoapods).contains("SENDFORTH_TAP_TOKEN"));
+        // JSR can trust a workflow with a package that has no version yet.
+        let jsr = needed(Kind::Jsr);
+        assert!(jsr.contains("make it at https://jsr.io/new") && !jsr.contains("only a package that exists"), "{jsr}");
+        assert!(open(&config, Kind::Go, None).unwrap().first("demo").is_none());
+        let left = |kind| open(&config, kind, None).unwrap().first("demo").unwrap().left("demo").unwrap();
+        assert!(left(Kind::Cargo).contains("https://crates.io/crates/demo/settings"));
+        assert!(left(Kind::Dart).contains("https://pub.dev/packages/demo/admin"));
     }
 }

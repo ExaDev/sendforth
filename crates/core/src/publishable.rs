@@ -1,8 +1,11 @@
 //! What a registry would refuse, or nobody could install, found in the manifests before anything is tagged.
 
+mod others;
+
 use crate::config::{Ecosystem, Publish};
 use crate::manifest::{self, Files, ManifestError, Reader, join, normalise_python, parent, parse, requirement_name, strings, table, text};
 use crate::packages::Package;
+use crate::plan::Plan;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -24,15 +27,12 @@ pub fn obstacles(files: &Files, packages: &[&Package], publish: &Publish) -> Res
     let published: Vec<&Package> = packages.iter().copied().filter(|package| package.published).collect();
     let mut found = Vec::new();
     for package in &published {
-        let name = match package.ecosystem {
-            Ecosystem::Cargo => "Cargo.toml",
-            Ecosystem::Npm => "package.json",
-            Ecosystem::Python => "pyproject.toml",
-            Ecosystem::Galaxy => "galaxy.yml",
-            _ => continue,
-        };
-        let file = join(&package.directory, name).unwrap_or_default();
+        let Some(file) = package.manifest.clone() else { continue };
         let Some(source) = files.get(&file).and_then(Option::as_deref) else { continue };
+        if let Some(problems) = others::problems(files, package, &file, source)? {
+            found.extend(problems.into_iter().map(|problem| Obstacle { file: file.clone(), problem }));
+            continue;
+        }
         let checked = Checked { files, package, published: &published, manifest: parse(&file, source)? };
         let problems = match package.ecosystem {
             Ecosystem::Cargo => checked.cargo()?,
@@ -43,6 +43,28 @@ pub fn obstacles(files: &Files, packages: &[&Package], publish: &Publish) -> Res
         found.extend(problems.into_iter().map(|problem| Obstacle { file: file.clone(), problem }));
     }
     Ok(found)
+}
+
+/// Why the version that the plan gives a Go module could not be installed.
+#[must_use]
+pub fn go_versions(plan: &Plan) -> Vec<Obstacle> {
+    let modules = plan.releases.iter().filter(|release| release.package.ecosystem == Ecosystem::Go);
+    let wrong = modules.filter_map(|release| {
+        let (name, major) = (&release.package.published_name, release.version.major);
+        // The address of gopkg.in has the major version after a dot.
+        let ending = name.rsplit(['/', '.']).next().and_then(|end| end.strip_prefix('v')).and_then(|major| major.parse::<u64>().ok());
+        let problem = match ending {
+            Some(ending) if ending == major || (ending == 0 && major == 1) => return None,
+            None if major < 2 => return None,
+            _ if major < 2 => format!("the module's path is `{name}`, and Go takes {} only for one without `/v2` or higher", release.version),
+            _ => {
+                let base = if ending.is_some() { name.rsplit_once('/').map_or(name.as_str(), |(base, _)| base) } else { name };
+                format!("the next version is {}, and Go refuses it unless the module's path is `{base}/v{major}`; change it in go.mod and in the imports", release.version)
+            }
+        };
+        Some(Obstacle { file: release.package.manifest.clone().unwrap_or_default(), problem })
+    });
+    wrong.collect()
 }
 
 struct Checked<'a> {
@@ -60,7 +82,7 @@ impl Checked<'_> {
 
     /// The names of this repository's packages of one kind that never reach a registry.
     fn kept(&self) -> Result<BTreeSet<String>, ManifestError> {
-        let manifests = manifest::read(self.files, "", &[])?;
+        let manifests = manifest::read(self.files, "", &[], &|ecosystem| ecosystem == self.package.ecosystem)?;
         let kept = manifests.into_iter().filter(|other| other.ecosystem == self.package.ecosystem && !self.is_published(&other.directory));
         Ok(kept.map(|other| other.name).collect())
     }
