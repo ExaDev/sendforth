@@ -256,6 +256,15 @@ fn plugins_go_modules_and_actions_are_packages() {
 }
 
 #[test]
+fn a_workflow_that_does_not_parse_is_nobodys_product() {
+    let files = [
+        ("Cargo.toml", "[package]\nname='a'\nversion='1.0.0'\npublish=false"),
+        (".github/workflows/x.yml", "on: push\non: workflow_call\n"),
+    ];
+    assert_eq!(Fixture::new(&files).tag(&["v1.0.0"]).commit("feat: a", &[("src/lib.rs", "")]).tags(""), ["v1.1.0"]);
+}
+
+#[test]
 fn a_reusable_workflow_beside_a_package_is_not_a_package() {
     let files = [("Cargo.toml", "[package]\nname='a'\nversion='1.0.0'"), (".github/workflows/x.yml", "on: workflow_call\njobs: {}")];
     assert_eq!(Fixture::new(&files).tag(&["v1.0.0"]).touch("feat: a", "src/lib.rs").tags(""), ["v1.1.0"]);

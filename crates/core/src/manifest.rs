@@ -131,7 +131,7 @@ pub fn read(files: &Files, repository: &str, ignore: &[String]) -> Result<Vec<Ma
         found.extend(manifest);
     }
     // Beside a package, a reusable workflow is that package's own automation. It is the product only where there is nothing else to release.
-    if found.iter().all(|manifest| manifest.private) && reader.has_reusable_workflow()? {
+    if found.iter().all(|manifest| manifest.private) && reader.has_reusable_workflow() {
         found.push(reader.bare(Ecosystem::Action, ""));
     }
     Ok(found)
@@ -240,9 +240,10 @@ impl Reader<'_> {
         }
     }
 
-    fn has_reusable_workflow(&self) -> Result<bool, ManifestError> {
+    fn has_reusable_workflow(&self) -> bool {
         for path in self.files.keys().filter(|path| path.starts_with(".github/workflows/")) {
-            let Some(workflow) = self.load(path)? else { continue };
+            // GitHub cannot run a workflow that does not parse, so nobody calls it.
+            let Ok(Some(workflow)) = self.load(path) else { continue };
             let called = match workflow.get("on") {
                 Some(Value::String(event)) => event == "workflow_call",
                 Some(Value::Array(events)) => events.iter().any(|event| event == "workflow_call"),
@@ -250,10 +251,10 @@ impl Reader<'_> {
                 _ => false,
             };
             if called {
-                return Ok(true);
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 
     /// The path and content of the workspace manifest that governs the crate in `directory`.
