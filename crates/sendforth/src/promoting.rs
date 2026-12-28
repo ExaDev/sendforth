@@ -2,6 +2,7 @@
 
 use crate::forge::{Content, Forge, open};
 use crate::git::Git;
+use crate::images;
 use crate::operation::Context;
 use crate::registry::{self, KINDS};
 use crate::releasing::{is_for_some, is_newest};
@@ -56,6 +57,7 @@ pub(crate) fn outstanding(context: &Context, plan: &mut Plan) -> Result<Vec<Stri
             is_behind = tapping::is_behind(&git, &plan.brought())?;
         }
         registry::promote(plan, &KINDS, &mut report)?;
+        images::promote(&git, plan, &mut report)?;
         Ok(is_behind || report.steps.iter().any(|step| step.outcome == StepOutcome::Planned))
     };
     let channel = plan.track.as_ref().map(|track: &Track| track.channel.clone()).unwrap_or_default();
