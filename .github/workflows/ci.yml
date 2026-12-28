@@ -38,6 +38,9 @@ jobs:
       - if: runner.os == 'Linux'
         # Installs the Linux packages in containers of the distributions.
         run: cargo test --package sendforth --lib --locked -- --ignored
+      - if: runner.os == 'Linux'
+        # Publishes a wheel that maturin made from a crate.
+        run: pipx install maturin==1.16.0 && cargo test --package sendforth --test release --locked -- --ignored
 
   lint:
     runs-on: ubuntu-24.04
@@ -58,6 +61,30 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: --deny warnings
+
+  # The packages for other languages, called from each of them.
+  libraries:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/boltffi
+            target
+          key: libraries-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: libraries-
+      - run: |
+          sudo apt-get update --quiet && sudo apt-get install --yes --quiet libclang-dev python3-venv
+          cargo install --quiet boltffi_cli --version =0.33.1 --locked --root ~/boltffi
+          python3 -m venv ~/python && ~/python/bin/pip install --quiet build setuptools wheel
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          printf '%s\n' ~/boltffi/bin ~/python/bin "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+      - run: cargo test --package sendforth --test libraries --locked -- --ignored --test-threads=1
 
   # The repository against its own rules.
   check:
