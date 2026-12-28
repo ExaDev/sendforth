@@ -79,7 +79,9 @@ fn a_fixed_group_releases_together_at_one_version() {
     let mut tags: Vec<&str> = plan.releases.iter().map(|release| release.tag.as_str()).collect();
     tags.sort_unstable();
     assert_eq!(tags, ["app-v3.1.0", "lib-v3.1.0", "solo-v3.1.0"]);
-    assert_eq!(release(&plan, "lib").causes, [Cause::Group { group: "all".to_owned(), member: "solo".to_owned() }]);
+    assert_eq!(release(&plan, "lib").causes, [Cause::Group { name: "all".to_owned(), member: "solo".to_owned() }]);
+    let cause = serde_json::to_value(&release(&plan, "lib").causes[0]).unwrap();
+    assert_eq!(cause, serde_json::json!({"kind": "group", "group": "all", "member": "solo"}));
     assert!(plan.warnings[0].contains("1.0.0, 2.0.0, 3.0.0") && plan.warnings[0].contains("3.1.0"), "{:?}", plan.warnings);
 }
 

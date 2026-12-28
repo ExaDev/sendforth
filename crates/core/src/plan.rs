@@ -213,16 +213,19 @@ pub enum Cause {
         package: String,
     },
     /// Its group releases together.
+    // C# has no type with a member of its own name, so only the JSON calls these fields `group` and `plugin`.
     Group {
-        /// The group.
-        group: String,
+        /// The group's name.
+        #[serde(rename = "group")]
+        name: String,
         /// The member whose release caused it.
         member: String,
     },
     /// A plugin asks for it.
     Plugin {
         /// The plugin's name.
-        plugin: String,
+        #[serde(rename = "plugin")]
+        name: String,
         /// Its reason.
         reason: String,
     },
@@ -449,7 +452,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             });
         };
         if state.bump < Some(request.bump) {
-            state.raise(request.bump, Cause::Plugin { plugin: plugin.clone(), reason: request.reason.clone() });
+            state.raise(request.bump, Cause::Plugin { name: plugin.clone(), reason: request.reason.clone() });
         }
     }
     spread(&packages, &mut states);
@@ -657,7 +660,7 @@ fn spread(packages: &Packages, states: &mut BTreeMap<&str, State<'_>>) {
             let Some((bump, member)) = largest else { continue };
             for target in targets.into_iter().filter(|target| *target != member) {
                 if let Some(state) = states.get_mut(target.as_str()).filter(|state| state.bump < Some(bump)) {
-                    changed |= state.raise(bump, Cause::Group { group: name.clone(), member: member.clone() });
+                    changed |= state.raise(bump, Cause::Group { name: name.clone(), member: member.clone() });
                 }
             }
         }
