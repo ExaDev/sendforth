@@ -42,7 +42,10 @@ pub fn command() -> Command {
         .subcommand(Command::new("mcp").about("Serve every operation to an agent over the Model Context Protocol"))
         .subcommand(Command::new("completions").about("Print a shell's completion script").arg(shells))
         .subcommand(Command::new("man").about("Write the manual pages").arg(pages));
-    ALL.iter().fold(root, |root, operation| root.subcommand((operation.arguments)(Command::new(operation.name).about(operation.about))))
+    ALL.iter().fold(root, |root, operation| {
+        // The arguments bring the description of their own type along, so the operation's comes after them.
+        root.subcommand((operation.arguments)(Command::new(operation.name)).about(operation.about).long_about(None))
+    })
 }
 
 /// Runs the command line and returns the exit code: 0 for success, 1 for a failure and 2 for arguments that make no sense.

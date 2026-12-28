@@ -119,6 +119,17 @@ fn an_mcp_client_lists_and_calls_the_tools() {
 }
 
 #[test]
+fn the_command_line_describes_each_operation() {
+    let mut command = sendforth::cli::command();
+    let help = command.render_long_help().to_string();
+    for operation in ALL {
+        assert!(help.contains(operation.about), "{}", operation.name);
+        let own = command.find_subcommand_mut(operation.name).unwrap().render_long_help().to_string();
+        assert!(own.starts_with(operation.about), "{own}");
+    }
+}
+
+#[test]
 fn the_bare_command_prints_help_where_there_is_no_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_sendforth")).stdin(Stdio::null()).output().unwrap();
     assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("Usage: sendforth"));
