@@ -2,6 +2,7 @@
 
 use anyhow::{Context as _, Result, bail};
 use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use std::io::Read as _;
@@ -12,6 +13,9 @@ const ATTEMPTS: u32 = 5;
 
 /// The longest a server may ask to be left alone, unless the caller is more patient. A longer wait is an error that names the wait.
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
+
+/// How many times a request is led on to another address.
+const REDIRECTS: usize = 10;
 
 /// The answer to a request that the server refused.
 #[derive(Debug, thiserror::Error)]
@@ -27,7 +31,10 @@ pub struct Refused {
 /// Sends requests to one service.
 #[derive(Clone, Debug)]
 pub struct Http {
-    client: Client,
+    /// For requests that only read, which may be led to another host. The credential stays behind then.
+    reader: Client,
+    /// For requests that change something.
+    writer: Client,
     authorization: Option<String>,
     patience: Duration,
 }
@@ -39,14 +46,23 @@ impl Http {
     ///
     /// Fails when the system's TLS setup cannot be read.
     pub fn new(authorization: Option<String>) -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(concat!("sendforth/", env!("CARGO_PKG_VERSION")))
-            // An upload takes as long as its size and the line allow, so only the connection has a limit.
-            .timeout(None)
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .context("the HTTP client cannot start")?;
-        Ok(Self { client, authorization, patience: LONGEST_WAIT })
+        let client = |policy| {
+            Client::builder()
+                .user_agent(concat!("sendforth/", env!("CARGO_PKG_VERSION")))
+                // An upload takes as long as its size and the line allow, so only the connection has a limit.
+                .timeout(None)
+                .connect_timeout(Duration::from_secs(30))
+                .redirect(policy)
+                .build()
+                .context("the HTTP client cannot start")
+        };
+        // Its body can hold a credential, so it never goes to another host. The other statuses would turn it into a request that changes nothing and seems to have worked.
+        let same_request = Policy::custom(|attempt| {
+            let keeps = matches!(attempt.status(), StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT);
+            let stays = attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin());
+            if keeps && stays && attempt.previous().len() < REDIRECTS { attempt.follow() } else { attempt.stop() }
+        });
+        Ok(Self { reader: client(Policy::limited(REDIRECTS))?, writer: client(same_request)?, authorization, patience: LONGEST_WAIT })
     }
 
     /// The same client, which waits for up to `patience` when a server asks it to.
@@ -68,9 +84,11 @@ impl Http {
     ///
     /// Fails with [`Refused`] when the server refuses, and otherwise when it cannot be reached.
     pub fn send(&self, method: &Method, url: &str, prepare: &dyn Fn(RequestBuilder) -> Result<RequestBuilder>) -> Result<Response> {
+        let reads = *method == Method::GET || *method == Method::HEAD;
+        let client = if reads { &self.reader } else { &self.writer };
         let mut attempt = 1;
         loop {
-            let mut request = self.client.request(method.clone(), url);
+            let mut request = client.request(method.clone(), url);
             if let Some(authorization) = &self.authorization {
                 request = request.header("authorization", authorization);
             }
@@ -80,14 +98,14 @@ impl Http {
                 Ok(response) if response.status().is_success() || response.status().is_redirection() => None,
                 Ok(response) => busy(method, response, attempt),
                 // A request that changes something may have arrived although its answer did not, so only the others are sent again.
-                Err(_) => (*method == Method::GET || *method == Method::HEAD).then(|| backoff(attempt)),
+                Err(_) => reads.then(|| backoff(attempt)),
             };
             match wait {
                 Some(wait) if attempt < ATTEMPTS && wait <= self.patience => std::thread::sleep(wait),
                 _ => {
                     let response = response?;
                     let status = response.status();
-                    if status.is_client_error() || status.is_server_error() {
+                    if status.is_client_error() || status.is_server_error() || (status.is_redirection() && !reads) {
                         return Err(Refused { method: method.clone(), url: url.to_owned(), status, message: explain(response) }.into());
                     }
                     return Ok(response);
@@ -222,4 +240,62 @@ pub fn check_private(url: &str) -> Result<()> {
         bail!("`{url}` is not encrypted, so no credential is sent to it");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tiny_http::{Header, Response, Server};
+
+    /// The requests that a server got, each with whether it had a credential.
+    type Requests = Arc<Mutex<Vec<(String, bool)>>>;
+
+    /// A server that leads `/away/<status>` to `target` and `/here/<status>` to itself, and answers `{}` otherwise. Returns its address and the requests it got.
+    fn serve(target: &str) -> (String, Requests) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let (seen, target) = (Arc::new(Mutex::new(Vec::new())), target.to_owned());
+        let shared = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let authorised = request.headers().iter().any(|header| header.field.equiv("authorization"));
+                shared.lock().unwrap().push((format!("{} {}", request.method(), request.url()), authorised));
+                let parts: Vec<String> = request.url().split('/').map(str::to_owned).collect();
+                let response = Response::from_string("{}");
+                let response = match parts.as_slice() {
+                    [_, place, status] => {
+                        let to = if place == "away" { format!("{target}/there") } else { "/there".to_owned() };
+                        let location = Header::from_bytes("location", to).unwrap();
+                        response.with_status_code(status.parse::<u16>().unwrap()).with_header(location)
+                    }
+                    _ => response,
+                };
+                request.respond(response).ok();
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_change_is_not_led_to_another_host() {
+        let (other, seen) = serve("");
+        let (url, own) = serve(&other);
+        let http = Http::new(Some("secret".to_owned())).unwrap();
+        let body = serde_json::json!({ "token": "secret" });
+        for method in [Method::POST, Method::PUT] {
+            for status in [301, 302, 303, 307, 308] {
+                assert!(http.json::<serde_json::Value>(&method, &format!("{url}/away/{status}"), &body).is_err(), "{method} {status}");
+            }
+            for status in [301, 302, 303] {
+                assert!(http.json::<serde_json::Value>(&method, &format!("{url}/here/{status}"), &body).is_err(), "{method} {status}");
+            }
+            // A renamed repository is somewhere else on the same host.
+            assert!(http.json::<serde_json::Value>(&method, &format!("{url}/here/307"), &body).is_ok());
+        }
+        assert_eq!(*seen.lock().unwrap(), []);
+        assert!(own.lock().unwrap().contains(&("PUT /there".to_owned(), true)));
+        assert!(http.get::<serde_json::Value>(&format!("{url}/away/302")).is_ok());
+        assert_eq!(*seen.lock().unwrap(), [("GET /there".to_owned(), false)]);
+    }
 }
