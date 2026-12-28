@@ -6,10 +6,17 @@ use serde_json::{Value, json};
 use sigstore_oidc::IdentityToken;
 use sigstore_sign::SigningContext;
 
-/// An identity for the public signing service. `None` where there is none, and for a private repository, whose name the public log would show.
+/// The claims in which GitHub and GitLab say who can see the repository.
+const VISIBILITY: [&str; 2] = ["repository_visibility", "project_visibility"];
+
+/// An identity for the public signing service. `None` where there is none, and unless it says that the repository is public, because the public log shows the repository's name.
 fn signer() -> Result<Option<String>> {
-    let token = identity::token("sigstore", "SIGSTORE_ID_TOKEN")?;
-    Ok(token.filter(|token| identity::claim(token, "repository_visibility").is_none_or(|visibility| visibility == "public")))
+    Ok(identity::token("sigstore", "SIGSTORE_ID_TOKEN")?.filter(|token| is_public(token)))
+}
+
+/// Whether the token says that everyone can see the repository.
+fn is_public(token: &str) -> bool {
+    VISIBILITY.iter().any(|name| identity::claim(token, name).is_some_and(|visibility| visibility == "public"))
 }
 
 /// Signs a statement about one file, and returns the bundle that proves it.
@@ -82,4 +89,21 @@ pub fn publication(file: &str, sha256: &str) -> Result<Option<Value>> {
         },
         "envelope": { "statement": part("/dsseEnvelope/payload")?, "signature": part("/dsseEnvelope/signatures/0/sig")? },
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    #[test]
+    fn only_a_repository_that_says_it_is_public_gets_into_the_public_log() {
+        let public = |claims: Value| is_public(&format!("e30.{}.c2ln", URL_SAFE_NO_PAD.encode(claims.to_string())));
+        assert!(public(json!({ "repository_visibility": "public" })));
+        assert!(public(json!({ "project_visibility": "public" })));
+        for claims in [json!({ "repository_visibility": "private" }), json!({ "project_visibility": "internal" }), json!({})] {
+            assert!(!public(claims.clone()), "{claims}");
+        }
+    }
 }
