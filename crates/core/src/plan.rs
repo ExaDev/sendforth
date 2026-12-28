@@ -6,6 +6,7 @@ use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
 use crate::config::{CommitMode, Config, FirstRelease, Group, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::packages::{Package, Packages, PackagesError};
+use crate::plugin::{AddedNotes, BumpRequest, Participant};
 use crate::tag::TagFormat;
 use crate::template::Templates;
 use crate::version::{self, Bump};
@@ -47,6 +48,12 @@ pub struct Repository {
     /// The ids of the packages whose last release their registry does not have.
     #[serde(default)]
     pub absent: Vec<String>,
+    /// What plugins want to release, each with the plugin's name.
+    #[serde(default)]
+    pub requests: Vec<(String, BumpRequest)>,
+    /// What plugins add to the notes.
+    #[serde(default)]
+    pub added: Vec<AddedNotes>,
 }
 
 impl Repository {
@@ -95,6 +102,9 @@ pub struct Plan {
     pub jobs: Vec<Job>,
     /// What a person should know before going ahead.
     pub warnings: Vec<String>,
+    /// The plugins, in the order of the configuration's `plugins`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Participant>,
     /// The templates of the notes and the changelog.
     #[serde(default, skip_serializing_if = "Templates::is_empty")]
     pub templates: Templates,
@@ -122,13 +132,16 @@ pub struct Release {
     pub causes: Vec<Cause>,
     /// The commits the notes are made from, newest first.
     pub commits: Vec<Entry>,
+    /// Markdown that plugins add to the notes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
 }
 
 impl Release {
     /// A release that was made before, without its reasons and commits.
     fn before(package: Package, released: Released) -> Self {
         let Released { version, tag, .. } = released;
-        Self { package, previous: None, version, bump: None, tag, causes: Vec::new(), commits: Vec::new() }
+        Self { package, previous: None, version, bump: None, tag, causes: Vec::new(), commits: Vec::new(), added: Vec::new() }
     }
 }
 
@@ -205,6 +218,13 @@ pub enum Cause {
         group: String,
         /// The member whose release caused it.
         member: String,
+    },
+    /// A plugin asks for it.
+    Plugin {
+        /// The plugin's name.
+        plugin: String,
+        /// Its reason.
+        reason: String,
     },
 }
 
@@ -291,6 +311,16 @@ pub enum PlanError {
     /// The branches are not usable, or the next version does not belong on this one.
     #[error(transparent)]
     Branch(#[from] ChannelError),
+    /// A plugin named a package that does not exist.
+    #[error("the plugin `{plugin}` asks for a release of `{package}`, which is not a package of this repository; the packages are {known}")]
+    UnknownPackage {
+        /// The plugin.
+        plugin: String,
+        /// The name.
+        package: String,
+        /// The ids that exist.
+        known: String,
+    },
     /// The next version already has a tag that is not part of this history.
     #[error("`{package}` would be released as {tag}, but that tag already exists at {commit}, which is not in the history of {head}")]
     TagExists {
@@ -410,6 +440,18 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         let leading = held.filter(|version| !version.pre.is_empty()).max();
         states.insert(&package.id, State { package, last, bump, causes, commits: entries, tagged, leading });
     }
+    for (plugin, request) in repository.requests.iter().filter(|_| listed) {
+        let Some(state) = states.get_mut(request.package.as_str()) else {
+            return Err(PlanError::UnknownPackage {
+                plugin: plugin.clone(),
+                package: request.package.clone(),
+                known: packages.ordered.iter().map(|package| package.id.as_str()).collect::<Vec<_>>().join(", "),
+            });
+        };
+        if state.bump < Some(request.bump) {
+            state.raise(request.bump, Cause::Plugin { plugin: plugin.clone(), reason: request.reason.clone() });
+        }
+    }
     spread(&packages, &mut states);
     check_unclaimed(config, &history, &states)?;
 
@@ -438,6 +480,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         unchanged: Vec::new(),
         jobs: Vec::new(),
         warnings,
+        plugins: Vec::new(),
         templates: Templates::default(),
         config_file: None,
         config: config.clone(),
@@ -479,6 +522,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             tag,
             causes: state.causes.into_iter().collect(),
             commits: state.commits,
+            added: repository.added.iter().filter(|notes| notes.package == package.id).map(|notes| notes.markdown.clone()).collect(),
         });
     }
     let ids: Vec<(&str, &str)> = packages.ordered.iter().map(|package| (package.id.as_str(), package.name.as_str())).collect();

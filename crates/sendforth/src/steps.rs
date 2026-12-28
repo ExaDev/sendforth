@@ -4,9 +4,12 @@ use crate::forge::{self, Forge};
 use crate::git::{Author, Git};
 use crate::hooks;
 use crate::operation::Context;
+use crate::plugins;
 use anyhow::{Context as _, Result, bail, ensure};
 use schemars::JsonSchema;
 use sendforth_core::plan::{FORMAT, Plan};
+use sendforth_core::plugin::{Call, PluginStep};
+pub use sendforth_core::plugin::{Step, StepOutcome};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
@@ -22,27 +25,6 @@ pub struct Report {
     /// What a person should know or still has to do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-}
-
-/// One thing that a step did.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Step {
-    /// What it is.
-    pub action: String,
-    /// What became of it.
-    pub outcome: StepOutcome,
-}
-
-/// What became of one thing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum StepOutcome {
-    /// It was done now.
-    Done,
-    /// It had been done before.
-    Already,
-    /// It would be done without `--dry-run`.
-    Planned,
 }
 
 impl Report {
@@ -159,6 +141,11 @@ impl Session {
         Ok(())
     }
 
+    /// Lets the plugins do their share of a step, and returns the files that they made.
+    pub fn plugins(&mut self, step: PluginStep, call: impl Fn(Box<Plan>) -> Call) -> Result<Vec<String>> {
+        plugins::take_part(self.git.directory(), &self.plan, &mut self.report, step, call)
+    }
+
     /// Checks that the checkout is at the planned commit.
     pub fn check_head(&self) -> Result<()> {
         let head = self.git.commit_of("HEAD").context("the repository has no commit")?;
@@ -166,7 +153,7 @@ impl Session {
         Ok(())
     }
 
-    /// Does `work`. When it fails, runs the failure hooks and opens the failure issue, and then fails with the reason `work` gave.
+    /// Does `work`. When it fails, runs the failure hooks, tells the plugins and opens the failure issue, and then fails with the reason `work` gave.
     pub fn guard(mut self, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Report> {
         let Err(error) = work(&mut self) else { return Ok(self.report) };
         if self.report.dry_run {
@@ -178,6 +165,7 @@ impl Session {
         for command in &self.plan.config.hooks.failed {
             also.extend(hooks::run(self.git.directory(), command, &self.plan, &self.plan_file, step, &more).err());
         }
+        also.extend(plugins::failed(self.git.directory(), &self.plan, step, &reason).err());
         if self.plan.config.release.failure_issue {
             let tags = self.plan.units().iter().map(|unit| unit.tag.to_owned()).collect::<Vec<_>>().join(", ");
             let text = format!("`sendforth {step}` failed while releasing {tags} from {}:\n\n```text\n{reason}\n```\n", self.plan.head);

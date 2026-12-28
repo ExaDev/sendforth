@@ -108,6 +108,26 @@ A merge from `beta` into `main` makes the full release. A merge from `next` give
 
 `notes.template` and `changelog.template` name files with [Jinja](https://docs.rs/minijinja/latest/minijinja/syntax/index.html) templates, which write the notes and the changelog's sections in place of the default. `sendforth schema template` shows what they can use.
 
+### Hooks and plugins
+
+A hook is a shell command at a point of a release. All it can say is that it worked or failed.
+
+A plugin is a program in any language that takes part in the steps it chooses: `plan`, `prepare`, `build`, `release`, `upload`, `publish`, `finalise` and `failure`. It gets the whole plan and answers with data. It can raise a version, refuse a release, add notes and files, and publish somewhere else.
+
+```toml
+[[plugins]]
+command = ["python3", "tools/announce.py"]
+options = { room = "releases" }
+```
+
+sendforth starts the program once for each call, writes one JSON object to its standard input and reads one from its standard output. The first call is `{"protocol": 1, "call": "describe", ...}`, and the answer names the plugin and its steps: `{"protocol": 1, "name": "announce", "steps": ["finalise"]}`. `sendforth schema plugin` describes every call and answer.
+
+A plugin takes its part in `finalise` when the releases are public, after the hooks in `hooks.released`. A check that must stop a release from becoming public is a hook in `hooks.before_public`.
+
+No plugin starts in `publish cargo`, `npm`, `python` or `galaxy`, because such a job holds the identity that publishes. So `failure` does not report a failed upload to a registry.
+
+A step can run again, so a plugin looks at what exists before it changes anything. When `dry_run` is true, it only says what it would do.
+
 ### Updates
 
 `sendforth update` takes new versions of the actions, crates, npm packages, Python distributions, Go modules and Claude Code plugins that a repository depends on, and opens a pull request for each update or group of them. It does nothing until the configuration names a kind:

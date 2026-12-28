@@ -150,7 +150,7 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
             name => (Some(name), Value::Null),
         };
         let Some(name) = name.and_then(Value::as_str) else {
-            notes.push("a plugin written in the configuration itself is not converted; what it did can be a command in `hooks`".to_owned());
+            notes.push("a plugin written in the configuration itself is not converted; what it did can be a command in `hooks` or a program in `plugins`".to_owned());
             continue;
         };
         match name {
@@ -177,7 +177,8 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
             }
             // Finding the packages of a repository and what depends on what is sendforth's own work.
             _ if name.contains("workspace") => {}
-            _ => notes.push(format!("the plugin `{name}` is not converted; what it did can be a command in `hooks`")),
+            _ => notes
+                .push(format!("the plugin `{name}` is not converted; what it did can be a command in `hooks` or a program in `plugins`")),
         }
     }
     settings

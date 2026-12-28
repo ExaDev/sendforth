@@ -12,6 +12,7 @@ use sendforth_core::config::Config;
 use sendforth_core::filter;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::Plan;
+use sendforth_core::plugin::Protocol;
 use sendforth_core::publishable::obstacles;
 use sendforth_core::template::TemplateData;
 use serde::{Deserialize, Serialize};
@@ -229,6 +230,8 @@ pub enum Described {
     Configuration,
     /// The plan file.
     Plan,
+    /// What a plugin reads, and what it answers to each call.
+    Plugin,
     /// What a template of the notes or the changelog can use.
     Template,
 }
@@ -249,7 +252,7 @@ pub struct JsonSchemaDocument(Map<String, Value>);
 
 impl Operation for ShowSchema {
     const NAME: &'static str = "schema";
-    const ABOUT: &'static str = "Print the JSON Schema of the configuration, a plan or a template";
+    const ABOUT: &'static str = "Print the JSON Schema of the configuration, a plan, a plugin or a template";
     const EFFECT: Effect = Effect::Read;
     type Input = SchemaInput;
     type Output = JsonSchemaDocument;
@@ -258,6 +261,7 @@ impl Operation for ShowSchema {
         let schema = match input.of {
             Described::Configuration => configuration::schema(),
             Described::Plan => configuration::schema_of::<Plan>(),
+            Described::Plugin => configuration::schema_of::<Protocol>(),
             Described::Template => configuration::schema_of::<TemplateData>(),
         };
         Ok(JsonSchemaDocument(schema.as_object().cloned().context("the schema is not an object")?))

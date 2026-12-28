@@ -13,6 +13,7 @@ use sendforth_core::build::{Prepared, RECORD, Record};
 use sendforth_core::config::{BuildKind, MovingTag};
 use sendforth_core::filter;
 use sendforth_core::plan::Plan;
+use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::unit::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +141,9 @@ impl Operation for Upload {
             let scratch = tempfile::tempdir()?;
             let units: Vec<String> = session.plan.units().iter().map(|unit| unit.tag.to_owned()).collect();
             let mut releases: BTreeMap<String, Option<Published>> = BTreeMap::new();
+            // The record of a build is only for `finalise`.
+            let made = files.iter().filter(|(name, _)| !name.ends_with(RECORD));
+            let paths = made.map(|(_, file)| Ok(std::path::absolute(file)?.display().to_string())).collect::<Result<Vec<_>>>()?;
             for (name, file) in files {
                 let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
                 let by_name = match records.get(&name) {
@@ -174,7 +178,7 @@ impl Operation for Upload {
                     None => bail!("there is no release {tag} yet; `sendforth release` makes it"),
                 }
             }
-            Ok(())
+            session.plugins(PluginStep::Upload, |plan| Call::Upload { plan, files: paths.clone() }).map(|_| ())
         })
     }
 }
@@ -236,7 +240,8 @@ impl Operation for Finalise {
             if plan.releases.is_empty() {
                 return Ok(());
             }
-            session.hooks("released", &plan.config.hooks.released, &[])
+            session.hooks("released", &plan.config.hooks.released, &[])?;
+            session.plugins(PluginStep::Finalise, |plan| Call::Finalise { plan }).map(|_| ())
         })
     }
 }
@@ -266,8 +271,8 @@ fn recorded(forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published
     let mut wanted = BTreeSet::new();
     for (job, record) in &jobs {
         // Wheels go to an index, and a release has them only when the workflow uploads them. Then it has those of every target.
-        let is_used =
-            job.build.kind == BuildKind::Command || jobs.iter().any(|(other, record)| other.name == job.name && has(record).is_some());
+        let is_used = !matches!(job.build.kind, BuildKind::Maturin | BuildKind::Poetry)
+            || jobs.iter().any(|(other, record)| other.name == job.name && has(record).is_some());
         if !is_used {
             continue;
         }

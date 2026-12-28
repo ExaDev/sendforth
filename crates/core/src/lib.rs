@@ -20,6 +20,7 @@ pub mod notes;
 pub mod packages;
 pub mod pattern;
 pub mod plan;
+pub mod plugin;
 pub mod publishable;
 pub mod rewrite;
 mod ruby;

@@ -17,6 +17,7 @@ use sendforth_core::build::{Prepared, Record};
 use sendforth_core::config::{ArchiveFormat, BuildKind, Checksums, SelfExtracting, SelfExtractingCompression, Upx};
 use sendforth_core::pattern::Pattern;
 use sendforth_core::plan::Plan;
+use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::target::{Arch, compiled_targets};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -89,6 +90,7 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
     let job = Prepared::new(&plan, &name, &input.target)?;
     write_manifests(session)?;
     let output = std::path::absolute(&input.output)?;
+    let call = |plan| Call::Build { plan, build: name.clone(), target: input.target.clone(), output: output.display().to_string() };
     let root = session.git.directory().to_owned();
     let compiled = tempfile::tempdir()?;
     let Some(made) = session.report.act(format!("compile {name} for {}", input.target), || {
@@ -96,12 +98,12 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         compile(&job, &plan, &root, compiled.path(), &output)
     })?
     else {
-        for file in job.assets() {
+        for file in job.assets().into_iter().chain(session.plugins(PluginStep::Build, call)?) {
             session.report.act(format!("write {file}"), || Ok(()))?;
         }
         return Ok(());
     };
-    let made = match made {
+    let mut made = match made {
         Made::Programs(mut programs) => {
             if let Some(settings) = job.build.upx.as_ref().filter(|_| job.is_compressed()) {
                 let place = compiled.path().join("upx");
@@ -129,6 +131,11 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
         Made::Files(files) => files,
     };
+    for file in session.plugins(PluginStep::Build, call)? {
+        let path = output.join(&file);
+        ensure!(path.is_file(), "a plugin says that it wrote {}, which does not exist", path.display());
+        made.push(path);
+    }
     let mut names = Vec::new();
     for path in made {
         let file = path.file_name().context("a file has no name")?.to_string_lossy().into_owned();

@@ -70,7 +70,7 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     if [&crates, &npm, &python, &galaxy].iter().all(|releases| releases.is_empty()) {
         return Ok(());
     }
-    write_manifests(session)?;
+    let written = write_manifests(session)?;
     let root = session.git.directory().to_owned();
     let named = |release: &Release| format!("pack {} {}", release.package.id, release.version);
     if !session.report.dry_run {
@@ -88,13 +88,13 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     }
     for release in galaxy {
         let git = session.git.clone();
-        session.report.act(named(release), || pack_collection(&git, &plan, release, output))?;
+        session.report.act(named(release), || pack_collection(&git, &plan, &written, release, output))?;
     }
     Ok(())
 }
 
-/// Packs an Ansible collection from a copy of what the repository holds of it. Ansible's own tool takes every file it finds, and the working tree has the plan and the packages in it.
-fn pack_collection(git: &Git, plan: &Plan, release: &Release, output: &Path) -> Result<()> {
+/// Packs an Ansible collection from a copy of what the repository holds of it and what the release has `written`. Ansible's own tool takes every file it finds, and the working tree has the plan and the packages in it.
+fn pack_collection(git: &Git, plan: &Plan, written: &BTreeSet<String>, release: &Release, output: &Path) -> Result<()> {
     let copy = tempfile::tempdir()?;
     let extra = filter::globs(plan.config.commit.files.iter().map(String::as_str))?;
     let listed = |arguments: &[&str]| -> Result<Vec<String>> {
@@ -106,7 +106,11 @@ fn pack_collection(git: &Git, plan: &Plan, release: &Release, output: &Path) -> 
             .collect())
     };
     let mut paths = listed(&["ls-files", "-z"])?;
-    paths.extend(listed(&["ls-files", "--others", "--exclude-standard", "-z"])?.into_iter().filter(|path| extra.is_match(path)));
+    paths.extend(
+        listed(&["ls-files", "--others", "--exclude-standard", "-z"])?
+            .into_iter()
+            .filter(|path| extra.is_match(path) || written.contains(path)),
+    );
     let directory = &release.package.directory;
     for path in paths {
         let inside =

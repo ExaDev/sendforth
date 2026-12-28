@@ -2,6 +2,7 @@
 
 use super::{BuildKind, Jvm, SelfExtracting, Upx};
 use crate::pattern::Pattern;
+use crate::plugin::PluginOptions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -156,6 +157,19 @@ pub struct Hooks {
     /// When a step fails, with the reason in `SENDFORTH_ERROR`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+}
+
+/// A program that takes part in the steps of a release.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettings {
+    /// The program and its arguments. A program named with a `/` is a file of the repository, by its path from the root.
+    #[schemars(length(min = 1))]
+    pub command: Vec<String>,
+    /// Settings of the plugin's own, which it gets with every call. They are part of the plan file, so a secret belongs in the environment instead.
+    #[serde(default, skip_serializing_if = "PluginOptions::is_empty")]
+    pub options: PluginOptions,
 }
 
 /// A platform to build for: a Rust target triple, or a triple with the runner to use.

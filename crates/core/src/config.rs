@@ -96,6 +96,9 @@ pub struct Config {
     pub changelog: Option<Changelog>,
     /// Commands to run at points of a release.
     pub hooks: Hooks,
+    /// Programs that take part in the steps of a release, in the order they are asked. Where a hook is a command that works or fails, a plugin gets the plan as data and answers with data: it can raise a version, refuse a release, add notes and files, and say what it did or would do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginSettings>,
     /// What to compile, by name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub build: BTreeMap<String, Build>,

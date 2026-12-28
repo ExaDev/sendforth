@@ -112,6 +112,8 @@ impl Fixture {
             commits,
             files: self.files.iter().map(|(path, text)| (path.clone(), Some(text.clone()))).collect(),
             absent: Vec::new(),
+            requests: Vec::new(),
+            added: Vec::new(),
         }
     }
 

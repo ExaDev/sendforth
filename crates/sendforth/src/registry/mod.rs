@@ -15,6 +15,7 @@ use crate::configuration::{self, Source};
 use crate::git::Git;
 use crate::http::{asked_to_wait, check_private};
 use crate::operation::{Context, Effect, Operation};
+use crate::plugins;
 use crate::steps::{Report, read_plan};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Args, ValueEnum};
@@ -27,6 +28,7 @@ use sendforth_core::config::{Config, Ecosystem};
 use sendforth_core::manifest;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release, Repository, last_releases};
+use sendforth_core::plugin::{Call, PluginStep};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -151,9 +153,11 @@ pub enum Kind {
     Python,
     /// Ansible Galaxy, or the server that the configuration names.
     Galaxy,
+    /// Whatever the plugins that take part in this step publish to.
+    Plugins,
 }
 
-/// Every registry.
+/// Every registry that sendforth itself knows.
 pub(crate) const KINDS: [Kind; 4] = [Kind::Cargo, Kind::Npm, Kind::Python, Kind::Galaxy];
 
 impl Kind {
@@ -164,6 +168,7 @@ impl Kind {
             Self::Npm => &[Ecosystem::Npm],
             Self::Python => &[Ecosystem::Python],
             Self::Galaxy => &[Ecosystem::Galaxy, Ecosystem::GalaxyRole],
+            Self::Plugins => &[],
         }
     }
 
@@ -174,7 +179,7 @@ impl Kind {
 
 impl Display for Kind {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        self.ecosystems().first().map_or(Ok(()), |ecosystem| formatter.write_str(ecosystem.as_str()))
+        formatter.write_str(self.ecosystems().first().map_or("plugins", |ecosystem| ecosystem.as_str()))
     }
 }
 
@@ -204,6 +209,7 @@ fn open(config: &Config, kind: Kind, url: Option<&str>) -> Result<Box<dyn Regist
         Kind::Npm => Box::new(npm::Npm::new(config.publish.npm.as_ref().with_context(missing)?)?),
         Kind::Python => Box::new(python::Index::new(config.publish.python.as_ref().with_context(missing)?)?),
         Kind::Galaxy => Box::new(galaxy::Galaxy::new(config.publish.galaxy.as_ref().with_context(missing)?, url)?),
+        Kind::Plugins => bail!("plugins are no registry of sendforth's own"),
     })
 }
 
@@ -319,18 +325,36 @@ impl Operation for Publish {
 
     fn run(input: PublishInput, context: &Context) -> Result<Report> {
         // There is no checkout where the credentials are, so this reads the plan and the packages and nothing else.
-        let directory = context.directory.clone().unwrap_or_default();
+        let directory = std::path::absolute(context.directory.as_deref().unwrap_or(Path::new(".")))?;
         let plan = read_plan(&directory.join(&input.plan))?;
-        let mut report = Report { dry_run: context.dry_run, ..Report::default() };
-        let releases: Vec<&Release> = plan.pending().filter(|release| input.registry.takes(&release.package)).collect();
+        match input.publish(&plan, &directory, context.dry_run) {
+            // The job of a registry holds the identity that publishes, so nothing from the repository starts there.
+            Err(error) if input.registry == Kind::Plugins && !context.dry_run => {
+                match plugins::failed(&directory, &plan, Self::NAME, &format!("{error:#}")) {
+                    Ok(()) => Err(error),
+                    Err(also) => bail!("{error:#} (and reporting it failed: {also:#})"),
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+impl PublishInput {
+    fn publish(&self, plan: &Plan, directory: &Path, dry_run: bool) -> Result<Report> {
+        let mut report = Report { dry_run, ..Report::default() };
+        if self.registry == Kind::Plugins {
+            return through_plugins(directory, plan, &self.files, report);
+        }
+        let releases: Vec<&Release> = plan.pending().filter(|release| self.registry.takes(&release.package)).collect();
         if releases.is_empty() {
-            promote(&plan, &[input.registry], &mut report)?;
+            promote(plan, &[self.registry], &mut report)?;
             return Ok(report);
         }
-        let registry = open(&plan.config, input.registry, plan.url.as_deref())?;
+        let registry = open(&plan.config, self.registry, plan.url.as_deref())?;
         registry.check()?;
         let ids: Vec<(&str, &str)> = plan.packages().collect();
-        let files = collect(&directory, &input.files)?;
+        let files = collect(directory, &self.files)?;
         // Everything is found before anything is sent, because an upload cannot be taken back.
         let mut found = Vec::new();
         for release in &releases {
@@ -341,10 +365,10 @@ impl Operation for Publish {
             found.push((*release, wanted, files));
         }
         let new = unknown(registry.as_ref(), &found, &mut report)?;
-        let mut patience = Duration::from_secs(input.wait.saturating_mul(60));
+        let mut patience = Duration::from_secs(self.wait.saturating_mul(60));
         for (index, (release, _, files)) in found.iter().enumerate() {
             let mut refusals = 0;
-            while let Err(error) = registry.publish(&plan, release, files, &mut report) {
+            while let Err(error) = registry.publish(plan, release, files, &mut report) {
                 let Some(asked) = asked_to_wait(&error) else { return Err(error) };
                 // A server that names no time is asked less and less often.
                 let pause = asked.max(Duration::from_secs(1 << refusals.min(LONGEST_PAUSE)));
@@ -361,9 +385,27 @@ impl Operation for Publish {
             report.notes.extend(new.iter().filter_map(|name| registry.first(name).left(name)));
             settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
-        promote(&plan, &[input.registry], &mut report)?;
+        promote(plan, &[self.registry], &mut report)?;
         Ok(report)
     }
+}
+
+/// Lets the plugins publish.
+fn through_plugins(directory: &Path, plan: &Plan, files: &[PathBuf], mut report: Report) -> Result<Report> {
+    if plan.pending().next().is_none() {
+        return Ok(report);
+    }
+    let takes_part = plan.plugins.iter().any(|plugin| plugin.steps.contains(&PluginStep::Publish));
+    ensure!(takes_part, "no plugin of this plan takes part in `publish`");
+    let mut plan = plan.clone();
+    if plan.proposed {
+        // Only the versions that were tagged before can be published now.
+        plan.releases.clear();
+    }
+    let files: Vec<String> = collect(directory, files)?.iter().map(|path| path.display().to_string()).collect();
+    let call = |plan| Call::Publish { plan, files: files.clone() };
+    plugins::take_part(directory, &plan, &mut report, PluginStep::Publish, call)?;
+    Ok(report)
 }
 
 /// The packages among `found` that the registry does not know. Fails when there is no credential for one, before anything is sent.
