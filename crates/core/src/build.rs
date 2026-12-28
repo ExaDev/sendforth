@@ -1,9 +1,9 @@
 //! What the builds of a plan are and what their files are called.
 
-use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, LinuxFormat};
+use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, Makes};
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
-use crate::target::{Os, Target, UnknownTarget};
+use crate::target::{Arch, Os, Target, UnknownTarget};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +128,25 @@ pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpubli
     Ok(jobs)
 }
 
+impl Build {
+    /// What the build makes.
+    #[must_use]
+    pub const fn makes(&self) -> Makes {
+        match self.kind {
+            BuildKind::Cargo | BuildKind::Go | BuildKind::Zig | BuildKind::Bun | BuildKind::Deno | BuildKind::NativeImage => {
+                Makes::Programs
+            }
+            BuildKind::Jlink => Makes::Tree,
+            BuildKind::Jpackage => match self.jvm.package {
+                JvmPackage::AppImage => Makes::Tree,
+                package => Makes::File(package.as_str()),
+            },
+            BuildKind::Ko => Makes::File("tar"),
+            BuildKind::Maturin | BuildKind::Poetry | BuildKind::SourceRpm | BuildKind::Command => Makes::Unknown,
+        }
+    }
+}
+
 /// One job with everything that decides its files.
 #[derive(Clone, Debug)]
 pub struct Prepared<'a> {
@@ -171,7 +190,12 @@ impl<'a> Prepared<'a> {
         self.render_as(self.name, pattern)
     }
 
-    fn render_as(&self, name: &str, pattern: &crate::pattern::Pattern) -> Result<String, BuildError> {
+    /// Fills a name's placeholders with this job's values, with another word for `{name}`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name holds an unknown placeholder.
+    pub fn render_as(&self, name: &str, pattern: &crate::pattern::Pattern) -> Result<String, BuildError> {
         let version = self.release.version.to_string();
         let values = [
             ("name", name),
@@ -201,7 +225,7 @@ impl<'a> Prepared<'a> {
     /// The archive's file name, or `None` when the build makes no archive.
     #[must_use]
     pub fn archive(&self) -> Option<String> {
-        if !matches!(self.build.kind, BuildKind::Cargo | BuildKind::Go) {
+        if !matches!(self.build.makes(), Makes::Programs | Makes::Tree) {
             return None;
         }
         match self.format() {
@@ -209,6 +233,31 @@ impl<'a> Prepared<'a> {
             ArchiveFormat::Zip => Some(format!("{}.zip", self.stem)),
             ArchiveFormat::None => None,
         }
+    }
+
+    /// The name of the one file that a build makes which has neither programs nor a directory.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        if let Makes::File(extension) = self.build.makes() { Some(format!("{}.{extension}", self.stem)) } else { None }
+    }
+
+    /// The file name of the archive that unpacks itself, for a target whose systems have a shell.
+    #[must_use]
+    pub fn self_extracting(&self) -> Option<String> {
+        let packed = matches!(self.build.makes(), Makes::Programs | Makes::Tree) && self.target.os != Os::Windows;
+        (packed && self.build.self_extracting.is_some()).then(|| format!("{}.run", self.stem))
+    }
+
+    /// Whether UPX compresses the job's programs.
+    #[must_use]
+    pub fn is_compressed(&self) -> bool {
+        self.build.upx.as_ref().is_some_and(|upx| {
+            if upx.targets.is_empty() {
+                self.target.os == Os::Linux || (self.target.os == Os::Windows && self.target.arch == Arch::X64)
+            } else {
+                upx.targets.contains(&self.target.triple)
+            }
+        })
     }
 
     /// The file name of a program that is an asset of its own.
@@ -223,7 +272,8 @@ impl<'a> Prepared<'a> {
     /// The Linux packages it makes, by format and file name.
     #[must_use]
     pub fn linux_packages(&self) -> Vec<(LinuxFormat, String)> {
-        let Some(settings) = self.build.linux.as_ref().filter(|_| self.target.os == Os::Linux) else { return Vec::new() };
+        let packed = self.target.os == Os::Linux && self.build.makes() == Makes::Programs;
+        let Some(settings) = self.build.linux.as_ref().filter(|_| packed) else { return Vec::new() };
         let name = settings.name.as_deref().unwrap_or(self.name);
         let (version, arch, machine) = (&self.release.version, self.target.arch_name(), self.target.machine());
         let file = |format| match format {
@@ -237,20 +287,20 @@ impl<'a> Prepared<'a> {
     /// The file name of the [`Record`] of what the job made, or `None` when [`Self::assets`] knows that beforehand.
     #[must_use]
     pub fn record(&self) -> Option<String> {
-        matches!(self.build.kind, BuildKind::Maturin | BuildKind::Command).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
+        (self.build.makes() == Makes::Unknown).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
     }
 
-    /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel or of a build made by commands.
+    /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel, of a source RPM or of a build made by commands.
     #[must_use]
     pub fn assets(&self) -> Vec<String> {
-        if !matches!(self.build.kind, BuildKind::Cargo | BuildKind::Go) {
-            return Vec::new();
-        }
-        let mut names: Vec<String> = match self.archive() {
-            Some(archive) => vec![archive],
-            None => self.programs().into_iter().filter_map(|program| self.bare(program).ok()).collect(),
+        let mut names: Vec<String> = match (self.build.makes(), self.archive()) {
+            (Makes::Unknown, _) => return Vec::new(),
+            (_, Some(archive)) => vec![archive],
+            (Makes::Programs, None) => self.programs().into_iter().filter_map(|program| self.bare(program).ok()).collect(),
+            _ => self.file().into_iter().collect(),
         };
         names.extend(self.linux_packages().into_iter().map(|(_, name)| name));
+        names.extend(self.self_extracting());
         if self.checksums != Checksums::One {
             let sums: Vec<String> = names.iter().map(|name| format!("{name}.sha256")).collect();
             names.extend(sums);

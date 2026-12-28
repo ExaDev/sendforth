@@ -12,9 +12,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod affected;
+mod build;
 mod publish;
 mod steps;
 pub use affected::*;
+pub use build::*;
 pub use publish::*;
 pub use steps::*;
 

@@ -8,6 +8,7 @@
     reason = "a failed step in a fixture is a failed test"
 )]
 
+mod building;
 mod github;
 mod publishing;
 mod registries;
