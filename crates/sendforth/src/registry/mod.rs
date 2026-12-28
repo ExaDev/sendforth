@@ -199,7 +199,7 @@ impl Kind {
         }
     }
 
-    fn takes(self, package: &Package) -> bool {
+    pub(crate) fn takes(self, package: &Package) -> bool {
         package.published && self.ecosystems().contains(&package.ecosystem)
     }
 }
