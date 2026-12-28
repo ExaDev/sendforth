@@ -87,7 +87,9 @@ impl Document {
     #[must_use]
     pub fn scalar(&self, node: &Node) -> Option<&str> {
         let raw = self.text.get(node.span.clone().filter(|_| node.children.is_empty())?)?;
-        Some(raw.trim_matches(['"', '\'']))
+        // A value can end in a quote of its own, as a Python requirement with a marker does.
+        let inside = |quote: &str| raw.strip_prefix(quote)?.strip_suffix(quote);
+        Some(["\"\"\"", "'''", "\"", "'"].into_iter().find_map(inside).unwrap_or(raw))
     }
 
     /// Writes `value` in place of a scalar, in the quotes it had. `value` must need no escapes, which holds for versions and version ranges.

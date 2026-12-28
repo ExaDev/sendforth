@@ -2,7 +2,7 @@
 
 use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, LinuxFormat};
 use crate::pattern::UnknownPlaceholder;
-use crate::plan::{Plan, Release};
+use crate::plan::{Plan, Release, Unpublished};
 use crate::target::{Os, Target, UnknownTarget};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ pub struct Job {
     pub target: String,
     /// The label of the CI runner.
     pub runner: String,
+    /// The commit to build, when it is not the planned one because the version was tagged before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// Why a build cannot be planned.
@@ -71,7 +74,7 @@ pub fn package_of(name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<Str
 /// # Errors
 ///
 /// Fails when a build has an unknown target or belongs to no package.
-pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release]) -> Result<Vec<Job>, BuildError> {
+pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpublished: &[Unpublished]) -> Result<Vec<Job>, BuildError> {
     let mut jobs = Vec::new();
     for (name, build) in &config.build {
         let package = package_of(name, build, ids)?;
@@ -81,11 +84,15 @@ pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release]) -> Resu
                 crate::config::BuildTarget::Detailed(detailed) => detailed.runner.clone(),
                 crate::config::BuildTarget::Triple(_) => None,
             };
-            if releases.iter().any(|release| release.package.id == package) {
+            let releases = releases.iter().any(|release| release.package.id == package);
+            // The files of the forge release were made when the version was tagged. Only a wheel goes to a registry.
+            let earlier = unpublished.iter().find(|entry| build.kind == BuildKind::Maturin && entry.release.package.id == package);
+            if releases || earlier.is_some() {
                 jobs.push(Job {
                     build: name.clone(),
                     target: target.triple.clone(),
                     runner: runner.unwrap_or_else(|| target.runner().to_owned()),
+                    commit: earlier.map(|entry| entry.commit.clone()),
                 });
             }
         }
@@ -120,7 +127,7 @@ impl<'a> Prepared<'a> {
         let (name, build) = plan.config.build.get_key_value(name).ok_or_else(unknown)?;
         let ids: Vec<(&str, &str)> = plan.packages().collect();
         let package = package_of(name, build, &ids)?;
-        let release = plan.releases.iter().find(|release| release.package.id == package).ok_or_else(unknown)?;
+        let release = plan.pending().find(|release| release.package.id == package).ok_or_else(unknown)?;
         let target = Target::parse(triple).map_err(|source| BuildError::Target { build: name.clone(), source })?;
         let mut prepared = Self { name, build, release, target, stem: String::new(), checksums: plan.config.release.checksums };
         prepared.stem = prepared.render(&build.archive.name)?;

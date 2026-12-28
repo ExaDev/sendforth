@@ -98,7 +98,7 @@ fn a_commit_and_its_revert_cancel_out() {
 #[test]
 fn a_version_tagged_outside_this_history_is_refused() {
     let mut repository = script().tag(&["v1.0.0"]).touch("fix: a", "run.sh").repository();
-    repository.tags.push(sendforth_core::history::Tag { name: "v1.0.1".to_owned(), commit: "f".repeat(40) });
+    repository.tags.push(sendforth_core::history::Tag { name: "v1.0.1".to_owned(), commit: "f".repeat(40), planned: None });
     assert!(matches!(sendforth_core::plan::plan(&repository, &crate::support::configuration("")), Err(PlanError::TagExists { .. })));
 }
 
@@ -107,4 +107,73 @@ fn a_plan_survives_being_written_and_read() {
     let plan = script().tag(&["v1.0.0"]).touch("feat(x)!: a (#4)", "run.sh").plan("tag = 'v{version}'");
     let text = serde_json::to_string(&plan).unwrap();
     assert_eq!(serde_json::from_str::<sendforth_core::plan::Plan>(&text).unwrap(), plan);
+}
+
+#[test]
+fn what_a_revert_undoes_is_what_does_not_release() {
+    let base = script().tag(&["v1.0.0"]);
+    // Undoing a merge undoes what it merged.
+    let merged = base.clone().merge("feat: a", "run.sh");
+    let repository = merged.repository();
+    let undo = format!(
+        "Revert \"Merge branch 'x'\"\n\nThis reverts commit {}, reversing\nchanges made to {}.",
+        repository.head, repository.commits[0].parents[0]
+    );
+    assert_eq!(merged.touch(&undo, "run.sh").tags(""), [""; 0]);
+    // A forge that squashes the pull request of a revert names the header and no commit.
+    let feature = base.clone().touch("feat: a (#4)", "run.sh");
+    let squashed = "Revert \"feat: a (#4)\" (#5)\n\nReverts o/r#4";
+    assert_eq!(feature.clone().touch(squashed, "run.sh").tags(""), [""; 0]);
+    assert_eq!(feature.tag(&["v1.1.0"]).touch(squashed, "run.sh").tags(""), ["v1.1.1"]);
+    // A commit that talks about a revert is not one.
+    let start = base.repository().head;
+    assert_eq!(base.clone().touch(&format!("feat: b\n\nThis reverts commit {start} in part."), "run.sh").tags(""), ["v1.1.0"]);
+    // Undoing the undoing brings the feature back.
+    let feature = base.touch("feat: a", "run.sh");
+    let undone = feature.clone().touch(&format!("Revert \"feat: a\"\n\nThis reverts commit {}.", feature.repository().head), "run.sh");
+    let again = format!("Reapply \"feat: a\"\n\nThis reverts commit {}.", undone.repository().head);
+    assert_eq!(undone.clone().touch(&again, "run.sh").tags(""), ["v1.1.0"]);
+    assert_eq!(undone.tag(&["v1.0.1"]).touch(&again, "run.sh").tags(""), ["v1.1.0"]);
+}
+
+#[test]
+fn a_package_that_starts_with_a_prerelease_goes_on_from_it() {
+    let manifest = |version: &str| format!("[package]\nname='demo'\nversion='{version}'");
+    let start = Fixture::new(&[("Cargo.toml", &manifest("1.0.0-beta.1"))]).touch("fix: a", "src/lib.rs");
+    assert_eq!(start.tags(""), ["v1.0.0-beta.1"]);
+    let later = start.tag(&["v1.0.0-beta.1"]).touch("feat: b", "src/lib.rs");
+    let plan = later.plan("");
+    assert_eq!((plan.releases[0].tag.as_str(), plan.releases[0].commits.len()), ("v1.0.0-beta.2", 1));
+    // The manifest says when the package leaves its channel, or goes on to another version.
+    assert_eq!(later.clone().commit("chore: x", &[("Cargo.toml", &manifest("1.0.0"))]).tags(""), ["v1.0.0"]);
+    assert_eq!(later.commit("chore: x", &[("Cargo.toml", &manifest("2.0.0-rc.1"))]).tags(""), ["v2.0.0-rc.1"]);
+}
+
+#[test]
+fn a_release_that_was_only_tagged_can_be_planned_again() {
+    let fixture = script().tag(&["v1.0.0"]).touch("feat: a", "run.sh");
+    let plan = fixture.plan("");
+    let mut repository = fixture.tag(&["v1.1.0"]).repository();
+    assert_eq!(repository.before_release(), None, "a person's tag is no unfinished release");
+    repository.tags[1].planned = Some(repository.head.clone());
+    let again = sendforth_core::plan::plan(&repository.before_release().unwrap(), &crate::support::configuration("")).unwrap();
+    assert_eq!(again, plan);
+}
+
+#[test]
+fn a_release_pull_request_whose_message_skips_ci_is_warned_about() {
+    let fixture = script().tag(&["v1.0.0"]).touch("feat: a", "run.sh");
+    let warnings = |more: &str| fixture.plan(&format!("[commit]\nmode = 'pull-request'\n{more}")).warnings;
+    assert_eq!(warnings(""), [""; 0]);
+    assert!(warnings("message = 'release {releases} [skip ci]'")[0].contains("do not run"));
+}
+
+#[test]
+fn a_python_version_of_two_numbers_is_a_version() {
+    let project = |version: &str| {
+        Fixture::new(&[("pyproject.toml", &format!("[project]\nname = 'demo'\nversion = '{version}'\n"))]).touch("fix: a", "demo.py")
+    };
+    assert_eq!(project("2.3").tags(""), ["v2.3.0"]);
+    let refused = project("1.2.3.4").try_plan("").unwrap_err().to_string();
+    assert!(refused.contains("pyproject.toml") && refused.contains("1.2.3.4"), "{refused}");
 }

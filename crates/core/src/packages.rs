@@ -1,7 +1,7 @@
 //! The packages a repository releases, the dependencies between them in every ecosystem, and the groups that share versions.
 
 use crate::commit::Change;
-use crate::config::{Config, Ecosystem, Group, PackageSettings, Relation, UserFacing};
+use crate::config::{Config, Ecosystem, Group, PackageSettings, Publish, Relation, UserFacing};
 use crate::filter::{self, Filter, GlobError};
 use crate::manifest::{self, Files, Inherited, Manifest, ManifestError, Reference};
 use crate::tag::TagFormat;
@@ -31,14 +31,14 @@ pub struct Package {
     pub version: Option<Version>,
     /// The file that declares the version, which other packages may share.
     pub version_file: Option<String>,
-    /// The crate whose manifest declares the version, when the package takes it from a crate it is built from.
-    pub version_crate: Option<String>,
     /// One sentence about it, from its manifest.
     pub description: Option<String>,
     /// Its licence, as an SPDX expression, from its manifest.
     pub license: Option<String>,
     /// Whether its manifest keeps it off its registry. It is versioned and tagged all the same.
     pub private: bool,
+    /// Whether it goes to a registry.
+    pub published: bool,
     /// What `{name}` stands for in its tags.
     pub tag_name: String,
     /// The format of its tags.
@@ -81,6 +81,9 @@ pub enum PackagesError {
     /// A package has neither a manifest nor a path.
     #[error("packages.{0} has no manifest in the repository, so it needs a `path`")]
     NoPath(String),
+    /// Everything in the repository is private, and it holds several versions.
+    #[error("nothing in this repository is public, and its crates declare versions in {}; name the one to release under `packages`", .0.join(", "))]
+    SeveralVersions(Vec<String>),
     /// A package is in two groups.
     #[error("`{package}` is in the groups `{first}` and `{second}`; a package belongs to one group at most")]
     TwoGroups {
@@ -148,7 +151,7 @@ impl Packages {
     pub fn find(config: &Config, repository: &str, files: &Files) -> Result<Self, PackagesError> {
         let manifests = manifest::read(files, repository, &config.ignore)?;
         let selection = Selection::new(config, repository, manifests)?;
-        let mut packages = selection.packages();
+        let mut packages = selection.packages(&config.publish);
         let names = Names::new(&packages);
         for (id, dependencies) in selection.dependencies(config, &names)? {
             if let Some(package) = packages.iter_mut().find(|package| package.id == id) {
@@ -301,10 +304,17 @@ impl Selection {
                 .enumerate()
                 .filter(|(_, manifest)| manifest.directory.is_empty())
                 .min_by_key(|(_, manifest)| order(manifest.ecosystem));
-            chosen = vec![root.map(|(index, _)| index).unwrap_or_else(|| {
-                manifests.push(whole(Ecosystem::Generic, repository, ""));
-                manifests.len() - 1
-            })];
+            let index = match root {
+                Some((index, manifest)) if manifest.version.is_some() => index,
+                root => match private_crates(repository, &manifests)? {
+                    None if root.is_some() => root.map(|(index, _)| index).unwrap_or_default(),
+                    crates => {
+                        manifests.push(crates.unwrap_or_else(|| whole(Ecosystem::Generic, repository, "")));
+                        manifests.len() - 1
+                    }
+                },
+            };
+            chosen = vec![index];
         }
 
         let named: Vec<(usize, String, PackageSettings, Ecosystem)> = chosen
@@ -326,10 +336,10 @@ impl Selection {
         Ok(Self { manifests, released, whole: whole_repository })
     }
 
-    fn packages(&self) -> Vec<Package> {
+    fn packages(&self, publish: &Publish) -> Vec<Package> {
         let released = self.released.iter().filter_map(|(index, entry)| Some((self.manifests.get(*index)?, entry)));
         released
-            .map(|(manifest, (id, name, _))| Package {
+            .map(|(manifest, (id, name, settings))| Package {
                 id: id.clone(),
                 name: name.clone(),
                 published_name: manifest.name.clone(),
@@ -338,10 +348,10 @@ impl Selection {
                 manifest: manifest.file(),
                 version: manifest.version.clone(),
                 version_file: manifest.version_file(),
-                version_crate: manifest.version_crate.clone(),
                 description: manifest.description.clone(),
                 license: manifest.license.clone(),
                 private: manifest.private,
+                published: publish.takes(manifest.ecosystem) && settings.publish.unwrap_or(!manifest.private),
                 tag_name: if id == name { name.clone() } else { format!("{}/{name}", manifest.ecosystem.as_str()) },
                 tag: default_tag(manifest.ecosystem, &manifest.directory, true),
                 group: None,
@@ -469,6 +479,29 @@ impl Sources {
     }
 }
 
+/// The package that stands for a repository whose crates are all private, with the version that a program built from them holds. `None` when no crate declares one.
+fn private_crates(repository: &str, manifests: &[Manifest]) -> Result<Option<Manifest>, PackagesError> {
+    let unset = Version::new(0, 0, 0);
+    let versions: BTreeMap<String, &Manifest> = manifests
+        .iter()
+        .filter(|manifest| manifest.ecosystem == Ecosystem::Cargo && manifest.version.as_ref().is_some_and(|version| *version != unset))
+        .filter_map(|manifest| Some((manifest.version_file()?, manifest)))
+        .collect();
+    let mut entries = versions.iter();
+    match (entries.next(), entries.next()) {
+        (Some((file, manifest)), None) => Ok(Some(Manifest {
+            version: manifest.version.clone(),
+            version_from: Some(file.clone()),
+            description: manifest.description.clone(),
+            license: manifest.license.clone(),
+            private: true,
+            ..whole(Ecosystem::Cargo, repository, "")
+        })),
+        (Some(_), Some(_)) => Err(PackagesError::SeveralVersions(versions.into_keys().collect())),
+        (None, _) => Ok(None),
+    }
+}
+
 /// A package that has no manifest.
 fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
     Manifest {
@@ -477,7 +510,6 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
         directory: directory.to_owned(),
         version: None,
         version_from: None,
-        version_crate: None,
         description: None,
         license: None,
         private: false,

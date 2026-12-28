@@ -4,6 +4,7 @@
 
 mod notes;
 mod packages;
+mod publishable;
 mod rewrite;
 mod support;
 mod tap;

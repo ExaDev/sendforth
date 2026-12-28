@@ -43,10 +43,21 @@ impl Fixture {
         self.commit(message, &[(path, &text)])
     }
 
+    /// Merges a branch that has one commit, which changes `path`.
+    pub fn merge(mut self, message: &str, path: &str) -> Self {
+        let main = self.commits.last().unwrap().id.clone();
+        self = self.touch(message, path);
+        let branch = self.commits.last().unwrap().clone();
+        let id = format!("{:040x}", self.commits.len() + 1);
+        let parents = vec![main, branch.id.clone()];
+        self.commits.push(Commit { id, parents, message: "Merge branch 'x'".to_owned(), ..branch });
+        self
+    }
+
     /// Tags the newest commit.
     pub fn tag(mut self, names: &[&str]) -> Self {
         let commit = self.commits.last().unwrap().id.clone();
-        self.tags.extend(names.iter().map(|name| Tag { name: (*name).to_owned(), commit: commit.clone() }));
+        self.tags.extend(names.iter().map(|name| Tag { name: (*name).to_owned(), commit: commit.clone(), planned: None }));
         self
     }
 
@@ -62,6 +73,7 @@ impl Fixture {
             tags: self.tags.clone(),
             commits,
             files: self.files.iter().map(|(path, text)| (path.clone(), Some(text.clone()))).collect(),
+            absent: Vec::new(),
         }
     }
 

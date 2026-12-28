@@ -129,3 +129,54 @@ fn configured_version_files_hold_the_version_by_key_or_pattern() {
         assert!(rewrite(&plan, &plan.releases.iter().collect::<Vec<_>>(), &mut fixture.repository().files).is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn every_crate_that_shares_the_version_moves_with_it() {
+    let root = "[workspace]\nmembers = ['app', 'inner']\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\ninner = { path = \"inner\", version = \"1.0.0\" }\n";
+    let member = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion.workspace = true\n{more}");
+    let lock = "[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"inner\"\nversion = \"1.0.0\"\n";
+    // Whether the program goes to a registry or everything is private, what is built from this holds one version.
+    for app in ["", "publish = false\n"] {
+        let fixture = Fixture::new(&[
+            ("Cargo.toml", root),
+            ("Cargo.lock", lock),
+            ("app/Cargo.toml", &member("app", app)),
+            ("inner/Cargo.toml", &member("inner", "publish = false\n")),
+        ]);
+        let fixture = fixture.tag(&["v1.0.0"]).touch("feat: x", "app/src/main.rs");
+        assert_eq!(fixture.tags(""), ["v1.1.0"]);
+        let files = rewritten(&fixture, "");
+        assert_eq!((&files["Cargo.toml"], &files["Cargo.lock"]), (&root.replace("1.0.0", "1.1.0"), &lock.replace("1.0.0", "1.1.0")));
+    }
+}
+
+#[test]
+fn private_crates_with_versions_of_their_own_need_a_choice() {
+    let member = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\npublish = false\n");
+    let fixture =
+        Fixture::new(&[("a/Cargo.toml", &member("a")), ("b/Cargo.toml", &member("b"))]).tag(&["v1.0.0"]).touch("fix: x", "a/x.rs");
+    let refused = fixture.try_plan("").unwrap_err().to_string();
+    assert!(refused.contains("a/Cargo.toml, b/Cargo.toml"), "{refused}");
+    assert_eq!(rewritten(&fixture, "[packages.a]")["a/Cargo.toml"], member("a").replace("1.0.0", "1.0.1"));
+}
+
+#[test]
+fn a_python_requirement_keeps_the_quotes_of_its_marker() {
+    let fixture = Fixture::new(&[
+        ("a/pyproject.toml", "[project]\nname = 'a'\nversion = '1.0.0'\n"),
+        ("b/pyproject.toml", "[project]\nname = 'b'\nversion = '1.0.0'\ndependencies = [\"a==1.0.0; python_version > '3'\"]\n"),
+    ]);
+    let files = rewritten(&fixture.tag(&["a-v1.0.0", "b-v1.0.0"]).touch("feat: x", "a/a.py"), "");
+    assert!(files["b/pyproject.toml"].contains("[\"a==1.1.0; python_version > '3'\"]"), "{}", files["b/pyproject.toml"]);
+}
+
+#[test]
+fn a_broken_manifest_among_test_data_does_not_stop_a_release() {
+    let fixture = Fixture::new(&[
+        ("package.json", "{\"name\": \"a\", \"version\": \"1.0.0\"}"),
+        ("tests/fixtures/package.json", "{ not json"),
+        ("tests/fixtures/Cargo.toml", "= no toml"),
+    ]);
+    let files = rewritten(&fixture.tag(&["v1.0.0"]).touch("fix: x", "index.js"), "");
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["package.json"]);
+}

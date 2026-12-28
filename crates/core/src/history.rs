@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// A commit's place in the graph.
-#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Node {
     /// The full object id.
@@ -18,13 +17,15 @@ pub struct Node {
 }
 
 /// A tag and the commit it leads to.
-#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tag {
     /// The tag's name, without `refs/tags/`.
     pub name: String,
     /// The full object id of the commit, with an annotated tag resolved.
     pub commit: String,
+    /// The commit that the release was planned at, where sendforth made the tag. It differs from the other one when a release commit is in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned: Option<String>,
 }
 
 /// The last release of one package.
@@ -97,6 +98,12 @@ impl<'a> History<'a> {
         self.releases(name, format).filter(|release| prereleases || release.version.pre.is_empty()).max_by(|a, b| a.version.cmp(&b.version))
     }
 
+    /// The release that the next one counts on from: the highest full version, or the highest prerelease of a package that has nothing else.
+    #[must_use]
+    pub fn base(&self, name: &str, format: &TagFormat) -> Option<Released> {
+        self.last_release(name, format, false).or_else(|| self.last_release(name, format, true))
+    }
+
     /// Every reachable release of `name` in `format`.
     pub fn releases<'b>(&'b self, name: &'b str, format: &'b TagFormat) -> impl Iterator<Item = Released> + 'b {
         self.tags.iter().filter_map(move |tag| {
@@ -142,7 +149,7 @@ mod tests {
     }
 
     fn tag(name: &str, commit: &str) -> Tag {
-        Tag { name: name.to_owned(), commit: commit.to_owned() }
+        Tag { name: name.to_owned(), commit: commit.to_owned(), planned: None }
     }
 
     fn format(text: &str) -> TagFormat {

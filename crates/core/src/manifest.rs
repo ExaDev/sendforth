@@ -2,6 +2,7 @@
 
 use crate::config::Ecosystem;
 use crate::filter;
+use crate::version;
 use regex::Regex;
 use semver::Version;
 use serde_json::Value;
@@ -56,8 +57,6 @@ pub struct Manifest {
     pub version: Option<Version>,
     /// The manifest the version is inherited from. Packages that share one always have one version.
     pub version_from: Option<String>,
-    /// The crate whose manifest declares the version, when that is another package's.
-    pub version_crate: Option<String>,
     /// One sentence about it.
     pub description: Option<String>,
     /// Its licence, as an SPDX expression.
@@ -94,7 +93,7 @@ impl Manifest {
 }
 
 /// The directories that hold code nobody installs, in which a manifest is not a package.
-const NOT_PACKAGES: &[&str] = &[
+pub(crate) const NOT_PACKAGES: &[&str] = &[
     "**/{test,tests,__tests__,testdata,test-data,fixtures,__fixtures__,example,examples,benches,benchmarks,node_modules,vendor,third_party,target,dist}/**",
     ".github/actions/**",
 ];
@@ -179,15 +178,15 @@ pub(crate) fn requirement_name(requirement: &str) -> String {
     normalise_python(requirement.get(..end).unwrap_or_default())
 }
 
-fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer)?.as_str()
 }
 
-fn table<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+pub(crate) fn table<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
     value.pointer(pointer).and_then(Value::as_object).into_iter().flatten()
 }
 
-fn strings<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str> {
+pub(crate) fn strings<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str> {
     value.pointer(pointer).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
@@ -200,8 +199,12 @@ fn version_of(text: Option<&str>) -> Option<Version> {
     Version::parse(text?).ok()
 }
 
-/// Reads a file of this path as JSON, TOML or YAML.
-pub(crate) fn parse(path: &str, text: &str) -> Result<Value, ManifestError> {
+/// Reads a file as JSON, TOML or YAML, by the extension of its path.
+///
+/// # Errors
+///
+/// Fails when the text is not of that format.
+pub fn parse(path: &str, text: &str) -> Result<Value, ManifestError> {
     let failed = |problem: String| ManifestError { path: path.to_owned(), problem };
     match path.rsplit('.').next() {
         Some("json") => serde_json::from_str(text).map_err(|error| failed(error.to_string())),
@@ -210,9 +213,9 @@ pub(crate) fn parse(path: &str, text: &str) -> Result<Value, ManifestError> {
     }
 }
 
-struct Reader<'a> {
-    files: &'a Files,
-    repository: &'a str,
+pub(crate) struct Reader<'a> {
+    pub files: &'a Files,
+    pub repository: &'a str,
 }
 
 impl Reader<'_> {
@@ -229,7 +232,6 @@ impl Reader<'_> {
             directory: directory.to_owned(),
             version: None,
             version_from: None,
-            version_crate: None,
             description: None,
             license: None,
             private: false,
@@ -255,7 +257,7 @@ impl Reader<'_> {
     }
 
     /// The path and content of the workspace manifest that governs the crate in `directory`.
-    fn cargo_workspace(&self, directory: &str) -> Result<Option<(String, Value)>, ManifestError> {
+    pub fn cargo_workspace(&self, directory: &str) -> Result<Option<(String, Value)>, ManifestError> {
         let mut at = Some(directory);
         while let Some(directory) = at {
             let path = join(directory, "Cargo.toml").unwrap_or_default();
@@ -453,7 +455,12 @@ impl Reader<'_> {
         let Some(name) = text(&manifest, "/project/name").or_else(|| text(&manifest, "/tool/poetry/name")) else { return Ok(None) };
         let directory = parent(path);
         let mut package = Manifest { name: name.to_owned(), ..self.bare(Ecosystem::Python, directory) };
-        package.version = version_of(text(&manifest, "/project/version").or_else(|| text(&manifest, "/tool/poetry/version")));
+        if let Some(version) = text(&manifest, "/project/version").or_else(|| text(&manifest, "/tool/poetry/version")) {
+            // Taken for no version, it would start the package's versions afresh.
+            let problem = || format!("the version `{version}` has no counterpart in semantic versioning; write it as three numbers");
+            package.version =
+                Some(version::from_python(version).ok_or_else(|| ManifestError { path: path.to_owned(), problem: problem() })?);
+        }
         package.description = text(&manifest, "/project/description").map(str::to_owned);
         package.license = text(&manifest, "/project/license").or_else(|| text(&manifest, "/project/license/text")).map(str::to_owned);
         package.private = strings(&manifest, "/project/classifiers").any(|classifier| classifier.starts_with("Private ::"))
@@ -494,7 +501,6 @@ impl Reader<'_> {
         {
             package.version = built.version;
             package.version_from = built.version_from.or_else(|| join(&built.directory, "Cargo.toml"));
-            package.version_crate = Some(built.name);
         }
         Ok(Some(package))
     }

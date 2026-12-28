@@ -6,7 +6,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// One commit reachable from the head being planned.
-#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Commit {
     /// The full object id.
@@ -24,7 +23,6 @@ pub struct Commit {
 }
 
 /// One path a commit changed.
-#[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Change {
     /// The path from the repository's root, `/`-separated.
@@ -87,12 +85,13 @@ impl Parser {
         Ok(Self { header, breaking_keywords: settings.breaking_keywords.clone() })
     }
 
-    /// Takes `message` apart, or returns `None` when its header is not conventional. The message `git revert` writes is read as type `revert` with the undone header as its description.
+    /// Takes `message` apart, or returns `None` when its header is not conventional. The message `git revert` writes is read as type `revert` with the undone header as its description, and the one it writes when it undoes such a commit as the first commit's own.
     #[must_use]
     pub fn parse(&self, message: &str) -> Option<Message> {
         let message = message.trim_start();
         let (header, body) = message.split_once('\n').unwrap_or((message, ""));
-        let (kind, scope, bang, description) = self.header(header.trim_end()).or_else(|| undone_header(message))?;
+        let (kind, scope, bang, description) =
+            self.header(header.trim_end()).or_else(|| undone_header(message)).or_else(|| self.reapplied_header(message))?;
         let breaking = self.breaking_note(body).or_else(|| bang.then(|| description.clone()));
         Some(Message { kind: kind.to_lowercase(), scope, description, breaking })
     }
@@ -117,6 +116,11 @@ impl Parser {
         }
     }
 
+    /// The header that a message written by reverting a revert brings back.
+    fn reapplied_header(&self, message: &str) -> Option<(String, Option<String>, bool, String)> {
+        self.header(quoted(message, "Reapply")?)
+    }
+
     /// The text after a breaking change keyword at the start of a line, up to the next blank line. The keyword's case does not matter, and it may follow the `*` that a squashed merge puts before each commit.
     fn breaking_note(&self, body: &str) -> Option<String> {
         let mut lines = body.lines();
@@ -134,14 +138,31 @@ impl Parser {
 
 /// The header that a message written by `git revert` undoes, as the parts of a `revert` header.
 fn undone_header(message: &str) -> Option<(String, Option<String>, bool, String)> {
-    let (header, _) = message.strip_prefix("Revert \"")?.split_once("\"\n")?;
-    reverted(message)?;
-    Some(("revert".to_owned(), None, false, header.to_owned()))
+    Some(("revert".to_owned(), None, false, reverted_header(message)?.to_owned()))
+}
+
+/// The header between quotes after `word`, in a message that git or a forge wrote. A person's own `Revert "x"` says neither which commit nor which pull request it undoes, and is not one.
+fn quoted<'a>(message: &'a str, word: &str) -> Option<&'a str> {
+    let first = message.lines().next()?.trim_end();
+    let (header, after) = first.strip_prefix(word)?.strip_prefix(" \"")?.rsplit_once('"')?;
+    let squashed = after.trim_start().strip_prefix("(#").is_some_and(|rest| rest.ends_with(')'));
+    (squashed || reverted(message).is_some()).then_some(header)
+}
+
+/// The header of the commit that `Revert "header" (#5)` undoes. A forge that squashes such a pull request keeps no commit id in the message.
+#[must_use]
+pub fn reverted_header(message: &str) -> Option<&str> {
+    quoted(message, "Revert")
 }
 
 /// The object id a commit made by `git revert` undoes. Abbreviated ids are returned as written.
 #[must_use]
 pub fn reverted(message: &str) -> Option<&str> {
+    // Another commit may well talk about a revert in its body.
+    let word = message.lines().next()?.split(|character: char| !character.is_ascii_alphabetic()).next()?;
+    if !word.eq_ignore_ascii_case("revert") && word != "Reapply" {
+        return None;
+    }
     let (_, rest) = message.split_once("This reverts commit ")?;
     let end = rest.find(|character: char| !character.is_ascii_hexdigit()).unwrap_or(rest.len());
     rest.get(..end).filter(|id| id.len() >= 7)
@@ -220,6 +241,11 @@ mod tests {
         let revert = parse("Revert \"feat(a): b\"\n\nThis reverts commit 0123456789abcdef.").unwrap();
         assert_eq!((revert.kind.as_str(), revert.description.as_str()), ("revert", "feat(a): b"));
         assert_eq!(parse("Revert \"feat(a): b\""), None);
+        assert_eq!(parse("Revert \"feat(a): b (#4)\" (#5)").unwrap().kind, "revert");
+        assert_eq!(reverted("feat: a\n\nThis reverts commit 0123456789abcdef in part."), None);
+        assert_eq!(reverted("revert: feat a\n\nThis reverts commit 0123456789abcdef."), Some("0123456789abcdef"));
+        let again = parse("Reapply \"feat(a): b\"\n\nThis reverts commit 0123456789abcdef.").unwrap();
+        assert_eq!((again.kind.as_str(), again.description.as_str()), ("feat", "b"));
     }
 
     #[test]

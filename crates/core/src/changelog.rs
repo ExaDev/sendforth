@@ -43,16 +43,18 @@ pub fn add(settings: &Changelog, plan: &Plan, unit: &Unit<'_>, existing: Option<
     document.preamble = None;
     let body = document.markdown(3);
     let section = if body.is_empty() { format!("{title}\n") } else { format!("{title}\n\n{body}") };
-    let start = existing.lines().scan(0, |at, line| {
+    let start = existing.split_inclusive('\n').scan(0, |at, line| {
         let start = *at;
-        *at += line.len() + 1;
+        *at += line.len();
         Some((start, line))
     });
     let first = start.into_iter().find(|(_, line)| line.starts_with("## ")).map(|(at, _)| at);
+    // The new lines end as the others in the file do.
+    let own = |text: String| if existing.contains("\r\n") { text.replace('\n', "\r\n") } else { text };
     match first.and_then(|at| existing.split_at_checked(at)) {
-        Some((head, older)) => format!("{head}{section}\n{older}"),
+        Some((head, older)) => format!("{head}{}{older}", own(format!("{section}\n"))),
         None if existing.trim().is_empty() => format!("{}\n\n{section}", settings.title),
-        None => format!("{}\n\n{section}", existing.trim_end()),
+        None => format!("{}{}", existing.trim_end(), own(format!("\n\n{section}"))),
     }
 }
 

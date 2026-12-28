@@ -7,7 +7,7 @@ use crate::plan::{Plan, Release};
 use crate::ruby::{Expression, Statement, text};
 use crate::target::{Arch, Os};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A file attached to a release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +52,27 @@ pub enum TapError {
     },
 }
 
+fn formula_path(name: &str) -> String {
+    format!("Formula/{name}.rb")
+}
+
+fn cask_path(name: &str) -> String {
+    format!("Casks/{name}.rb")
+}
+
+fn scoop_path(name: &str) -> String {
+    format!("bucket/{name}.json")
+}
+
+/// The paths of the files that `taps` keeps in this repository. They change after a release, and no package is made from them.
+#[must_use]
+pub fn own_paths(taps: &Taps) -> BTreeSet<String> {
+    let formulae = taps.formula.iter().map(|(name, settings)| (&settings.listing, formula_path(name)));
+    let casks = taps.cask.iter().map(|(name, settings)| (&settings.listing, cask_path(name)));
+    let buckets = taps.scoop.iter().map(|(name, settings)| (&settings.listing, scoop_path(name)));
+    formulae.chain(casks).chain(buckets).filter(|(listing, _)| listing.repository.is_none()).map(|(_, path)| path).collect()
+}
+
 /// The files for every tap entry whose package `plan` releases. `assets` gives the files attached to the release with a tag.
 ///
 /// # Errors
@@ -61,13 +82,13 @@ pub fn files(plan: &Plan, assets: &dyn Fn(&str) -> Vec<Asset>) -> Result<Vec<Fil
     let Taps { formula, cask, scoop } = &plan.config.taps;
     let mut files = Vec::new();
     for (name, settings) in formula {
-        files.extend(write(plan, assets, &settings.listing, name, format!("Formula/{name}.rb"), |context| context.formula(settings))?);
+        files.extend(write(plan, assets, &settings.listing, name, formula_path(name), |context| context.formula(settings))?);
     }
     for (name, settings) in cask {
-        files.extend(write(plan, assets, &settings.listing, name, format!("Casks/{name}.rb"), |context| context.cask(settings))?);
+        files.extend(write(plan, assets, &settings.listing, name, cask_path(name), |context| context.cask(settings))?);
     }
     for (name, settings) in scoop {
-        files.extend(write(plan, assets, &settings.listing, name, format!("bucket/{name}.json"), |context| context.scoop(settings))?);
+        files.extend(write(plan, assets, &settings.listing, name, scoop_path(name), |context| context.scoop(settings))?);
     }
     Ok(files)
 }

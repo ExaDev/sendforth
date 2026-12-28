@@ -269,3 +269,15 @@ fn files_outside_every_package_belong_to_a_repository_that_releases_as_one() {
     assert_eq!(one.clone().touch("fix: a", "install.sh").tags(""), ["v1.0.1"]);
     assert_eq!(one.touch("fix: a", "site/index.js").tags(""), [""; 0]);
 }
+
+#[test]
+fn a_package_ahead_of_its_leader_is_not_taken_back() {
+    let fixture = Fixture::new(&[
+        ("a/package.json", r#"{"name":"a","version":"1.0.0"}"#),
+        ("b/Cargo.toml", "[package]\nname = 'b'\nversion = '3.0.0'\n"),
+    ]);
+    let group = "[groups.g]\nmode = 'follows'\nleader = 'a'\nmembers = ['b']\n";
+    let refused = fixture.clone().tag(&["a-v1.0.0", "b-v3.0.0"]).touch("fix: x", "a/x.js").try_plan(group).unwrap_err().to_string();
+    assert!(refused.contains("`b` was released at 3.0.0") && refused.contains("1.0.1"), "{refused}");
+    assert_eq!(fixture.tag(&["a-v3.0.0", "b-v1.0.0"]).touch("fix: x", "a/x.js").tags(group), ["a-v3.0.1", "b-v3.0.1"]);
+}
