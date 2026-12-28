@@ -31,6 +31,15 @@ pub struct Git {
     settings: Vec<(String, String)>,
 }
 
+/// A file to commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Content {
+    /// Its bytes.
+    pub bytes: Vec<u8>,
+    /// Whether it is a program. A file that is one already stays one.
+    pub executable: bool,
+}
+
 /// A second working tree of a repository, at another commit.
 #[derive(Debug)]
 pub struct Checkout {
@@ -86,6 +95,21 @@ impl Git {
         // Git sends every header it is configured with. An empty one first forgets the credential that a workflow's checkout left there.
         self.settings.push((name.clone(), String::new()));
         self.settings.push((name, format!("authorization: basic {credential}")));
+        self
+    }
+
+    /// The same repository, which reaches SSH servers with the key in the file `key`. It trusts only the servers in the file `hosts`, or whichever answers first when there is none.
+    #[must_use]
+    pub(crate) fn with_key(mut self, key: &Path, hosts: Option<&Path>) -> Self {
+        let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\\', "/"));
+        let trust = hosts.map_or_else(
+            || "StrictHostKeyChecking=accept-new".to_owned(),
+            |hosts| format!("StrictHostKeyChecking=yes -o UserKnownHostsFile={}", quoted(hosts)),
+        );
+        self.settings.push((
+            "core.sshCommand".to_owned(),
+            format!("ssh -F none -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o {trust}", quoted(key)),
+        ));
         self
     }
 
@@ -471,21 +495,22 @@ impl Git {
             .iter()
             .map(|path| {
                 let full = self.directory.join(path);
-                Ok((path.clone(), full.exists().then(|| std::fs::read(&full)).transpose()?))
+                let bytes = full.exists().then(|| std::fs::read(&full)).transpose()?;
+                Ok((path.clone(), bytes.map(|bytes| Content { bytes, executable: false })))
             })
-            .collect::<Result<BTreeMap<String, Option<Vec<u8>>>>>()?;
-        self.commit_contents(parent, &contents, message, author)
+            .collect::<Result<BTreeMap<String, Option<Content>>>>()?;
+        self.commit_contents(Some(parent), &contents, message, author)
     }
 
-    /// Makes a commit on `parent` with these files, or without those that have no content, and returns its id.
+    /// Makes a commit on `parent`, or the first commit of a repository, with these files and without those that have no content. Returns its id.
     ///
     /// # Errors
     ///
     /// Fails when git fails, or when it has no author to commit as.
     pub fn commit_contents(
         &self,
-        parent: &str,
-        contents: &BTreeMap<String, Option<Vec<u8>>>,
+        parent: Option<&str>,
+        contents: &BTreeMap<String, Option<Content>>,
         message: &str,
         author: &Author,
     ) -> Result<String> {
@@ -496,20 +521,22 @@ impl Git {
             command.env("GIT_INDEX_FILE", &index);
             run(command, input)
         };
-        with_index(&["read-tree", parent], &[])?;
+        with_index(&["read-tree", parent.unwrap_or("--empty")], &[])?;
         for (path, content) in contents {
             let Some(content) = content else {
                 with_index(&["update-index", "--force-remove", "--", path], &[])?;
                 continue;
             };
             // `--path` applies the repository's own line-ending rules, as `git add` would.
-            let blob = String::from_utf8(self.run(["hash-object", "-w", "--stdin", "--path", path], content)?)?;
+            let blob = String::from_utf8(self.run(["hash-object", "-w", "--stdin", "--path", path], &content.bytes)?)?;
             let existing = String::from_utf8(with_index(&["ls-files", "--stage", "--", path], &[])?)?;
-            let mode = existing.split(' ').next().filter(|mode| !mode.is_empty()).unwrap_or("100644");
+            let mode = if content.executable { Some("100755") } else { existing.split(' ').next().filter(|mode| !mode.is_empty()) };
+            let mode = mode.unwrap_or("100644");
             with_index(&["update-index", "--add", "--cacheinfo", mode, blob.trim(), path], &[])?;
         }
         let tree = String::from_utf8(with_index(&["write-tree"], &[])?)?;
-        let mut command = self.command(["commit-tree", tree.trim(), "-p", parent, "-F", "-"]);
+        let mut command =
+            self.command(["commit-tree", tree.trim(), "-F", "-"].into_iter().chain(parent.into_iter().flat_map(|parent| ["-p", parent])));
         author.apply(&mut command);
         Ok(String::from_utf8(run(command, message.as_bytes())?)?.trim().to_owned())
     }

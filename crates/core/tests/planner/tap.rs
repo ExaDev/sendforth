@@ -5,7 +5,7 @@ use sendforth_core::build::Prepared;
 use sendforth_core::changelog;
 use sendforth_core::config::Changelog;
 use sendforth_core::plan::Plan;
-use sendforth_core::tap::{Asset, File, files};
+use sendforth_core::tap::{Asset, Destination, File, deliveries};
 
 const CONFIG: &str = r#"
 [build.demo]
@@ -39,10 +39,17 @@ fn rendered(plan: &Plan) -> Vec<File> {
         plan.jobs.iter().map(|job| Prepared::new(plan, &job.build, &job.target).unwrap().archive().unwrap()).collect();
     names.push("Demo-1.1.0.dmg".to_owned());
     let assets = |tag: &str| {
-        let asset = |name: &String| Asset { name: name.clone(), url: format!("https://example.com/{tag}/{name}"), sha256: "ab".repeat(32) };
+        let asset = |name: &String| Asset {
+            name: name.clone(),
+            url: format!("https://example.com/{tag}/{name}"),
+            sha256: "ab".repeat(32),
+            size: 1,
+        };
         names.iter().map(asset).collect()
     };
-    files(plan, &assets).unwrap_or_else(|error| panic!("{error}"))
+    let deliveries = deliveries(plan, &assets).unwrap_or_else(|error| panic!("{error}"));
+    let files = |to| if let Destination::Repository { files, .. } = to { files } else { panic!("{to:?}") };
+    deliveries.into_iter().flat_map(|delivery| files(delivery.to)).collect()
 }
 
 #[test]

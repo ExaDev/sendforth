@@ -1,6 +1,6 @@
 # sendforth
 
-> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the GitHub release with its assets, publishes to package registries, and renders Homebrew and Scoop files.
+> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the GitHub release with its assets, publishes to package registries, and gives package managers such as Homebrew, WinGet and the AUR their files.
 > Rust
 
 **Status: in development.** A feature that this file calls "planned" does not work yet. The [releases](https://github.com/ExaDev/sendforth/releases) say what is out.
@@ -94,6 +94,36 @@ sendforth sign --plan plan.json --images images.json dist    # sign and attest t
 ```
 
 Secrets come only from environment variables. A step looks for all of them before it makes anything, and `sendforth check` lists those it will need.
+
+### Package managers
+
+`tap` gives package managers the files of a public release. All of them take their description from the package's manifest, or from `listing`.
+
+| `taps.` | How users get it | Credential |
+|---|---|---|
+| `formula`, `cask`, `scoop`, `winget`, `nix`, `flatpak`, `macports`, `krew`, `asdf`, `jbang`, `gofish` | From this repository, or from the one in `listing.repository` | `SENDFORTH_TAP_TOKEN` for another repository |
+| `aur` | From the Arch User Repository | `AUR_SSH_PRIVATE_KEY` |
+| `chocolatey` | From the community feed, or the one in `source` | `CHOCOLATEY_API_KEY` |
+| `sdkman` | From SDKMAN | `SDKMAN_VENDOR_EMAIL` and `SDKMAN_VENDOR_PASSWORD` |
+| `snap` | From the Snap store. `build` makes the snap, and `tap` needs `snapcraft`. | `SNAPCRAFT_STORE_CREDENTIALS` |
+| `appimage` | From the release. `build` makes the file. | None |
+
+[GoFish is archived](https://github.com/fishworks/gofish), and the files are for people who still have it.
+
+sendforth opens a pull request on another project's repository only when the configuration names that repository:
+
+```toml
+[taps.winget.demo]
+id = "Example.Demo"
+
+[taps.winget.demo.listing]
+repository = "example/winget-pkgs" # your fork
+
+[taps.winget.demo.listing.pull_request]
+repository = "microsoft/winget-pkgs"
+```
+
+`sendforth tap --plan plan.json winget aur` writes for those two only, so that a job holds no other credential.
 
 ### Versions
 
