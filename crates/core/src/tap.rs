@@ -176,11 +176,11 @@ impl<'a> Context<'a> {
         ];
         body.extend(self.license().map(|license| Statement::Call("license", vec![self::license(license)])));
         let mut systems: Vec<(&'static str, Vec<&str>)> = Vec::new();
-        for (os, block, condition) in [(Os::Macos, "on_macos", "OS.mac?"), (Os::Linux, "on_linux", "OS.linux?")] {
-            let archives = self.archives(os)?;
+        let found = [("on_macos", "OS.mac?", self.archives(Os::Macos)?), ("on_linux", "OS.linux?", self.archives(Os::Linux)?)];
+        for (block, condition, archives) in &found {
             let mut inside = Vec::new();
-            systems.extend(archives.first().map(|(job, _)| (condition, job.programs())));
-            for (job, asset) in &archives {
+            systems.extend(archives.first().map(|(job, _)| (*condition, job.programs())));
+            for (job, asset) in archives {
                 let download = download(asset);
                 match job.target.arch {
                     Arch::Universal => inside.extend(download),
