@@ -89,10 +89,11 @@ impl Git {
     /// Fails when the commit does not exist.
     pub fn checkout(&self, commit: &str) -> Result<Checkout> {
         let directory = tempfile::tempdir()?;
-        // The system may give the directory a second name, and tools compare paths.
-        let root = std::fs::canonicalize(directory.path())?.join("checkout");
+        let root = directory.path().join("checkout");
         self.run([OsStr::new("worktree"), "add".as_ref(), "--detach".as_ref(), root.as_ref(), commit.as_ref()], &[])?;
-        Ok(Checkout { repository: self.clone(), git: Self { directory: root, settings: self.settings.clone() }, _directory: directory })
+        // The system may give the directory a second name. Tools compare paths, so this one is the name that git finds.
+        let git = Self { settings: self.settings.clone(), ..Self::open(&root)? };
+        Ok(Checkout { repository: self.clone(), git, _directory: directory })
     }
 
     /// The repository's root.
