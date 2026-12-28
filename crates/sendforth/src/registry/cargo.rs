@@ -230,6 +230,9 @@ fn metadata(crate_file: &[u8]) -> Result<Value> {
     let field = |name: &str| package.get(name).cloned().unwrap_or(Value::Null);
     let list = |name: &str| package.get(name).cloned().unwrap_or_else(|| json!([]));
     let readme = package.get("readme").and_then(Value::as_str);
+    // Cargo puts a file from above the crate into it. Links in it lead from where it is in the repository, which only the manifest as it was written says.
+    let original: Option<Value> = texts.get("Cargo.toml.orig").and_then(|text| toml::from_str(text).ok());
+    let written = original.as_ref().and_then(|manifest| manifest.pointer("/package/readme")).and_then(Value::as_str);
     let mut dependencies = Vec::new();
     collect(&manifest, None, &mut dependencies)?;
     for (target, tables) in manifest.get("target").and_then(Value::as_object).into_iter().flatten() {
@@ -245,7 +248,7 @@ fn metadata(crate_file: &[u8]) -> Result<Value> {
         "documentation": field("documentation"),
         "homepage": field("homepage"),
         "readme": readme.map(|path| texts.get(path.trim_start_matches("./")).with_context(|| format!("it holds no {path}"))).transpose()?,
-        "readme_file": readme,
+        "readme_file": readme.map(|path| written.unwrap_or(path)),
         "keywords": list("keywords"),
         "categories": list("categories"),
         "license": field("license"),
@@ -296,5 +299,26 @@ mod tests {
     fn a_crate_is_found_where_cargo_looks() {
         let paths = ["a", "ab", "abc", "Serde_JSON"].map(index_path);
         assert_eq!(paths, ["1/a", "2/ab", "3/a/abc", "se/rd/serde_json"]);
+    }
+
+    #[test]
+    fn links_in_a_readme_from_above_the_crate_lead_from_where_it_is() {
+        let packed = |written: &str| {
+            let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            for (path, text) in [
+                ("a-1.0.0/Cargo.toml", "[package]\nname = 'a'\nversion = '1.0.0'\nreadme = 'README.md'\n"),
+                ("a-1.0.0/Cargo.toml.orig", written),
+                ("a-1.0.0/README.md", "# A\n"),
+            ] {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(text.len().try_into().unwrap());
+                archive.append_data(&mut header, path, text.as_bytes()).unwrap();
+            }
+            let found = metadata(&archive.into_inner().unwrap().finish().unwrap()).unwrap();
+            assert_eq!(found["readme"], "# A\n");
+            found["readme_file"].clone()
+        };
+        assert_eq!(packed("[package]\nreadme = '../../README.md'\n"), "../../README.md");
+        assert_eq!(packed("[package]\nname = 'a'\n"), "README.md");
     }
 }
