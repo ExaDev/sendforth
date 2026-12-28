@@ -162,3 +162,37 @@ fn init_writes_a_configuration_that_loads_and_converts_semantic_releases() {
     assert!(String::from_utf8_lossy(&run(&["plan"]).stdout).contains("tag r-1.0.0"));
     assert!(String::from_utf8_lossy(&run(&["init"]).stderr).contains("has a configuration already"));
 }
+
+/// Calls the C function as another language does.
+fn call(operation: &std::ffi::CStr, input: &std::ffi::CStr) -> Value {
+    // SAFETY: both are texts that end in a zero byte, and the result is freed once, after it was copied.
+    let text = unsafe {
+        let result = sendforth::library::sendforth_call(operation.as_ptr(), input.as_ptr());
+        let text = std::ffi::CStr::from_ptr(result).to_str().unwrap().to_owned();
+        sendforth::library::sendforth_free(result);
+        text
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn the_c_function_gives_what_the_command_line_does() {
+    let directory = repository();
+    for name in ["plan", "next", "notes", "identity", "check", "config", "schema"] {
+        let operation = std::ffi::CString::new(name).unwrap();
+        let input = std::ffi::CString::new(json!({"directory": directory.path()}).to_string()).unwrap();
+        let output =
+            Command::new(env!("CARGO_BIN_EXE_sendforth")).args([name, "--json", "--directory"]).arg(directory.path()).output().unwrap();
+        let answer = call(&operation, &input);
+        assert_eq!(answer["value"], serde_json::from_slice::<Value>(&output.stdout).unwrap(), "{name}");
+        assert_eq!(answer["passed"], output.status.success(), "{name}");
+    }
+    for (operation, input, reason) in [
+        (c"nonsense", c"{}", "no operation `nonsense`"),
+        (c"next", c"[]", "not a JSON object"),
+        (c"next", c"{\"dry_run\": 1}", "`dry_run`"),
+    ] {
+        let answer = call(operation, input);
+        assert!(answer["error"].as_str().unwrap().contains(reason) && answer.get("value").is_none(), "{answer}");
+    }
+}

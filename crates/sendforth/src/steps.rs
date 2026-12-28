@@ -109,6 +109,25 @@ impl Session {
         Ok(Self { git, plan, report: Report { dry_run: context.dry_run, ..Report::default() }, plan_file })
     }
 
+    /// A dry run of `plan`, which says what is left to do.
+    pub fn rehearsal(git: Git, plan: Plan) -> Self {
+        Self { git, plan, report: Report { dry_run: true, ..Report::default() }, plan_file: std::path::PathBuf::new() }
+    }
+
+    /// Does `work` in a checkout of an earlier commit, with the part of the plan that was tagged there and not published.
+    pub fn at(&mut self, commit: &str, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let checkout = self.git.checkout(commit)?;
+        let mut session = Self {
+            git: checkout.git().clone(),
+            plan: self.plan.resumed(commit),
+            report: self.report.clone(),
+            plan_file: self.plan_file.clone(),
+        };
+        let result = work(&mut session);
+        self.report = session.report;
+        result
+    }
+
     /// The forge that hosts the repository.
     pub fn forge(&self) -> Result<Box<dyn Forge>> {
         let url = self.plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;

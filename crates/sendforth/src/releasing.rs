@@ -12,7 +12,7 @@ use sendforth_core::config::{Checksums, CommitMode, CommitPer, Ecosystem, Moving
 use sendforth_core::manifest::Files;
 use sendforth_core::plan::{Plan, Release};
 use sendforth_core::unit::Unit;
-use sendforth_core::{changelog, filter, manifest, notes, rewrite};
+use sendforth_core::{changelog, filter, manifest, notes, rewrite, tap};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,13 @@ fn working_files(git: &Git, plan: &Plan) -> Result<Files> {
         let full = git.directory().join(&path);
         let is_file = std::fs::symlink_metadata(&full).is_ok_and(|details| details.is_file());
         let text = if is_file && rewrite::reads(&plan.config, &path) {
-            Some(std::fs::read_to_string(&full).with_context(|| format!("{path} cannot be read"))?)
+            let bytes = std::fs::read(&full).with_context(|| format!("{path} cannot be read"))?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                // A document in another encoding keeps the version it mentions, if it mentions one.
+                Err(_) if path.ends_with(".md") => None,
+                Err(error) => return Err(error).with_context(|| format!("{path} cannot be read")),
+            }
         } else {
             None
         };
@@ -91,7 +97,12 @@ fn committable(git: &Git, plan: &Plan, written: &BTreeSet<String>) -> Result<BTr
 /// Writes the versions of these units into the manifests of the working tree, runs the hook after them, and returns the files that now differ from the last commit or, in a dry run, would.
 fn write_units(session: &mut Session, units: &[Unit<'_>]) -> Result<BTreeSet<String>> {
     let (git, plan) = (session.git.clone(), session.plan.clone());
-    let releases: Vec<&Release> = units.iter().flat_map(|unit| unit.releases.iter().copied()).collect();
+    let mut releases: Vec<&Release> = units.iter().flat_map(|unit| unit.releases.iter().copied()).collect();
+    // Where versions are not committed to the branch, the manifests of the packages that stay as they are hold old ones too, and a package that needs them would ask for those.
+    let standing = plan.standing();
+    if matches!(plan.config.commit.mode, CommitMode::TagOnly | CommitMode::Detached) {
+        releases.extend(&standing);
+    }
     let mut files = working_files(&git, &plan)?;
     // An earlier step may have written some of them already, so the last commit says which files the release changes.
     let mut committed = files.clone();
@@ -192,10 +203,7 @@ impl Operation for MakeRelease {
             let plan = session.plan.clone();
             for unit in plan.units().iter().filter(|_| plan.config.release.enabled) {
                 let Some(forge) = &forge else { continue };
-                if unit.releases.iter().all(|release| release.package.private) {
-                    continue;
-                }
-                let content = content(&plan, unit)?;
+                let content = content(&plan, unit, is_latest(&session.git, &plan, unit)?)?;
                 let there = if session.report.dry_run { None } else { forge.find(unit.tag)? };
                 match there {
                     Some(release) => session.report.already(format!("make the release {} ({})", unit.tag, release.url)),
@@ -211,12 +219,16 @@ impl Operation for MakeRelease {
     }
 }
 
+/// Whether `unit` is what people should find first: the last one in the plan, which nothing else in it depends on, unless its package has a newer version.
+pub(crate) fn is_latest(git: &Git, plan: &Plan, unit: &Unit<'_>) -> Result<bool> {
+    Ok(plan.units().last().is_some_and(|last| last.tag == unit.tag)
+        && newest_released(git, unit)?.is_none_or(|newest| newest <= *unit.version))
+}
+
 /// What the forge's release of `unit` says.
-pub(crate) fn content(plan: &Plan, unit: &Unit<'_>) -> Result<Content> {
+pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Content> {
     let version = unit.version.to_string();
     let title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
-    // The newest release of a repository that releases several things is the last one in the plan, which nothing else in it depends on.
-    let latest = plan.units().last().is_some_and(|last| last.tag == unit.tag);
     Ok(Content {
         tag: unit.tag.to_owned(),
         title,
@@ -240,7 +252,11 @@ fn tag(session: &mut Session) -> Result<bool> {
     if missing.is_empty() {
         for tag in there {
             let commit = remote.get(&format!("refs/tags/{tag}")).cloned().unwrap_or_default();
-            check_descends(&git, &commit, &plan.head).with_context(|| format!("the tag {tag} exists and is not this release"))?;
+            ensure!(
+                commit == plan.head || git.planned_at("origin", tag)?.as_ref() == Some(&plan.head),
+                "the tag {tag} exists and is not this release: it is at {commit}, which was not made from {}",
+                plan.head
+            );
             session.report.already(format!("push the tag {tag}"));
         }
         return Ok(true);
@@ -252,7 +268,7 @@ fn tag(session: &mut Session) -> Result<bool> {
     }
     let tip = remote.get(&branch_reference).with_context(|| format!("the remote has no branch `{branch}`"))?;
     ensure!(
-        *tip == plan.head,
+        *tip == plan.head || only_taps(&git, &plan, tip)?,
         "the branch {branch} has moved from {} to {tip} since the plan was made; a run for the newer commit releases everything",
         plan.head
     );
@@ -260,11 +276,11 @@ fn tag(session: &mut Session) -> Result<bool> {
 
     let author = session.author();
     let settings = &plan.config.commit;
-    let mut parent = plan.head.clone();
+    let mut parent = if settings.mode == CommitMode::Detached { plan.head.clone() } else { tip.clone() };
     let mut commits: BTreeMap<String, String> = BTreeMap::new();
     if settings.mode == CommitMode::TagOnly {
         session.hooks("before_tag", &plan.config.hooks.before_tag)?;
-        commits.extend(tags.iter().map(|tag| (tag.clone(), parent.clone())));
+        commits.extend(tags.iter().map(|tag| (tag.clone(), plan.head.clone())));
     } else {
         let batches: Vec<BTreeSet<String>> = match settings.per {
             CommitPer::Run => vec![tags.clone()],
@@ -292,7 +308,7 @@ fn tag(session: &mut Session) -> Result<bool> {
             }
             commits.extend(batch.into_iter().map(|tag| (tag, parent.clone())));
         }
-        if settings.mode == CommitMode::PullRequest && (session.report.dry_run || parent != plan.head) {
+        if settings.mode == CommitMode::PullRequest && (session.report.dry_run || parent != *tip) {
             propose(session, &branch, &parent, &tags)?;
             return Ok(false);
         }
@@ -302,10 +318,10 @@ fn tag(session: &mut Session) -> Result<bool> {
     let names = tags.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
     session.report.act(format!("push the tags {names}"), || {
         // The branch is in the push even when it does not move, so that one which has moved meanwhile stops the tags too.
-        let tip = if settings.mode == CommitMode::Detached { &plan.head } else { &parent };
+        let tip = if settings.mode == CommitMode::Detached { tip } else { &parent };
         let mut updates = vec![format!("{tip}:{branch_reference}")];
         for (tag, commit) in &commits {
-            git.tag(tag, commit, &author)?;
+            git.tag(tag, commit, Some(&plan.head), &author)?;
             updates.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
         }
         git.push("origin", &updates)
@@ -328,14 +344,17 @@ pub(crate) fn newest_released(git: &Git, unit: &Unit<'_>) -> Result<Option<Versi
     Ok(versions.filter(|version| version.pre.is_empty()).max())
 }
 
-/// Checks that `commit` is the planned commit or a release commit made on it.
-fn check_descends(git: &Git, commit: &str, head: &str) -> Result<()> {
-    if git.commit_of(commit).is_none() {
-        git.run(["fetch", "--quiet", "--no-tags", "origin", commit], &[])?;
+/// Whether the branch has moved to `tip` only because the tap files of an earlier release were written. They change nothing that this plan releases, and a workflow's own push starts no run that would release the rest.
+fn only_taps(git: &Git, plan: &Plan, tip: &str) -> Result<bool> {
+    if git.commit_of(tip).is_none() {
+        git.run(["fetch", "--quiet", "--no-tags", "origin", tip], &[])?;
     }
-    git.run(["merge-base", "--is-ancestor", head, commit], &[])
-        .map(|_| ())
-        .map_err(|_| anyhow::anyhow!("it is at {commit}, which was not made from {head}"))
+    if git.run(["merge-base", "--is-ancestor", &plan.head, tip], &[]).is_err() {
+        return Ok(false);
+    }
+    let own = tap::own_paths(&plan.config.taps);
+    let changed = git.run(["diff", "--name-only", "-z", &plan.head, tip], &[])?;
+    Ok(changed.split(|byte| *byte == 0).filter(|path| !path.is_empty()).all(|path| own.contains(String::from_utf8_lossy(path).as_ref())))
 }
 
 /// The commit message for the units with these tags.
@@ -350,7 +369,7 @@ fn message(plan: &Plan, tags: &BTreeSet<String>) -> Result<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Ok(plan.config.commit.message.render(&[("releases", &releases)])?)
+    Ok(plan.config.commit.subject().render(&[("releases", &releases)])?)
 }
 
 fn listed(paths: &BTreeSet<String>) -> String {

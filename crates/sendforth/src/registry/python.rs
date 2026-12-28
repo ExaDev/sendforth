@@ -1,0 +1,265 @@
+//! PyPI and other indexes with its interface.
+
+use super::{Presence, Registry, attestation, identity, token};
+use crate::digest;
+use crate::http::{Http, check_private};
+use crate::steps::Report;
+use anyhow::{Context as _, Result, bail, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use flate2::read::GzDecoder;
+use reqwest::blocking::multipart::{Form, Part};
+use reqwest::{Method, Url};
+use semver::Version;
+use sendforth_core::config::PythonIndex;
+use sendforth_core::manifest::normalise_python;
+use sendforth_core::plan::{Plan, Release};
+use sendforth_core::version;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::{Cursor, Read as _};
+use std::path::{Path, PathBuf};
+
+/// An index of Python distributions.
+pub struct Index {
+    upload: String,
+    index: String,
+    host: String,
+    attestations: bool,
+    http: Http,
+}
+
+/// One file of an index's project.
+#[derive(Deserialize)]
+struct Hosted {
+    filename: String,
+}
+
+impl Index {
+    pub fn new(settings: &PythonIndex) -> Result<Self> {
+        check_private(&settings.upload)?;
+        let index = settings.index.trim_end_matches('/').to_owned();
+        let host = Url::parse(&index).with_context(|| format!("publish.python.index: `{index}` is not an address"))?;
+        let host = host.host_str().unwrap_or_default().to_owned();
+        Ok(Self { upload: settings.upload.clone(), index, host, attestations: settings.attestations, http: Http::new(None)? })
+    }
+
+    /// The files the index has for a project.
+    fn hosted(&self, name: &str) -> Result<Option<Vec<Hosted>>> {
+        #[derive(Deserialize)]
+        struct Project {
+            files: Vec<Hosted>,
+        }
+        let address = format!("{}/{}/", self.index, normalise_python(name));
+        let project: Option<Project> = self.http.get_as(&address, "application/vnd.pypi.simple.v1+json")?;
+        Ok(project.map(|project| project.files))
+    }
+
+    /// The value of the `authorization` header for an upload.
+    fn credential(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Audience {
+            audience: String,
+        }
+        #[derive(Deserialize)]
+        struct Minted {
+            token: String,
+        }
+        let secret = match token(&["UV_PUBLISH_TOKEN", "TWINE_PASSWORD", "PYPI_TOKEN"]) {
+            Some(token) => token,
+            None => {
+                let mut origin = Url::parse(&self.index)?;
+                origin.set_path("/_/oidc/");
+                check_private(origin.as_str())?;
+                let audience: Option<Audience> = self.http.get(origin.join("audience")?.as_str())?;
+                let audience = audience.with_context(|| format!("{} takes no trusted publishers, so it needs a PYPI_TOKEN", self.host))?;
+                let Some(identity) = identity::token(&audience.audience, "PYPI_ID_TOKEN")? else {
+                    bail!("nothing says who publishes to {}: {} PYPI_TOKEN", self.host, identity::NO_CREDENTIAL);
+                };
+                let minted: Minted = self
+                    .http
+                    .json(&Method::POST, origin.join("mint-token")?.as_str(), &json!({ "token": identity }))
+                    .with_context(|| format!("{} does not know this workflow as a publisher", self.host))?;
+                minted.token
+            }
+        };
+        Ok(format!("Basic {}", STANDARD.encode(format!("__token__:{secret}"))))
+    }
+}
+
+/// The name and the version that a distribution's file name starts with, and its Python tag if it is a wheel.
+fn split(file: &str) -> Option<(String, &str, Option<&str>)> {
+    if let Some(stem) = file.strip_suffix(".whl") {
+        // name-version[-build]-python-abi-platform
+        let parts: Vec<&str> = stem.split('-').collect();
+        let python = parts.get(parts.len().checked_sub(3)?)?;
+        return Some((normalise_python(parts.first()?), parts.get(1)?, Some(python)));
+    }
+    let (name, version) = file.strip_suffix(".tar.gz")?.rsplit_once('-')?;
+    Some((normalise_python(name), version, None))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl Registry for Index {
+    fn name(&self) -> &str {
+        &self.host
+    }
+
+    fn presence(&self, name: &str, version: &Version) -> Result<Presence> {
+        let Some(files) = self.hosted(name)? else { return Ok(Presence::Nothing) };
+        let wanted = version::python(version);
+        let files: Vec<_> = files.iter().filter_map(|file| split(&file.filename)).collect();
+        // The source comes last, so a version without it stopped half way, unless the project never has one.
+        let sources = files.iter().any(|(_, _, python)| python.is_none());
+        let complete = files.iter().any(|(_, version, python)| *version == wanted && (python.is_none() || !sources));
+        Ok(if complete { Presence::Version } else { Presence::Package })
+    }
+
+    fn files(&self, release: &Release, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let (name, version) = (normalise_python(&release.package.published_name), version::python(&release.version));
+        let mut found: Vec<(bool, PathBuf)> = Vec::new();
+        for path in files {
+            let file = file_name(path);
+            if let Some((other, theirs, python)) = split(&file)
+                && other == name
+                && theirs == version
+            {
+                found.push((python.is_none(), path.clone()));
+            }
+        }
+        ensure!(
+            !found.is_empty(),
+            "no wheel or source of {name} {version} is among the packages; `sendforth build` and `sendforth pack` make them"
+        );
+        found.sort();
+        Ok(found.into_iter().map(|(_, path)| path).collect())
+    }
+
+    fn upload(&self, _: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
+        let name = file_name(file);
+        let action = format!("publish {name} to {}", self.host);
+        let has = || {
+            Ok::<_, anyhow::Error>(self.hosted(&release.package.published_name)?.into_iter().flatten().any(|other| other.filename == name))
+        };
+        if has()? {
+            report.already(action);
+            return Ok(());
+        }
+        let bytes = std::fs::read(file)?;
+        let python = split(&name).and_then(|(_, _, python)| python.map(str::to_owned));
+        let metadata = core_metadata(&bytes, python.is_some()).with_context(|| format!("{name} is not a Python distribution"))?;
+        let sha256 = digest::of(bytes.as_slice())?;
+        let mut fields = vec![
+            (":action".to_owned(), "file_upload".to_owned()),
+            ("protocol_version".to_owned(), "1".to_owned()),
+            ("filetype".to_owned(), if python.is_some() { "bdist_wheel" } else { "sdist" }.to_owned()),
+            ("pyversion".to_owned(), python.unwrap_or_else(|| "source".to_owned())),
+            ("sha256_digest".to_owned(), sha256.clone()),
+        ];
+        fields.extend(form_fields(&metadata));
+        report.act(action, || {
+            if self.attestations
+                && let Some(attestation) = attestation::publication(&name, &sha256)?
+            {
+                fields.push(("attestations".to_owned(), json!([attestation]).to_string()));
+            }
+            let http = Http::new(Some(self.credential()?))?;
+            let sent = http.send(&Method::POST, &self.upload, &|request| {
+                let form = fields.iter().fold(Form::new(), |form, (field, value)| form.text(field.clone(), value.clone()));
+                Ok(request.multipart(form.part("content", Part::bytes(bytes.clone()).file_name(name.clone()))))
+            });
+            match sent {
+                // An answer can be lost after the upload arrived.
+                Err(_) if has().unwrap_or(false) => Ok(()),
+                sent => sent.map(|_| ()),
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// The text of a distribution's metadata file.
+fn core_metadata(bytes: &[u8], wheel: bool) -> Result<String> {
+    let mut text = String::new();
+    if wheel {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let is_metadata =
+            |name: &str| name.split_once('/').is_some_and(|(directory, file)| directory.ends_with(".dist-info") && file == "METADATA");
+        let names = archive.file_names().map(|name| Ok(name?.into_owned())).collect::<Result<Vec<String>>>()?;
+        let name = names.iter().find(|name| is_metadata(name)).context("it holds no METADATA")?;
+        archive.by_name(name)?.read_to_string(&mut text)?;
+        return Ok(text);
+    }
+    for entry in tar::Archive::new(GzDecoder::new(bytes)).entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if path.components().count() == 2 && path.file_name().is_some_and(|name| name == "PKG-INFO") {
+            entry.read_to_string(&mut text)?;
+            return Ok(text);
+        }
+    }
+    bail!("it holds no PKG-INFO")
+}
+
+/// The fields of an upload from a distribution's metadata: headers as in an email, and the description after them.
+fn form_fields(metadata: &str) -> Vec<(String, String)> {
+    let metadata = metadata.replace("\r\n", "\n");
+    let (headers, body) = metadata.split_once("\n\n").unwrap_or((&metadata, ""));
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in headers.lines() {
+        // An indented line goes on with the one before.
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = fields.last_mut() {
+                value.push('\n');
+                value.push_str(line.trim_start().trim_start_matches('|'));
+            }
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = match name.to_ascii_lowercase().replace('-', "_").as_str() {
+            "classifier" => "classifiers".to_owned(),
+            "project_url" => "project_urls".to_owned(),
+            other => other.to_owned(),
+        };
+        fields.push((name, value.trim().to_owned()));
+    }
+    // Before version 2.4 of the format this was not a field, and tools wrote it all the same.
+    let old = fields
+        .iter()
+        .any(|(name, value)| name == "metadata_version" && ["1.0", "1.1", "1.2", "2.0", "2.1", "2.2", "2.3"].contains(&value.as_str()));
+    fields.retain(|(name, _)| !(old && name == "license_file"));
+    if !body.trim().is_empty() {
+        fields.push(("description".to_owned(), body.to_owned()));
+    }
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_says_which_package_and_version_it_is() {
+        assert_eq!(split("my_demo-1.2.0rc1-1-cp39-abi3-macosx_11_0_arm64.whl"), Some(("my-demo".to_owned(), "1.2.0rc1", Some("cp39"))));
+        assert_eq!(split("my-demo-1.2.0.tar.gz"), Some(("my-demo".to_owned(), "1.2.0", None)));
+        assert_eq!(split("demo-1.2.0.crate"), None);
+    }
+
+    #[test]
+    fn metadata_becomes_the_fields_of_a_form() {
+        let text = "Metadata-Version: 2.1\nName: demo\nLicense: A\n        B\nClassifier: X :: Y\nClassifier: Z\nLicense-File: L\nProject-URL: Home, https://example.com\n\n# Demo\n";
+        let expected = [
+            ("metadata_version", "2.1"),
+            ("name", "demo"),
+            ("license", "A\nB"),
+            ("classifiers", "X :: Y"),
+            ("classifiers", "Z"),
+            ("project_urls", "Home, https://example.com"),
+            ("description", "# Demo\n"),
+        ];
+        assert_eq!(form_fields(text), expected.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    }
+}

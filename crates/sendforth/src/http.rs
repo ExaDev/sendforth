@@ -10,7 +10,7 @@ use std::time::Duration;
 /// How often a request is sent before its failure is final.
 const ATTEMPTS: u32 = 5;
 
-/// The longest a server may ask to be left alone. A longer wait would outlive most CI jobs, so it is an error that names the wait.
+/// The longest a server may ask to be left alone, unless the caller is more patient. A longer wait is an error that names the wait.
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 
 /// The answer to a request that the server refused.
@@ -29,6 +29,7 @@ pub struct Refused {
 pub struct Http {
     client: Client,
     authorization: Option<String>,
+    patience: Duration,
 }
 
 impl Http {
@@ -45,7 +46,14 @@ impl Http {
             .connect_timeout(Duration::from_secs(30))
             .build()
             .context("the HTTP client cannot start")?;
-        Ok(Self { client, authorization })
+        Ok(Self { client, authorization, patience: LONGEST_WAIT })
+    }
+
+    /// The same client, which waits for up to `patience` when a server asks it to.
+    #[must_use]
+    pub const fn patient(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
 
     /// Whether requests carry a credential.
@@ -70,12 +78,12 @@ impl Http {
             let response = prepare(request)?.send().with_context(|| format!("{method} {url}"));
             let wait = match &response {
                 Ok(response) if response.status().is_success() || response.status().is_redirection() => None,
-                Ok(response) => busy(response, attempt),
+                Ok(response) => busy(method, response, attempt),
                 // A request that changes something may have arrived although its answer did not, so only the others are sent again.
                 Err(_) => (*method == Method::GET || *method == Method::HEAD).then(|| backoff(attempt)),
             };
             match wait {
-                Some(wait) if attempt < ATTEMPTS && wait <= LONGEST_WAIT => std::thread::sleep(wait),
+                Some(wait) if attempt < ATTEMPTS && wait <= self.patience => std::thread::sleep(wait),
                 _ => {
                     let response = response?;
                     let status = response.status();
@@ -95,9 +103,18 @@ impl Http {
     ///
     /// Fails when the server refuses for another reason, cannot be reached or answers with something else.
     pub fn get<T: DeserializeOwned>(&self, url: &str) -> Result<Option<T>> {
-        match self.send(&Method::GET, url, &Ok) {
+        self.get_as(url, "application/json")
+    }
+
+    /// Gets a JSON document of the kind `accept` names, or `None` when there is none at the address.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server refuses for another reason, cannot be reached or answers with something else.
+    pub fn get_as<T: DeserializeOwned>(&self, url: &str, accept: &str) -> Result<Option<T>> {
+        match self.send(&Method::GET, url, &|request| Ok(request.header("accept", accept))) {
             Ok(response) => read(response).map(Some),
-            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(None),
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) || is_refused(&error, StatusCode::GONE) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -139,22 +156,40 @@ pub fn is_refused(error: &anyhow::Error, status: StatusCode) -> bool {
     error.downcast_ref::<Refused>().is_some_and(|refused| refused.status == status)
 }
 
+/// Whether the status comes from something in front of the server, which says nothing about what the server did.
+const fn is_gateway(status: StatusCode) -> bool {
+    matches!(status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
+}
+
+/// Whether `error` leaves open what became of the request.
+#[must_use]
+pub fn is_uncertain(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refused>().is_none_or(|refused| is_gateway(refused.status))
+}
+
 fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(6))
 }
 
 /// How long to wait when the server says it is busy, or `None` when the refusal is final.
-fn busy(response: &Response, attempt: u32) -> Option<Duration> {
+fn busy(method: &Method, response: &Response, attempt: u32) -> Option<Duration> {
     let header = |name: &str| response.headers().get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
     let limited = header("x-ratelimit-remaining") == Some(0) || header("retry-after").is_some();
     match response.status() {
         StatusCode::TOO_MANY_REQUESTS => {}
         StatusCode::FORBIDDEN if limited => {}
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {}
+        // What was behind the gateway may have done what a request asked, so one that makes something is not made twice.
+        status if is_gateway(status) && !matches!(*method, Method::POST | Method::PUT) => {}
         _ => return None,
     }
     if let Some(seconds) = header("retry-after") {
         return Some(Duration::from_secs(seconds));
+    }
+    // The header may also be a date, and crates.io sends one.
+    let date = response.headers().get("retry-after").and_then(|value| httpdate::parse_http_date(value.to_str().ok()?).ok());
+    if let Some(date) = date {
+        // One second more, because the date has no fractions. A date in the past means now.
+        return Some(date.duration_since(std::time::SystemTime::now()).unwrap_or_default() + Duration::from_secs(1));
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let reset = header("x-ratelimit-reset").filter(|_| header("x-ratelimit-remaining") == Some(0));
