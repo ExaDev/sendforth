@@ -50,6 +50,24 @@ jobs:
           echo SENDFORTH_RELEASED=true >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
+      # No registry's job has run when these tests do, so the npm package is the one that such a job uploads.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm
+          path: packages
+      # The oldest Node.js that is maintained has no `node:ffi`.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: echo "SENDFORTH_NODE_API=$(node --print process.execPath)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          # The runner can have a version from before `node:ffi` needed no flag.
+          check-latest: true
+      - run: |
+          echo "SENDFORTH_NODE_FFI=$(node --print process.execPath)" >> "$GITHUB_ENV"
+          npm install --global typescript@7.1.2
       - run: |
           # Its name ends in the processor, which each runner writes in its own way.
           java=$(compgen -v JAVA_HOME_21_)
