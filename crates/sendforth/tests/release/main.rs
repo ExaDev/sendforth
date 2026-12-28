@@ -262,7 +262,7 @@ fn a_target_can_have_programs_of_its_own_from_any_package_of_the_workspace() {
         let package = package.into_iter().find(|path| path.extension().is_some_and(|kind| kind == "deb")).unwrap();
         let output = Command::new("dpkg-deb").arg("--contents").arg(package).output().unwrap();
         let listed = String::from_utf8(output.stdout).unwrap();
-        assert!(listed.contains("./usr/bin/demo\n") && listed.contains("./usr/libexec/demo-helper\n"), "{listed}");
+        assert!(listed.contains(" usr/bin/demo\n") && listed.contains(" usr/libexec/demo-helper\n"), "{listed}");
     }
 }
 
