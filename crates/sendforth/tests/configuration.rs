@@ -212,6 +212,7 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"groups": {"a": {"mode": "follows", "leader": "a", "members": ["b"]}}}),
         json!({"versioning": {"first_release": "baseline"}}),
         json!({"forge": {"kind": "gitlab", "url": "https://git.example.com"}, "change_files": {"with_commits": false}}),
+        json!({"issues": {"jira": {"url": "https://example.atlassian.net", "project": "A"}}}),
         json!({"forge": {"kind": "sourcehut"}}),
         json!({"unknown": true}),
         json!({"tag": "v"}),
@@ -235,5 +236,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 9);
+    assert_eq!(accepted, 10);
 }

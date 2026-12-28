@@ -256,6 +256,10 @@ A version must be seven days old, and so must everything new that it brings into
 
 Run it from a scheduled workflow, as [this repository does](.github/workflows/update.yml). `SENDFORTH_UPDATE_TOKEN` holds a token that may write contents, pull requests and workflows. A workflow's own token may not change a workflow file, and the checks of a pull request that it opens wait for a person's approval.
 
+### Issues
+
+`sendforth issues` lists the open ones of the forge, or of the Jira project under `issues.jira`. `sendforth start 12` switches to a branch for one, and `sendforth move done` moves the one that the branch is for.
+
 ### Configuration
 
 No file is needed. sendforth reads the first of these that it finds:

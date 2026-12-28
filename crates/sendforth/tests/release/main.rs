@@ -9,7 +9,6 @@
 )]
 
 mod building;
-mod change_files;
 mod channels;
 mod containers;
 mod forges;
@@ -28,6 +27,7 @@ mod signing;
 mod stores;
 mod tapping;
 mod templates;
+mod tracking;
 mod updating;
 
 use base64::Engine as _;

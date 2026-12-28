@@ -199,7 +199,7 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     };
     let target = host();
     let demo = demo.start(&format!(
-        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\n"
+        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n"
     ));
     forge.notices("demo");
     for title in ["One", "Two", "A thing"] {
@@ -249,6 +249,13 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     let comments = forge.get("/repos/o/demo/issues/3/comments");
     assert!(comments[0]["body"].as_str().unwrap().contains("/o/demo/releases/tag/v1.3.0"), "{comments}");
     assert_eq!(forge.get("/repos/o/demo/issues/3/labels")[0]["name"], "released");
+    demo.ok(&["start", "3"]);
+    demo.ok(&["move", "done"]);
+    assert_eq!(
+        (demo.git(&["branch", "--show-current"]), demo.ok(&["issues", "--state", "done"])),
+        ("3-a-thing".to_owned(), "3  A thing (done, released)\n".to_owned())
+    );
+    demo.git(&["switch", "--quiet", "main"]);
     assert!(open().as_array().unwrap().iter().all(|issue| issue["title"] != "The release is failing"));
 
     for step in ["release", "finalise"] {
