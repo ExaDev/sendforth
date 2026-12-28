@@ -534,6 +534,9 @@ pub struct PackageSettings {
     /// Files besides the manifest that hold the version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub version_files: Vec<VersionFile>,
+    /// The build that makes the wheels of a Python package without a `pyproject.toml`, such as the generated bindings of a crate. Each of its targets makes at least one, and nothing is published before all are there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheels: Option<String>,
 }
 
 /// A kind of package, which decides its manifest, its registry and the files that reach its users.
