@@ -3,6 +3,7 @@
 use crate::assets::collect;
 use crate::building::tool;
 use crate::digest;
+use crate::git::Git;
 use crate::oci::{CONFIG, Descriptor, Document, INDEX, LAYER, MANIFEST, Repository};
 use crate::operation::{Context, Effect, Operation};
 use crate::registry::attestation::PROVENANCE;
@@ -26,6 +27,21 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Whether a registry's document is the image of `version` that was made from the plan's commit.
+fn is_own(document: &Document, plan: &Plan, version: &Version) -> bool {
+    document.annotation(REVISION) == Some(plan.head.as_str()) && document.annotation(VERSION) == Some(version.to_string().as_str())
+}
+
+/// Why a tag that leads to `current` stays there, as an end for the message about it. `None` when it has to move to the image with this digest.
+fn settled(current: Option<&Document>, digest: &str, version: &Version) -> Option<&'static str> {
+    let current = current?;
+    if current.descriptor.digest == digest {
+        return Some("");
+    }
+    let there = Version::parse(current.annotation(VERSION)?).ok()?;
+    (there > *version).then_some(", which leads to a newer release")
+}
 
 const REVISION: &str = "org.opencontainers.image.revision";
 const VERSION: &str = "org.opencontainers.image.version";
@@ -83,6 +99,7 @@ impl Operation for MakeImages {
             for image in PreparedImage::all(&plan)? {
                 pushed.extend(make(session, &plan, &image, &input.files)?);
             }
+            promote(&session.git, &plan, &mut session.report)?;
             if let Some(file) = &input.output {
                 session
                     .report
@@ -123,7 +140,7 @@ fn make(session: &mut Session, plan: &Plan, image: &PreparedImage<'_>, files: &[
         return Ok(Vec::new());
     }
     // Every registry is asked before the image is made, so that a missing credential costs nothing.
-    let version = image.release.version.to_string();
+    let version = &image.release.version;
     let mut places = Vec::new();
     let mut known: Option<(usize, Document)> = None;
     for (index, name) in names.iter().enumerate() {
@@ -131,7 +148,7 @@ fn make(session: &mut Session, plan: &Plan, image: &PreparedImage<'_>, files: &[
         let mut there = BTreeMap::new();
         for tag in &tags {
             let Some(document) = repository.document(&tag.name)? else { continue };
-            let own = document.annotation(REVISION) == Some(plan.head.as_str()) && document.annotation(VERSION) == Some(version.as_str());
+            let own = is_own(&document, plan, version);
             ensure!(own || !tag.fixed, "{name}:{} exists and was not made from {}; a version's tag is never moved", tag.name, plan.head);
             if own && known.is_none() {
                 known = Some((index, document.clone()));
@@ -165,14 +182,8 @@ fn make(session: &mut Session, plan: &Plan, image: &PreparedImage<'_>, files: &[
         let mut uploaded = there.values().any(|document| document.descriptor.digest == digest);
         for tag in &tags {
             let action = format!("push {name}:{}", tag.name);
-            let current = there.get(&tag.name);
-            if current.is_some_and(|document| document.descriptor.digest == digest) {
-                session.report.already(action);
-                continue;
-            }
-            let newer = current.and_then(|document| Version::parse(document.annotation(VERSION)?).ok());
-            if newer.is_some_and(|newer| newer > image.release.version) {
-                session.report.already(format!("{action}, which leads to a newer release"));
+            if let Some(why) = settled(there.get(&tag.name), &digest, version) {
+                session.report.already(format!("{action}{why}"));
                 continue;
             }
             session.report.act(action, || {
@@ -188,18 +199,53 @@ fn make(session: &mut Session, plan: &Plan, image: &PreparedImage<'_>, files: &[
     Ok(pushed)
 }
 
+/// Moves the moving tags to the versions that a merge has brought to the plan's channel. Their images are in the registries already, and nothing else is written there.
+pub(crate) fn promote(git: &Git, plan: &Plan, report: &mut Report) -> Result<()> {
+    if plan.config.images.is_empty() {
+        return Ok(());
+    }
+    let brought = plan.brought();
+    for release in &brought.releases {
+        // The image names the commit that its version was released from, and not the merge.
+        let made = Plan { head: git.released_from("origin", &release.tag)?, ..brought.clone() };
+        for image in PreparedImage::all(&made)?.into_iter().filter(|image| image.release.package.id == release.package.id) {
+            let (fixed, moving): (Vec<_>, Vec<_>) = image.tags()?.into_iter().partition(|tag| tag.fixed);
+            if moving.is_empty() {
+                continue;
+            }
+            for name in image.names()? {
+                let repository = Repository::open(&name, !report.dry_run)?;
+                let found = fixed.first().map(|tag| repository.document(&tag.name)).transpose()?.flatten();
+                let Some(document) = found.filter(|document| is_own(document, &made, &release.version)) else {
+                    // It cannot be made here, because its programs were compiled for another run.
+                    report.notes.push(format!("{name} has no image of {}, so its tags stay as they are", release.tag));
+                    continue;
+                };
+                for tag in &moving {
+                    let action = format!("move {name}:{} to {}", tag.name, release.version);
+                    let current = repository.document(&tag.name)?;
+                    match settled(current.as_ref(), &document.descriptor.digest, &release.version) {
+                        Some(why) => report.already(format!("{action}{why}")),
+                        None => {
+                            report.act(action, || repository.put(&document, Some(&tag.name)))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fails unless every image of the plan's versions is in its registries, with the signature and the statement that the configuration asks for.
 pub(crate) fn check_pushed(plan: &Plan) -> Result<()> {
     let sign = &plan.config.sign;
     for image in PreparedImage::all(plan)? {
-        let (tags, version) = (image.tags()?, image.release.version.to_string());
+        let tags = image.tags()?;
         let Some(tag) = tags.first() else { continue };
         for name in image.names()? {
             let repository = Repository::open(&name, false)?;
-            let own = |document: &Document| {
-                document.annotation(REVISION) == Some(plan.head.as_str()) && document.annotation(VERSION) == Some(version.as_str())
-            };
-            let document = repository.document(&tag.name)?.filter(own);
+            let document = repository.document(&tag.name)?.filter(|document| is_own(document, plan, &image.release.version));
             let document =
                 document.with_context(|| format!("{name}:{} is not the image of this version; run `sendforth image` first", tag.name))?;
             let digest = &document.descriptor.digest;

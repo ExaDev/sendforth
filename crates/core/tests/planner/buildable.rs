@@ -107,12 +107,16 @@ fn an_image_has_the_versions_tags_and_a_prerelease_moves_none() {
     let labels = images[0].labels().unwrap();
     assert_eq!(labels["org.opencontainers.image.revision"], plan.head);
     assert_eq!((labels["org.opencontainers.image.created"].as_str(), labels["team"].as_str()), ("1970-01-01T00:00:00Z", "demo"));
-    for (kind, channel, moves) in
-        [(TrackKind::Release, "latest", true), (TrackKind::Maintenance, "1.x", true), (TrackKind::Release, "next", false)]
-    {
+    for (kind, channel, moving) in [
+        (TrackKind::Release, "latest", vec!["latest", "1.1"]),
+        (TrackKind::Maintenance, "1.x", vec!["1.1"]),
+        (TrackKind::Release, "next", Vec::new()),
+    ] {
         let mut other = plan.clone();
         other.track = Some(Track { kind, channel: channel.to_owned(), prerelease: None });
-        assert_eq!(tags(&PreparedImage::all(&other).unwrap()[0]).len(), if moves { 3 } else { 1 }, "{channel}");
+        let found = tags(&PreparedImage::all(&other).unwrap()[0]);
+        let found: Vec<&str> = found.iter().filter(|(_, fixed)| !fixed).map(|(name, _)| name.as_str()).collect();
+        assert_eq!(found, moving, "{channel}");
     }
     let mut early = plan.clone();
     early.releases[0].version = "2.0.0-rc.1+b".parse().unwrap();

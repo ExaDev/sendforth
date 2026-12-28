@@ -116,7 +116,7 @@ branches = ["[0-9]*.x", "main", "next", { name = "beta", prerelease = "beta" }]
 | `beta` | `1.3.0-beta.1` and so on, for the channel `beta` |
 | `1.x` or `1.2.x` | Only versions in that range, for the npm dist-tag `release-1.x` |
 
-A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, and `finalise` changes the release. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on.
+A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, `image` moves tags such as `latest` to the image that is there, and `finalise` changes the release. `plan --github-output` says so with `promote`, for the `if` of those jobs. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on.
 
 ### Registries
 
