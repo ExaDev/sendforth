@@ -148,14 +148,23 @@ sendforth is a library too. Every package below holds the program's own code, so
 | Swift on macOS | `.package(url: "https://github.com/ExaDev/sendforth", from: "<version>")` |
 | Java and Kotlin | The `.jar` file of a [release](https://github.com/ExaDev/sendforth/releases). It is a Gradle plugin and a Maven plugin as well, with a task or goal for each operation. |
 | Python | `pip install sendforth` |
+| Node.js | `npm install sendforth`, for Node.js 22 or later. No method blocks the event loop. |
 | Rust | `cargo add sendforth` |
 | .NET and Ruby | The `.nupkg` and `.gem` files of a release. |
 | Any other | The `libsendforth` file for your platform. `sendforth_call` takes the name of an operation and its input as JSON, and returns JSON, which you give to `sendforth_free`. |
+
+The npm package works on macOS, on Windows and on Linux with glibc 2.35 or later, and not on Alpine. It uses `node:ffi` where Node.js has it, and a Node-API addon elsewhere.
 
 ```python
 import sendforth
 plan = sendforth.plan(".")
 print(plan.releases[0].tag)
+```
+
+```js
+import { Repository } from "sendforth";
+const plan = await new Repository({ directory: "." }).plan();
+console.log(plan.releases[0].tag);
 ```
 
 ```groovy
@@ -315,7 +324,7 @@ targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-window
 [taps.formula.demo]
 ```
 
-The [schema](https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json) describes every setting and its default, and `sendforth config` shows the ones in force.
+The [schema](https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json) describes every setting and its default, and `sendforth config` shows the ones in force. In JavaScript and TypeScript, `defineConfig` from the npm package `sendforth` has an editor check the settings.
 
 ## Comparison
 
