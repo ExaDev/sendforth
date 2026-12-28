@@ -55,6 +55,13 @@ jobs:
 
 A repository that builds binaries names its targets under `build` in the configuration. `plan --github-output` then gives the workflow a matrix with a runner for each, `build` compiles one, and `upload` attaches the files. [This repository's own workflow](.github/workflows/release.yml) does all of it.
 
+`commit.mode` in the configuration says what becomes of the version numbers in your files:
+
+- `tag-only`, the default, leaves your branch alone. Each build writes the version into its own checkout.
+- `commit` commits them to the branch, and tags that commit.
+- `pull-request` proposes them in a pull request, for a branch that takes no pushes. The run after its merge makes the release. The job also needs `pull-requests: write`.
+- `detached` commits them where only the tag leads, such as for a GitHub action with a built bundle.
+
 ### Versions
 
 sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
