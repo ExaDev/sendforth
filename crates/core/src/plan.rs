@@ -1,9 +1,10 @@
 //! The release plan: which packages release, at which versions, and why.
 
 use crate::build::{self, BuildError, Job};
+use crate::change_file::{self, ChangeFile, ChangeFileError, Effect};
 use crate::channel::{ChannelError, DEFAULT, Place, Standing, Tip, Track, TrackKind};
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
-use crate::config::{CommitMode, Config, FirstRelease, ForgeKind, Group, Relation};
+use crate::config::{CommitMode, Config, FirstRelease, ForgeKind, Group, Level, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::packages::{Package, Packages, PackagesError};
 use crate::plugin::{AddedNotes, BumpRequest, Participant};
@@ -106,6 +107,9 @@ pub struct Plan {
     pub unchanged: Vec<Unchanged>,
     /// What to compile, one entry for each CI job.
     pub jobs: Vec<Job>,
+    /// The change files that a release commit removes: those that wait for no package any more once this is released. A release that is proposed in a pull request is worked out again after the merge, so it keeps the files that it is made from until the next one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_files: Vec<String>,
     /// What a person should know before going ahead.
     pub warnings: Vec<String>,
     /// The plugins, in the order of the configuration's `plugins`.
@@ -213,6 +217,11 @@ pub enum Cause {
         /// The bump they call for.
         bump: Bump,
     },
+    /// Change files that name the package call for it.
+    ChangeFiles {
+        /// The bump they call for.
+        bump: Bump,
+    },
     /// A package it is built from or needs releases.
     Dependency {
         /// That package.
@@ -259,6 +268,20 @@ pub struct Entry {
     pub message: Message,
     /// The issues and pull requests it mentions.
     pub references: Vec<u64>,
+    /// The change file that the message is from, when the commit adds one that speaks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// What the change file says below its first line, in Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+impl Entry {
+    /// What tells this entry from every other one.
+    #[must_use]
+    pub fn key(&self) -> (&str, Option<&str>) {
+        (&self.id, self.file.as_deref())
+    }
 }
 
 /// Why no plan can be made.
@@ -276,6 +299,29 @@ pub enum PlanError {
     /// A commit was not supplied.
     #[error(transparent)]
     Missing(#[from] MissingCommit),
+    /// A change file cannot be read.
+    #[error(transparent)]
+    ChangeFile(#[from] ChangeFileError),
+    /// A change file names something that is not a package.
+    #[error("{file} names `{name}`, which is neither a package that is released here nor a group; those are {known}")]
+    ChangeFileTarget {
+        /// The change file.
+        file: String,
+        /// The name.
+        name: String,
+        /// The names that exist.
+        known: String,
+    },
+    /// A change file asks for a version that is not a newer one.
+    #[error("a change file asks for `{package}` {version}, and {last} has been released; ask for a higher version")]
+    NotNewer {
+        /// The package.
+        package: String,
+        /// The version that the file asks for.
+        version: Box<Version>,
+        /// The version that was released.
+        last: Box<Version>,
+    },
     /// A package has no baseline tag and the configuration asks for one.
     #[error(
         "`{package}` has never been released, and `versioning.first_release` is `baseline`; tag its last released commit as `{example}` first"
@@ -373,6 +419,12 @@ struct State<'a> {
     tagged: Vec<Version>,
     /// The highest prerelease that the branch holds.
     leading: Option<Version>,
+    /// The version that a change file asks for.
+    pinned: Option<Version>,
+    /// The packages whose releases are no reason to release this one.
+    settled: BTreeSet<String>,
+    /// The change files that name it and came since its last release.
+    files: BTreeSet<String>,
 }
 
 impl State<'_> {
@@ -435,19 +487,31 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let standing = Standing::find(config, repository)?;
     let place = standing.place();
     let listed = !matches!(standing, Standing::Unlisted);
+    let pending = Pending::read(repository, config, &packages)?;
 
+    let mut warnings = Vec::new();
     let mut states: BTreeMap<&str, State<'_>> = BTreeMap::new();
     for package in &packages.ordered {
         let last = standing.base(&history, package);
         let range = history.since(last.as_ref().map(|release| release.commit.as_str()));
         let range = range.into_iter().map(|id| commits.get(id)).collect::<Result<Vec<_>, _>>()?;
-        let (bump, entries) = analyse(&packages, package, config, &parser, &without_reverted(range));
-        let bump = bump.filter(|_| listed);
-        let causes = bump.map(|bump| Cause::Commits { bump }).into_iter().collect();
+        let found = analyse(&packages, package, config, &parser, &pending, &without_reverted(range));
+        let mut bump = found.commits.max(found.files).filter(|_| listed);
+        let mut causes: BTreeSet<Cause> = found.commits.filter(|_| listed).map(|bump| Cause::Commits { bump }).into_iter().collect();
+        let pinned = found.versions.iter().max().filter(|_| listed).cloned();
+        if let Some(pinned) = &pinned {
+            if found.versions.len() > 1 {
+                warnings.push(format!("change files ask for several versions of `{}`, and the highest, {pinned}, is taken", package.id));
+            }
+            bump = bump.max(Some(last.as_ref().map_or(Bump::Major, |last| distance(&last.version, pinned))));
+        }
+        let from_files = if pinned.is_some() { bump } else { found.files.filter(|_| listed) };
+        causes.extend(from_files.map(|bump| Cause::ChangeFiles { bump }));
         let tagged = repository.tags.iter().filter_map(|tag| package.tag.parse(&package.tag_name, &tag.name)).collect();
         let held = history.releases(&package.tag_name, &package.tag).map(|release| release.version);
         let leading = held.filter(|version| !version.pre.is_empty()).max();
-        states.insert(&package.id, State { package, last, bump, causes, commits: entries, tagged, leading });
+        let (commits, settled, files) = (found.entries, found.settled, found.named_by);
+        states.insert(&package.id, State { package, last, bump, causes, commits, tagged, leading, pinned, settled, files });
     }
     for (plugin, request) in repository.requests.iter().filter(|_| listed) {
         let Some(state) = states.get_mut(request.package.as_str()) else {
@@ -464,7 +528,6 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     spread(&packages, &mut states);
     check_unclaimed(config, &history, &states)?;
 
-    let mut warnings = Vec::new();
     let subject = config.commit.subject();
     if config.commit.mode == CommitMode::PullRequest
         && let Some(marker) = SKIPS_CI.iter().find(|marker| subject.as_str().contains(**marker))
@@ -489,6 +552,12 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         promotions: Vec::new(),
         unchanged: Vec::new(),
         jobs: Vec::new(),
+        // The full release that follows the prereleases needs their change files too.
+        change_files: if place.is_some_and(|place| place.track.kind == TrackKind::Prerelease) {
+            Vec::new()
+        } else {
+            pending.done(&states, config.commit.mode == CommitMode::PullRequest)
+        },
         warnings,
         plugins: Vec::new(),
         templates: Templates::default(),
@@ -604,12 +673,146 @@ fn brought<'a>(range: &[&'a Commit], undone: &'a Commit, revert: &str) -> HashSe
     }
 }
 
-/// The bump that the commits in `range` call for in one package, and those that belong in its notes.
-fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Parser, range: &[&Commit]) -> (Option<Bump>, Vec<Entry>) {
+/// The change files at the head, each with the packages that it names.
+struct Pending {
+    files: Vec<(String, ChangeFile, BTreeMap<String, Effect>)>,
+}
+
+impl Pending {
+    fn read(repository: &Repository, config: &Config, packages: &Packages) -> Result<Self, PlanError> {
+        let mut files = Vec::new();
+        if !config.change_files.enabled {
+            return Ok(Self { files });
+        }
+        for (path, text) in repository.files.iter().filter(|(path, _)| change_file::is_change_file(path)) {
+            let change = change_file::parse(path, text.as_deref().unwrap_or_default())?;
+            let mut effects: BTreeMap<String, Effect> = BTreeMap::new();
+            for (name, effect) in &change.targets {
+                for id in named(packages, name).ok_or_else(|| unknown(packages, path, name))? {
+                    let mut effect = effect.clone();
+                    let mut causes = Vec::new();
+                    for cause in &effect.caused_by {
+                        causes.extend(named(packages, cause).ok_or_else(|| unknown(packages, path, cause))?);
+                    }
+                    effect.caused_by = causes;
+                    effects.insert(id, effect);
+                }
+            }
+            files.push((path.clone(), change, effects));
+        }
+        Ok(Self { files })
+    }
+
+    /// The files that a commit adds and that name this package, each with what it means to the package.
+    fn added<'a>(&'a self, commit: &'a Commit, package: &'a str) -> impl Iterator<Item = (&'a str, &'a ChangeFile, &'a Effect)> + 'a {
+        let is_new = |path: &str| commit.changes.iter().any(|change| change.path == path && change.before.is_none());
+        self.files
+            .iter()
+            .filter(move |(path, ..)| is_new(path))
+            .filter_map(move |(path, change, effects)| Some((path.as_str(), change, effects.get(package)?)))
+    }
+
+    /// The files that no package waits for once these states are released, or already when `is_proposed` says that the release is worked out again later.
+    fn done(&self, states: &BTreeMap<&str, State<'_>>, is_proposed: bool) -> Vec<String> {
+        let waits = |state: &State<'_>, path: &str| state.files.contains(path) && (is_proposed || state.bump.is_none());
+        let is_done = |path: &str| !states.values().any(|state| waits(state, path));
+        self.files.iter().map(|(path, ..)| path).filter(|path| is_done(path)).cloned().collect()
+    }
+}
+
+/// The ids of the packages that a change file means by `name`, or `None` when there is none.
+fn named(packages: &Packages, name: &str) -> Option<Vec<String>> {
+    let own = |package: &&Package| package.id == name || package.name == name || package.published_name == name;
+    let mut found: Vec<String> = packages.ordered.iter().filter(own).map(|package| package.id.clone()).collect();
+    if found.is_empty() {
+        found = match (packages.groups.get(name), packages.ordered.as_slice()) {
+            (Some(Group::Follows { leader, members }), _) => std::iter::once(leader).chain(members).cloned().collect(),
+            (Some(group), _) => group.members().to_vec(),
+            // What knope calls the only package of a repository.
+            (None, [only]) if name == "default" => vec![only.id.clone()],
+            _ => return None,
+        };
+    }
+    Some(found)
+}
+
+fn unknown(packages: &Packages, file: &str, name: &str) -> PlanError {
+    let known: Vec<&str> =
+        packages.ordered.iter().map(|package| package.id.as_str()).chain(packages.groups.keys().map(String::as_str)).collect();
+    PlanError::ChangeFileTarget { file: file.to_owned(), name: name.to_owned(), known: known.join(", ") }
+}
+
+/// The bump that leads from one version to a higher one, or past it.
+fn distance(from: &Version, to: &Version) -> Bump {
+    if from.major != to.major {
+        Bump::Major
+    } else if from.minor != to.minor {
+        Bump::Minor
+    } else {
+        Bump::Patch
+    }
+}
+
+/// What the commits since its last release mean to a package.
+#[derive(Default)]
+struct Found {
+    /// The bump that the commits call for.
+    commits: Option<Bump>,
+    /// The bump that the change files call for.
+    files: Option<Bump>,
+    /// The versions that change files ask for.
+    versions: BTreeSet<Version>,
+    /// The packages whose releases are no reason to release this one.
+    settled: BTreeSet<String>,
+    /// The change files among them.
+    named_by: BTreeSet<String>,
+    /// What belongs in the notes.
+    entries: Vec<Entry>,
+}
+
+/// What the commits in `range`, newest first, and the change files that they add mean to one package.
+fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Parser, pending: &Pending, range: &[&Commit]) -> Found {
     let alone = packages.ordered.len() == 1;
-    let mut bump = None;
-    let mut entries = Vec::new();
-    for commit in range {
+    let mut found = Found::default();
+    for (index, commit) in range.iter().enumerate() {
+        let mut speaks = false;
+        for (path, change, effect) in pending.added(commit, &package.id) {
+            speaks = true;
+            found.named_by.insert(path.to_owned());
+            // A merge shows the files of its branch as new too, and the commit that wrote one is the older.
+            if range.iter().skip(index + 1).any(|older| pending.added(older, &package.id).any(|(other, ..)| other == path)) {
+                continue;
+            }
+            let level = effect.level(&config.versioning);
+            found.files = found.files.max(level.bump());
+            found.versions.extend(effect.version.clone());
+            found.settled.extend(effect.caused_by.iter().cloned());
+            let kind = match (&effect.kind, level) {
+                (Some(kind), _) => kind.to_lowercase(),
+                (None, Level::None) => continue,
+                (None, Level::Patch) => "fix".to_owned(),
+                (None, Level::Minor) => "feat".to_owned(),
+                // It appears under the breaking changes, and in no section of a type.
+                (None, Level::Major) => "major".to_owned(),
+            };
+            let summary = &change.summary;
+            let breaking = (level == Level::Major).then(|| summary.clone());
+            found.entries.push(Entry {
+                id: commit.id.clone(),
+                author: commit.author.clone(),
+                references: commit::references(&format!(
+                    "{}\n{summary}\n{}",
+                    commit.message,
+                    change.details.as_deref().unwrap_or_default()
+                )),
+                message: Message { kind, scope: None, description: summary.clone(), breaking },
+                file: Some(path.to_owned()),
+                details: change.details.clone(),
+            });
+        }
+        if speaks || !config.change_files.with_commits {
+            continue;
+        }
         let Some(message) = parser.parse(&commit.message) else { continue };
         // A commit with no changes says what it is about only through its scope.
         let (releases, noted) = if commit.changes.is_empty() {
@@ -620,18 +823,21 @@ fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Par
             (touch.releases, touch.noted)
         };
         if releases {
-            bump = bump.max(config.versioning.release(&message.kind, message.scope.as_deref(), message.breaking.is_some()).bump());
+            let level = config.versioning.release(&message.kind, message.scope.as_deref(), message.breaking.is_some());
+            found.commits = found.commits.max(level.bump());
         }
         if noted {
-            entries.push(Entry {
+            found.entries.push(Entry {
                 id: commit.id.clone(),
                 author: commit.author.clone(),
                 references: commit::references(&commit.message),
                 message,
+                file: None,
+                details: None,
             });
         }
     }
-    (bump, entries)
+    found
 }
 
 /// Carries releases along dependencies and through groups until nothing changes. Bumps only grow, so this ends.
@@ -642,7 +848,7 @@ fn spread(packages: &Packages, states: &mut BTreeMap<&str, State<'_>>) {
             for (dependency, relation) in &package.dependencies {
                 let Some(theirs) = states.get(dependency.as_str()).and_then(|state| state.bump) else { continue };
                 let bump = if *relation == Relation::Bundles { theirs } else { Bump::Patch };
-                if let Some(state) = states.get_mut(package.id.as_str()) {
+                if let Some(state) = states.get_mut(package.id.as_str()).filter(|state| !state.settled.contains(dependency)) {
                     changed |= state.raise(bump, Cause::Dependency { package: dependency.clone() });
                 }
             }
@@ -698,12 +904,17 @@ fn versions<'a>(
         let Some(bump) = counted.iter().filter_map(|state| state.bump).max() else { continue };
         let last = counted.iter().filter_map(|state| state.last.as_ref()).map(|release| &release.version);
         let different: BTreeSet<&Version> = last.clone().collect();
-        let version = match last.max() {
-            Some(highest) => {
+        let tagged = || counted.iter().flat_map(|state| &state.tagged);
+        let pinned =
+            states.values().filter(|state| state.package.group.as_ref() == Some(name)).filter_map(|state| state.pinned.as_ref()).max();
+        let version = match (pinned, last.max()) {
+            (Some(pinned), Some(highest)) => newer(name, highest, on_channel(place, pinned.clone(), tagged())?)?,
+            (Some(pinned), None) => on_channel(place, pinned.clone(), tagged())?,
+            (None, Some(highest)) => {
                 let declared = counted.iter().filter_map(|state| state.package.version.as_ref()).max();
-                following(config, place, highest, bump, declared, counted.iter().flat_map(|state| &state.tagged))?
+                following(config, place, highest, bump, declared, tagged())?
             }
-            None => counted
+            (None, None) => counted
                 .iter()
                 .map(|state| first(config, place, state))
                 .collect::<Result<Vec<_>, _>>()?
@@ -736,14 +947,36 @@ fn versions<'a>(
     }
     for (id, state) in states {
         let Some(bump) = state.bump else { continue };
-        let version = match (state.package.group.as_deref().and_then(|group| shared.get(group)), &state.last) {
-            (Some(version), _) => version.clone(),
-            (None, Some(last)) => following(config, place, &last.version, bump, state.package.version.as_ref(), &state.tagged)?,
-            (None, None) => first(config, place, state)?,
+        let version = match (state.package.group.as_deref().and_then(|group| shared.get(group)), &state.pinned, &state.last) {
+            (Some(version), ..) => version.clone(),
+            (None, Some(pinned), Some(last)) => newer(id, &last.version, on_channel(place, pinned.clone(), &state.tagged)?)?,
+            (None, None, Some(last)) => following(config, place, &last.version, bump, state.package.version.as_ref(), &state.tagged)?,
+            (None, _, None) => first(config, place, state)?,
         };
         next.insert(*id, version);
     }
     Ok(next)
+}
+
+/// The version that a change file asks for, which must be higher than the last one.
+fn newer(package: &str, last: &Version, asked: Version) -> Result<Version, PlanError> {
+    if asked > *last {
+        return Ok(asked);
+    }
+    Err(PlanError::NotNewer { package: package.to_owned(), version: Box::new(asked), last: Box::new(last.clone()) })
+}
+
+/// The version as the branch at `place` releases it, where `tagged` are the versions that exist: a prerelease on a branch of prereleases, and a full one on any other. Without a place it stays as it is.
+fn on_channel<'a>(
+    place: Option<&Place<'_>>,
+    version: Version,
+    tagged: impl IntoIterator<Item = &'a Version>,
+) -> Result<Version, PlanError> {
+    let Some(place) = place else { return Ok(version) };
+    Ok(match &place.track.prerelease {
+        Some(channel) => version::prerelease(&version, channel, tagged)?,
+        None => version::finished(&version),
+    })
 }
 
 /// The version after `last`, where `tagged` are the versions that exist. Where no branch has a channel, a package that has only had prereleases stays on its channel for as long as its manifest, which declares `declared`, does.
@@ -756,11 +989,8 @@ fn following<'a>(
     tagged: impl IntoIterator<Item = &'a Version>,
 ) -> Result<Version, PlanError> {
     let next = version::apply(last, bump, &config.versioning.initial_development);
-    if let Some(place) = place {
-        return Ok(match &place.track.prerelease {
-            Some(channel) => version::prerelease(&next, channel, tagged)?,
-            None => next,
-        });
+    if place.is_some() {
+        return on_channel(place, next, tagged);
     }
     match declared.filter(|_| !last.pre.is_empty()) {
         Some(declared) if declared > last => Ok(declared.clone()),
@@ -774,12 +1004,12 @@ fn following<'a>(
 
 /// The version of a package that has never been released, or that has had prereleases only and leaves them behind on this branch.
 fn first(config: &Config, place: Option<&Place<'_>>, state: &State<'_>) -> Result<Version, PlanError> {
-    let Some(place) = place else { return initial(config, state) };
-    let version = version::finished(&state.leading.clone().map_or_else(|| initial(config, state), Ok)?);
-    Ok(match &place.track.prerelease {
-        Some(channel) => version::prerelease(&version, channel, &state.tagged)?,
-        None => version,
-    })
+    let version = match (&state.pinned, &state.leading) {
+        (Some(pinned), _) => pinned.clone(),
+        (None, Some(leading)) if place.is_some() => leading.clone(),
+        _ => initial(config, state)?,
+    };
+    on_channel(place, version, &state.tagged)
 }
 
 /// The version that the configuration gives a package to start with.

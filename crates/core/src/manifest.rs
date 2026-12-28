@@ -118,9 +118,12 @@ pub const NOT_PACKAGES: &[&str] = &[
 /// The files that describe a role. Galaxy takes a role only from a repository of its own, so each is at the root's `meta`.
 pub(crate) const ROLES: [&str; 2] = ["meta/main.yml", "meta/main.yaml"];
 
-/// Whether discovery reads this file's text.
+/// Whether a plan needs this file's text.
 #[must_use]
 pub fn is_read(path: &str) -> bool {
+    if crate::change_file::is_change_file(path) {
+        return true;
+    }
     let name = file_name(path);
     matches!(name, "Cargo.toml" | "package.json" | "pyproject.toml" | "setup.py" | "go.mod" | "pnpm-workspace.yaml" | "galaxy.yml")
         || ROLES.contains(&path)

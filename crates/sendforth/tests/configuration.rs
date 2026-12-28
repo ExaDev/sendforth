@@ -211,7 +211,7 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"extends": ["a.toml", {"repository": "o/r", "commit": "a".repeat(40), "path": "p"}]}),
         json!({"groups": {"a": {"mode": "follows", "leader": "a", "members": ["b"]}}}),
         json!({"versioning": {"first_release": "baseline"}}),
-        json!({"forge": {"kind": "gitlab", "url": "https://git.example.com"}}),
+        json!({"forge": {"kind": "gitlab", "url": "https://git.example.com"}, "change_files": {"with_commits": false}}),
         json!({"forge": {"kind": "sourcehut"}}),
         json!({"unknown": true}),
         json!({"tag": "v"}),

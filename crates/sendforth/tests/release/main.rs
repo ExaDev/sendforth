@@ -9,6 +9,7 @@
 )]
 
 mod building;
+mod change_files;
 mod channels;
 mod containers;
 mod forges;

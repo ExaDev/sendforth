@@ -268,6 +268,7 @@ impl Display for Reason<'_> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self.0 {
             Cause::Commits { bump } => write!(formatter, "its commits call for a {} release", bump_name(*bump)),
+            Cause::ChangeFiles { bump } => write!(formatter, "its change files call for a {} release", bump_name(*bump)),
             Cause::Dependency { package } => write!(formatter, "it depends on {package}, which releases"),
             Cause::Plugin { name, reason } => write!(formatter, "the plugin {name} asks for it: {reason}"),
             Cause::Group { name, member } => write!(formatter, "it is in the group {name} with {member}, which releases"),
