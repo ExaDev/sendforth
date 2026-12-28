@@ -7,6 +7,7 @@ boltffi::scaffolding!();
 mod bindings;
 
 pub mod affecting;
+pub mod announcing;
 pub mod assets;
 pub mod building;
 mod bundling;

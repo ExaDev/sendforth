@@ -66,7 +66,7 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
 - `pull-request` proposes them in a pull request, for a branch that takes no pushes. The run after its merge makes the release. The job also needs `pull-requests: write`.
 - `detached` commits them where only the tag leads, such as for a GitHub action with a built bundle.
 
-After that, `deliver` copies the files to the S3, Artifactory, HTTP, SSH and FTP servers under `uploads`.
+After that, `deliver` copies the files to the S3, Artifactory, HTTP, SSH and FTP servers under `uploads`, and `announce` tells the channels under `announce`. Each channel hears of a release once, however often the step runs.
 
 `plan --snapshot` plans a build that is never released. `plan --nightly` plans one that takes the place of the last nightly, through the same steps.
 
@@ -163,7 +163,7 @@ kind = "forgejo"
 url = "https://git.example.com"
 ```
 
-The token is in `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN` or `FORGEJO_TOKEN`. A job on GitLab, Gitea or Forgejo can use its own, though on GitLab that one cannot comment on issues or open merge requests. Any other git server gets versions, tags and changelogs, and no release page.
+The token is in `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN` or `FORGEJO_TOKEN`. A job on GitLab, Gitea or Forgejo can use its own, though on GitLab that one cannot comment on issues, close milestones or open merge requests. Any other git server gets versions, tags and changelogs, and no release page.
 
 GitLab has no drafts. The files of a release wait in the project's package registry, where whoever may read the project can see them, and the release appears once all of them are there.
 
@@ -192,7 +192,7 @@ branches = ["[0-9]*.x", "main", "next", { name = "beta", prerelease = "beta" }]
 | `beta` | `1.3.0-beta.1` and so on, for the channel `beta` |
 | `1.x` or `1.2.x` | Only versions in that range, for the npm dist-tag `release-1.x` |
 
-A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, `image` moves tags such as `latest` to the image that is there, and `finalise` changes the release. `plan --github-output` says so with `promote`, for the `if` of those jobs. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on. No other registry has channels: there, a version from `next` is the newest one for everyone. On Maven Central a prerelease is too, for a build that asks for `LATEST` or `RELEASE`.
+A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, `image` moves tags such as `latest` to the image that is there, `finalise` changes the release, and `announce` tells the channels under `announce`. `plan --github-output` says so with `promote`, for the `if` of those jobs. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on. No other registry has channels: there, a version from `next` is the newest one for everyone. On Maven Central a prerelease is too, for a build that asks for `LATEST` or `RELEASE`.
 
 ### Registries
 

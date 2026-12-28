@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod affected;
+mod announce;
 mod branches;
 mod build;
 mod forge;
@@ -25,6 +26,7 @@ mod steps;
 mod stores;
 mod update;
 pub use affected::*;
+pub use announce::*;
 pub use branches::*;
 pub use build::*;
 pub use forge::*;
@@ -140,6 +142,8 @@ pub struct Config {
     /// Servers to copy the files of each release to, by name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub uploads: BTreeMap<String, Store>,
+    /// Where each release is announced.
+    pub announce: Announcements,
     /// Builds between releases.
     pub unreleased: Unreleased,
 }

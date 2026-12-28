@@ -1,5 +1,6 @@
 //! Whole releases on forges other than GitHub, and on a server that is no forge.
 
+use crate::announcing::Inbox;
 use crate::containers::Forge;
 use crate::gitlab::GitLab;
 use crate::{Demo, host};
@@ -199,7 +200,7 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     };
     let target = host();
     let demo = demo.start(&format!(
-        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n"
+        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\nmilestone = '{{version}}'\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n[announce.channels]\nhook = {{kind = 'webhook'}}\n"
     ));
     forge.notices("demo");
     for title in ["One", "Two", "A thing"] {
@@ -281,8 +282,14 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     proposes(&forge, program);
 }
 
-/// Releases two nightlies on a real server.
+/// Releases two nightlies on a real server, announces, and closes a milestone.
 fn goes_on(forge: &Forge, demo: &Demo) {
+    let inbox = Inbox::open();
+    let announce = |url: &str| {
+        let mut command = demo.command(env!("CARGO_BIN_EXE_sendforth"), &demo.path());
+        let output = command.args(["announce", "--plan", "plan.json"]).env("SENDFORTH_ANNOUNCE_HOOK", url).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
     let nightly = || forge.get("/repos/o/demo/releases/tags/nightly");
     let target = host();
     let mut names = Vec::new();
@@ -305,6 +312,22 @@ fn goes_on(forge: &Forge, demo: &Demo) {
         names.push(release["name"].clone());
     }
     assert_ne!(names[0], names[1]);
+    announce(&inbox.url);
+    assert_eq!(inbox.take().len(), 0);
+
+    forge.post("/repos/o/demo/milestones", json!({"title": "1.3.1"}));
+    demo.sync();
+    assert_eq!(demo.plan()["releases"][0]["version"], "1.3.1");
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    demo.step("finalise");
+    assert_eq!(forge.get("/repos/o/demo/milestones?state=closed")[0]["title"], "1.3.1");
+    // This server too keeps in the repository that it was announced.
+    announce(&inbox.url);
+    announce(&inbox.url);
+    assert_eq!(inbox.take().len(), 1);
 }
 
 /// Proposes a release on a real server, and brings the proposal up to date.

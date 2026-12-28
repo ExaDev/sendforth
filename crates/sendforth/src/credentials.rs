@@ -1,6 +1,6 @@
 //! The secrets that steps take from the environment, which is the only place they are read from.
 
-use crate::delivering;
+use crate::{announcing, delivering};
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -52,7 +52,7 @@ pub(crate) fn file(value: &str) -> Vec<u8> {
 }
 
 /// The starts of the names of variables that hold a secret for one of several servers.
-const PREFIXES: &[&str] = &[delivering::SECRETS];
+const PREFIXES: &[&str] = &[announcing::SECRETS, delivering::SECRETS];
 
 /// Whether the variable holds a secret of this program's own steps.
 fn is_own(name: &str) -> bool {
@@ -112,6 +112,8 @@ pub(crate) fn absent(config: &Config) -> Vec<String> {
     }
     let uploads = delivering::needed(&config.uploads);
     needed.push(("`deliver`".to_owned(), uploads.iter().map(String::as_str).collect()));
+    let channels = announcing::needed(&config.announce);
+    needed.push(("`announce`".to_owned(), channels.iter().map(String::as_str).collect()));
     let mut names = Vec::new();
     if config.sign.gpg.is_some() {
         names.extend(GPG.first());
@@ -147,7 +149,7 @@ mod tests {
 
     #[test]
     fn a_compiler_gets_no_secret_of_a_later_step() {
-        for name in ["GPG_PASSPHRASE", "SENDFORTH_UPLOAD_MIRROR"] {
+        for name in ["GPG_PASSPHRASE", "SENDFORTH_UPLOAD_MIRROR", "SENDFORTH_ANNOUNCE_CHAT"] {
             assert!(is_own(name), "{name}");
         }
         assert!(!is_own("PATH") && !is_own("SENDFORTH_VERSION"));
@@ -162,7 +164,7 @@ mod tests {
     #[test]
     fn a_missing_secret_is_named_with_the_step_that_needs_it() {
         let config: Config = toml::from_str(
-            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[publish.maven]\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n[uploads.mirror]\nkind = 'ftp'\nhost = 'example.com'\nusername = 'demo'\n",
+            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[publish.maven]\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n[uploads.mirror]\nkind = 'ftp'\nhost = 'example.com'\nusername = 'demo'\n[announce.channels.chat]\nkind = 'slack'\n",
         )
         .unwrap();
         let notes = absent(&config).join("\n");
@@ -175,6 +177,7 @@ mod tests {
             "SDKMAN_VENDOR_PASSWORD",
             "`publish maven` needs MAVEN_CENTRAL_USERNAME",
             "`deliver` needs SENDFORTH_UPLOAD_MIRROR",
+            "`announce` needs SENDFORTH_ANNOUNCE_CHAT",
             "SENDFORTH_TEST_NO_SUCH_KEY",
             "id-token",
             "example.com/demo",

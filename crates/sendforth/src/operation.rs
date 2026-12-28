@@ -168,6 +168,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::delivering::Deliver>(),
     define::<crate::tapping::Tap>(),
     define::<crate::updating::MakeUpdates>(),
+    define::<crate::announcing::Announce>(),
     define::<crate::following::Status>(),
     define::<crate::tracking::ListIssues>(),
     define::<crate::tracking::Start>(),
