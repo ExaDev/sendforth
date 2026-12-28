@@ -252,6 +252,23 @@ fn each_rule_catches_a_workflow_that_breaks_it() {
     );
 }
 
+/// GitHub gives a step any cache whose name starts with the step's key, and `ubuntu-24.04` starts `ubuntu-24.04-arm`.
+#[test]
+fn no_runner_takes_the_cache_of_another() {
+    let mut keys = 0;
+    for (name, _, workflow) in workflows() {
+        for step in jobs(&workflow).flat_map(|(_, job)| steps(job)) {
+            if step["uses"].as_str().is_some_and(|action| action.starts_with("actions/cache@")) {
+                let key = step["with"]["key"].as_str().unwrap();
+                let is_whole = key.ends_with(") }}") || key.ends_with("env.BOLTFFI }}");
+                assert!(is_whole, "{name}: `{key}` does not end in a digest or a commit");
+                keys += 1;
+            }
+        }
+    }
+    assert!(keys > 0);
+}
+
 #[test]
 fn a_published_crate_needs_no_git_repository() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/boltffi
-          key: boltffi-${{ env.BOLTFFI }}-${{ matrix.runner }}
+          key: boltffi-${{ matrix.runner }}-${{ env.BOLTFFI }}
       - if: matrix.build == 'library' && runner.os == 'Linux'
         run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libclang-dev python3-venv
       - if: matrix.build == 'library' && runner.os == 'macOS'
@@ -143,7 +143,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/boltffi
-          key: boltffi-${{ env.BOLTFFI }}-ubuntu-24.04
+          key: boltffi-ubuntu-24.04-${{ env.BOLTFFI }}
       - run: |
           [ -d ~/boltffi/bin ] || cargo install --quiet boltffi_cli --git https://github.com/ExaDev/boltffi --rev "$BOLTFFI" --locked --root ~/boltffi
           chmod +x "$RUNNER_TEMP/plan/sendforth"
