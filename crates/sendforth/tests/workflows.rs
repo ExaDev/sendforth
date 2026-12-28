@@ -87,6 +87,8 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
         let runners: Vec<&str> = match job["runs-on"].as_str() {
             // The plan's matrix comes from the configuration, whose runners another test looks at.
             Some("${{ matrix.runner }}") if planned => Vec::new(),
+            // Each caller names these, and the job that calls is looked at below.
+            Some("${{ matrix.runner }}") if job["strategy"]["matrix"]["runner"] == "${{ fromJSON(inputs.runners) }}" => Vec::new(),
             Some("${{ matrix.runner }}") if matrix.is_none() => vec!["a matrix that is worked out while the workflow runs"],
             Some("${{ matrix.runner }}") => matrix
                 .into_iter()
@@ -98,7 +100,13 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
             None if job["uses"].is_string() => Vec::new(),
             None => vec!["a runner that is not one name"],
         };
-        for runner in runners.into_iter().filter(|runner| !is_github_hosted(runner)) {
+        let passed: Vec<String> = match job["with"]["runners"].as_str() {
+            Some(runners) => {
+                serde_json::from_str(runners).unwrap_or_else(|_| vec!["a list that is worked out while the workflow runs".to_owned()])
+            }
+            None => Vec::new(),
+        };
+        for runner in runners.into_iter().chain(passed.iter().map(String::as_str)).filter(|runner| !is_github_hosted(runner)) {
             breaks(format!("job {id} runs on {runner}, which GitHub does not host"));
         }
         for step in steps(job) {
@@ -200,8 +208,37 @@ fn each_rule_catches_a_workflow_that_breaks_it() {
     assert!(on("push", &job(&checkout)).contains("checks out the source"));
     assert!(on("push", &job("    steps: [{uses: actions/checkout@v7}]\n")).contains("not pinned"));
     assert!(on("push", "permissions: {}\njobs: {a: {runs-on: self-hosted}}").contains("self-hosted"));
+    let call = |runners: &str| on("push", &format!("permissions: {{}}\njobs: {{a: {{uses: ./x.yml, with: {{runners: '{runners}'}}}}}}"));
+    assert_eq!(call(r#"["ubuntu-24.04"]"#), "");
+    assert!(call(r#"["ubuntu-24.04", "big-box"]"#).contains("big-box"));
+    assert!(call("${{ needs.a.outputs.b }}").contains("worked out while the workflow runs"));
     assert!(
         on("push", "permissions: {}\njobs: {a: {runs-on: '${{ matrix.runner }}', strategy: {matrix: {runner: [ubuntu-24.04, big-box]}}}}")
             .contains("big-box")
     );
+}
+
+#[test]
+fn a_release_builds_and_calls_every_platform() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = sendforth::configuration::load(&root, &sendforth::configuration::Source::Search).unwrap().config;
+    let platforms = |name: &str| -> std::collections::BTreeSet<(String, String)> {
+        let targets = config.build[name].targets.iter().map(|target| sendforth_core::target::Target::parse(target.triple()).unwrap());
+        targets.map(|target| (target.os_name().to_owned(), target.arch_name().to_owned())).collect()
+    };
+    assert_eq!(platforms("library"), platforms("sendforth"));
+    let release = workflows().into_iter().find(|(name, ..)| name == "release.yml").unwrap().2;
+    let runners: Vec<String> = serde_json::from_str(release["jobs"]["called"]["with"]["runners"].as_str().unwrap()).unwrap();
+    let called = runners.iter().map(|runner| {
+        let system = if runner.starts_with("macos") {
+            "darwin"
+        } else if runner.starts_with("windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let arm = if system == "darwin" { !runner.ends_with("intel") } else { runner.ends_with("arm") };
+        (system.to_owned(), if arm { "arm64" } else { "amd64" }.to_owned())
+    });
+    assert_eq!(called.collect::<std::collections::BTreeSet<_>>(), platforms("library"));
 }
