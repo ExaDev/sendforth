@@ -163,29 +163,48 @@ jobs:
           sudo apt-get update --quiet && sudo apt-get install --yes --quiet fakeroot makeself rpm upx-ucl zlib1g-dev
       - run: cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored building updating
 
-  # The packages for other languages, called from each of them.
-  libraries:
+  # A release of whatever the pull request holds, up to the point where it would become public. The release workflow does the same with the real version.
+  plan:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ~/boltffi
             target
-          key: libraries-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: libraries-
-      - run: |
-          sudo apt-get update --quiet && sudo apt-get install --yes --quiet libclang-dev python3-venv
-          cargo install --quiet boltffi_cli --version =0.33.1 --locked --root ~/boltffi
-          python3 -m venv ~/python && ~/python/bin/pip install --quiet build setuptools wheel
-          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
-          printf '%s\n' ~/boltffi/bin ~/python/bin "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
-      - run: cargo test --package sendforth --test libraries --locked -- --ignored --test-threads=1
+          key: check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: check-
+      - run: cargo build --locked --package sendforth --bin sendforth && mv target/debug/sendforth sendforth
+      # Every commit counts here, so that there is always something to release.
+      - id: plan
+        run: |
+          ./sendforth config --json | jq '.config | .versioning.types["*"] = "patch" | .user_facing.enabled = false' > every.json
+          ./sendforth --config - plan --output plan.json --github-output < every.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: |
+            plan.json
+            sendforth
+
+  packages:
+    needs: plan
+    uses: ./.github/workflows/packages.yml
+    with:
+      matrix: ${{ needs.plan.outputs.matrix }}
+
+  languages:
+    needs: packages
+    uses: ./.github/workflows/languages.yml
 
   # The repository against its own rules.
   check:

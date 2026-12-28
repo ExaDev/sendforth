@@ -57,6 +57,8 @@ failure_issue = true
 
 [update.cargo]
 refresh_lockfile = true
+# The library and the program that generates its bindings have to have one version, and that program is a commit of its fork, which `packages.yml` names.
+ignore = [{ name = "boltffi*" }]
 
 [update.npm]
 
@@ -65,10 +67,6 @@ refresh_lockfile = true
 [update.groups.actions]
 ecosystems = ["action"]
 except = ["rust-lang/rust"]
-
-# The library and the program that generates its bindings have to have one version.
-[update.groups.boltffi]
-names = ["boltffi*"]
 
 # A new major version arrives alone, because one that needs changes here would hold up the others.
 [update.groups.crates]
@@ -84,12 +82,6 @@ file = "rust-toolchain.toml"
 pattern = 'channel = "(?<version>[^"]+)"'
 ecosystem = "action"
 name = "rust-lang/rust"
-
-[[update.pins]]
-file = ".github/workflows/ci.yml"
-pattern = 'boltffi_cli --version =(?<version>\S+)'
-ecosystem = "cargo"
-name = "boltffi_cli"
 
 [[update.pins]]
 file = ".github/workflows/ci.yml"

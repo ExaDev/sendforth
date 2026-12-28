@@ -1,0 +1,146 @@
+name: Packages
+
+# Builds everything that a plan releases, and puts together the packages that hold every platform. The artifact `plan` holds the plan and the program that made it.
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: The builds, as `sendforth plan --github-output` gives them.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The commit to release. A pull request's own run is for its merge with the base, which nobody plans.
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  # Version 0.33.1, whose C# does not compile when a field has the name of its type and which makes no Java library or wheel on Windows on Arm, with both put right.
+  BOLTFFI: 5c9dffa4908da6a825c812fbf86ccffb103d2cfc
+
+jobs:
+  build:
+    strategy:
+      # What fails on one platform says little about the others.
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.COMMIT }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet musl-tools
+      - if: matrix.build == 'library'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/boltffi
+          key: boltffi-${{ env.BOLTFFI }}-${{ matrix.runner }}
+      - if: matrix.build == 'library' && runner.os == 'Linux'
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libclang-dev python3-venv
+      - if: matrix.build == 'library' && runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin
+      - if: matrix.build == 'library'
+        run: |
+          [ -d ~/boltffi/bin ] || cargo install --quiet boltffi_cli --git https://github.com/ExaDev/boltffi --rev "$BOLTFFI" --locked --root ~/boltffi
+          if [ "$RUNNER_OS" = Windows ]; then python=python bin=Scripts; else python=python3 bin=bin; fi
+          $python -m venv ~/python && ~/python/$bin/python -m pip install --quiet wheel
+          # Its name ends in the processor, which each runner writes in its own way.
+          java=$(compgen -v JAVA_HOME_21_)
+          echo "JAVA_HOME=${!java}" >> "$GITHUB_ENV"
+          for directory in ~/boltffi/bin ~/python/$bin "${!java}/bin"; do
+            if [ "$RUNNER_OS" = Windows ]; then cygpath --windows "$directory"; else echo "$directory"; fi
+          done >> "$GITHUB_PATH"
+          # A wheel is for one version of Python, and the runner has every version that is still maintained.
+          if [ "$RUNNER_OS" = Windows ]; then
+            pythons=$(printf '%s\n' "$RUNNER_TOOL_CACHE"/Python/3.*/"${RUNNER_ARCH,,}"/python.exe | xargs -d '\n' -n 1 cygpath --windows | paste -s -d ';')
+          else
+            pythons=$(printf '%s\n' "$RUNNER_TOOL_CACHE"/Python/3.*/"$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')"/bin/python | paste -s -d ':' -)
+          fi
+          echo "SENDFORTH_PYTHONS=$pythons" >> "$GITHUB_ENV"
+      # The tests run later on machines without Rust.
+      - if: matrix.build == 'library'
+        run: |
+          mkdir tests
+          cargo test --locked --package packaging --test libraries --no-run --message-format=json > tests.json
+          cp "$(jq --raw-output 'select(.executable != null and .target.name == "libraries").executable' tests.json)" tests/
+      - if: matrix.build == 'library'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ runner.os }}-${{ runner.arch }}
+          path: tests
+          if-no-files-found: error
+      - run: cargo run --locked --package sendforth -- build --plan "$RUNNER_TEMP/plan/plan.json" --build ${{ matrix.build }} --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.build }}-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+      - if: matrix.build == 'library'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parts-${{ matrix.target }}
+          path: library
+          if-no-files-found: error
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.COMMIT }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: parts-*
+          merge-multiple: true
+          path: library
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/boltffi
+          key: boltffi-${{ env.BOLTFFI }}-ubuntu-24.04
+      - run: |
+          [ -d ~/boltffi/bin ] || cargo install --quiet boltffi_cli --git https://github.com/ExaDev/boltffi --rev "$BOLTFFI" --locked --root ~/boltffi
+          chmod +x "$RUNNER_TEMP/plan/sendforth"
+          printf '%s\n' ~/boltffi/bin "$RUNNER_TEMP/plan" "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          {
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "MAVEN_HOME=$(mvn --version | sed --quiet 's/^Maven home: //p')"
+            echo "SENDFORTH_PLAN=$RUNNER_TEMP/plan/plan.json"
+          } >> "$GITHUB_ENV"
+      # Writes what the tag will hold into the working tree, and the packages take their version from there.
+      - run: sendforth prepare --plan "$SENDFORTH_PLAN"
+      - run: |
+          mkdir packed && touch before
+          cargo run --package packaging -- packages
+          find dist -type f -newer before -exec mv {} packed/ ';'
+          mkdir tag && cp --recursive go.mod go.sum ./*.go Package.swift Sources FFI action.yml tag/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-packages
+          path: packed
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tag
+          path: tag
+          if-no-files-found: error
