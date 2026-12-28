@@ -1,21 +1,30 @@
-//! Writes the files that sendforth's own release carries and nobody edits, and checks them before the release is public. The hooks `prepared` and `before_public` run it.
+//! The command that sendforth's configuration and workflows run to make its packages.
 
-mod action;
+use anyhow::{Context as _, Result, bail};
+use packaging::making;
+use packaging::release::Release;
+use std::path::Path;
 
-use anyhow::{Context as _, Result, ensure};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+/// The value of a variable that sendforth sets for the commands it runs.
+fn given(name: &str) -> Result<String> {
+    std::env::var(name).with_context(|| format!("{name} is not set; sendforth sets it for the commands in its configuration"))
+}
+
+/// The plan that sendforth or the workflow names.
+fn plan() -> Result<sendforth_core::plan::Plan> {
+    sendforth::steps::read_plan(Path::new(&given("SENDFORTH_PLAN")?))
+}
 
 fn main() -> Result<()> {
-    let variable = |name: &str| std::env::var_os(name).with_context(|| format!("this runs as a hook of sendforth, which sets {name}"));
-    if std::env::args().nth(1).as_deref() == Some("check") {
-        let tag = variable("SENDFORTH_TAG")?.into_string().ok().context("the tag is not text")?;
-        let output = Command::new("git").args(["show", &format!("{tag}:action.yml")]).output()?;
-        ensure!(output.status.success(), "{tag} holds no action: {}", String::from_utf8_lossy(&output.stderr));
-        return action::check(&String::from_utf8(output.stdout)?, &std::fs::read_to_string(variable("SENDFORTH_CHECKSUMS")?)?);
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["library"] => making::library(&given("SENDFORTH_TARGET")?, &given("SENDFORTH_TAG")?, Path::new(&given("SENDFORTH_OUTPUT")?)),
+        ["packages"] => making::packages(&Release::read(&plan()?)?),
+        ["tag"] => {
+            let plan = plan()?;
+            making::tag(&plan, &Release::read(&plan)?)
+        }
+        ["check"] => making::check(&Release::read(&plan()?)?, &std::fs::read_to_string(given("SENDFORTH_CHECKSUMS")?)?),
+        _ => bail!("say what to make: `library`, `packages` or `tag`, or `check` what was tagged"),
     }
-    let plan = sendforth::steps::read_plan(&PathBuf::from(variable("SENDFORTH_PLAN")?))?;
-    let is_build = variable("SENDFORTH_STEP")? != "release";
-    std::fs::write("action.yml", action::file(&plan, Path::new("dist"), is_build)?)?;
-    Ok(())
 }

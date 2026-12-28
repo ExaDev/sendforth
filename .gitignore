@@ -1,5 +1,6 @@
 /target/
 /dist/
+/library/
 /plan.json
 !AGENTS.md
 !CLAUDE.md

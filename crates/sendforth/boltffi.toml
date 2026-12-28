@@ -1,22 +1,42 @@
 [package]
 name = "sendforth"
+description = "Release your repository: versions from commits, tags, GitHub releases, registries, Homebrew and Scoop"
+license = "MIT"
+repository = "https://github.com/ExaDev/sendforth"
 
 [cargo.command_args]
 build = ["--features", "bindings"]
 pack = ["--features", "bindings"]
 generate = ["--features", "bindings"]
 
+# sendforth runs git, which iOS does not allow, so the framework is for macOS alone.
 [targets.apple]
-enabled = false
-
-[targets.android]
-enabled = false
+include_macos = true
+ios_architectures = []
+simulator_architectures = []
 
 [targets.python]
 enabled = true
 
 [targets.java]
-package = "dev.exa.sendforth"
+package = "io.exadev.sendforth"
+min_version = 17
 
 [targets.java.jvm]
 enabled = true
+
+[targets.csharp]
+enabled = true
+namespace = "ExaDev.Sendforth"
+package_id = "ExaDev.Sendforth"
+
+[targets.csharp.nuget]
+authors = ["ExaDev"]
+project_url = "https://github.com/ExaDev/sendforth"
+
+[targets.android]
+enabled = false
+
+# A browser has no repository and cannot run git.
+[targets.wasm]
+enabled = false
