@@ -113,15 +113,27 @@ fn committable(git: &Git, plan: &Plan, written: &BTreeSet<String>) -> Result<BTr
     Ok(paths)
 }
 
+/// The last releases of the packages that stay as they are, where a release writes those too. Where versions are not committed to the branch, the manifests of these packages hold old ones, and a package that needs them would ask for those.
+fn standing(plan: &Plan) -> Vec<Release> {
+    match plan.config.commit.mode {
+        CommitMode::TagOnly | CommitMode::Detached => plan.standing(),
+        CommitMode::Commit | CommitMode::PullRequest => Vec::new(),
+    }
+}
+
+/// Fails when the versions of `plan` cannot be written into the files of the last commit.
+pub(crate) fn check_writable(git: &Git, plan: &Plan) -> Result<()> {
+    let standing = standing(plan);
+    let releases: Vec<&Release> = plan.releases.iter().chain(&standing).collect();
+    rewrite::rewrite(plan, &releases, &mut committed_files(git, plan, &working_files(git, plan)?)?)?;
+    Ok(())
+}
+
 /// Writes the versions of these units into the manifests of the working tree, runs the hook after them, and returns the files that now differ from the last commit or, in a dry run, would.
 fn write_units(session: &mut Session, units: &[Unit<'_>]) -> Result<BTreeSet<String>> {
     let (git, plan) = (session.git.clone(), session.plan.clone());
-    let mut releases: Vec<&Release> = units.iter().flat_map(|unit| unit.releases.iter().copied()).collect();
-    // Where versions are not committed to the branch, the manifests of the packages that stay as they are hold old ones too, and a package that needs them would ask for those.
-    let standing = plan.standing();
-    if matches!(plan.config.commit.mode, CommitMode::TagOnly | CommitMode::Detached) {
-        releases.extend(&standing);
-    }
+    let standing = standing(&plan);
+    let releases: Vec<&Release> = units.iter().flat_map(|unit| unit.releases.iter().copied()).chain(&standing).collect();
     let mut files = working_files(&git, &plan)?;
     // An earlier step may have written some of them already, so the last commit says which files the release changes.
     let mut committed = committed_files(&git, &plan, &files)?;

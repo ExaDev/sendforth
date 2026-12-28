@@ -84,6 +84,9 @@ impl Operation for Check {
                     .map(|release| &release.package)
                     .chain(plan.unchanged.iter().map(|unchanged| &unchanged.package))
                     .collect();
+                if let Err(error) = crate::releasing::check_writable(&context.git()?, &plan) {
+                    findings.problems.push(Problem { subject: "the new versions".to_owned(), message: format!("{error:#}") });
+                }
                 let obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
                 findings.problems.extend(obstacles.into_iter().map(|found| Problem { subject: found.file, message: found.problem }));
                 findings.problems.extend(plan.warnings.into_iter().map(|message| Problem { subject: "plan".to_owned(), message }));
