@@ -35,6 +35,7 @@ mod updating;
 use base64::Engine as _;
 use github::GitHub;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -142,18 +143,14 @@ impl Demo {
     fn command(&self, program: &str, directory: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(directory).env("GIT_CONFIG_GLOBAL", self.directory.path().join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
-        for name in [
-            "GITHUB_ACTIONS",
-            "GITHUB_SERVER_URL",
-            "GITHUB_REF_NAME",
-            "GITHUB_OUTPUT",
-            "GH_TOKEN",
-            "SENDFORTH_TAP_TOKEN",
-            "CI",
-            "SIGSTORE_ID_TOKEN",
-            // PowerShell 7 sets it, and the older one then loads modules that it cannot use.
-            "PSModulePath",
-        ] {
+        // The job that runs the tests has a branch, a server and an identity of its own, which are not those of the job under test.
+        let of_the_job =
+            |name: &OsStr| name.to_str().is_some_and(|name| ["GITHUB_", "GITLAB_", "CI_"].iter().any(|prefix| name.starts_with(prefix)));
+        for name in std::env::vars_os().map(|(name, _)| name).filter(|name| of_the_job(name)) {
+            command.env_remove(name);
+        }
+        // PowerShell 7 sets `PSModulePath`, and the older one then loads modules that it cannot use.
+        for name in ["CI", "GH_TOKEN", "SENDFORTH_TAP_TOKEN", "SIGSTORE_ID_TOKEN", "PSModulePath"] {
             command.env_remove(name);
         }
         command.env("GITHUB_API_URL", &self.github.url).env("GITHUB_TOKEN", "t0ken").envs(self.environment.iter().cloned());
