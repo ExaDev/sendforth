@@ -73,7 +73,8 @@ pub fn file(plan: &Plan, dist: &Path, is_build: bool) -> Result<String> {
         ),
         "if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi\n",
         "echo \"$digest  $archive\" | $sum --check -\n",
-        "case \"$archive\" in *.zip) unzip -q -o \"$archive\" ;; *) tar -xf \"$archive\" ;; esac\n",
+        // The runners' bash has no `unzip`, and its own `tar` does not read a zip file. The one of Windows does.
+        "case \"$archive\" in *.zip) \"$SYSTEMROOT/System32/tar.exe\" -xf \"$archive\" ;; *) tar -xf \"$archive\" ;; esac\n",
         "echo \"$RUNNER_TEMP/$directory\" >> \"$GITHUB_PATH\"\n",
     ]
     .concat();
@@ -114,10 +115,12 @@ mod tests {
     use super::*;
     use sendforth_core::history::Node;
     use sendforth_core::plan::{Repository, plan};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    #[test]
-    fn the_action_installs_the_archive_that_the_release_has_for_its_runner() {
+    const ARCHIVES: [&str; 3] = ["x86_64-unknown-linux-musl.tar.gz", "aarch64-apple-darwin.tar.gz", "x86_64-pc-windows-msvc.zip"];
+
+    /// The plan that releases `demo` 1.0.0 for one target of each system.
+    fn demo() -> Plan {
         let commit = sendforth_core::commit::Commit {
             id: "a".repeat(40),
             parents: Vec::new(),
@@ -142,11 +145,16 @@ mod tests {
             "user_facing": {"enabled": false},
             "build": {"demo": {"targets": ["x86_64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]}},
         });
-        let plan = plan(&repository, &serde_json::from_value(configuration).unwrap()).unwrap();
+        plan(&repository, &serde_json::from_value(configuration).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_action_installs_the_archive_that_the_release_has_for_its_runner() {
+        let plan = demo();
         let dist = tempfile::tempdir().unwrap();
         assert!(file(&plan, dist.path(), true).is_ok());
         let mut listed = String::new();
-        for target in ["x86_64-unknown-linux-musl.tar.gz", "aarch64-apple-darwin.tar.gz", "x86_64-pc-windows-msvc.zip"] {
+        for target in ARCHIVES {
             assert!(file(&plan, dist.path(), false).is_err(), "{target} is missing");
             std::fs::write(dist.path().join(format!("demo-v1.0.0-{target}")), "x").unwrap();
             listed.push_str(&format!("{}  demo-v1.0.0-{target}\n", digest::of(&b"x"[..]).unwrap()));
@@ -164,10 +172,43 @@ mod tests {
         assert!(script.contains(&arm), "{script}");
         assert!(script.contains("macOS-ARM64)") && script.contains("Windows-X64) archive=demo-v1.0.0-x86_64-pc-windows-msvc.zip"));
         assert!(script.contains("https://github.com/o/demo/releases/download/v1.0.0/$archive"));
+    }
+
+    /// Runs the action's script as a runner of this system does, with a `curl` that takes the archive from `dist`.
+    #[test]
+    fn the_action_unpacks_the_archive_and_puts_it_on_the_path() {
+        let (system, processor, target) = if cfg!(windows) {
+            ("Windows", "X64", "x86_64-pc-windows-msvc.zip")
+        } else if cfg!(target_os = "macos") {
+            ("macOS", "ARM64", "aarch64-apple-darwin.tar.gz")
+        } else {
+            ("Linux", "X64", "x86_64-unknown-linux-musl.tar.gz")
+        };
+        let (dist, temporary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for name in ARCHIVES {
+            std::fs::write(dist.path().join(format!("demo-v1.0.0-{name}")), "x").unwrap();
+        }
+        let archive = format!("demo-v1.0.0-{target}");
+        let directory = archive.trim_end_matches(".zip").trim_end_matches(".tar.gz");
+        std::fs::create_dir(dist.path().join(directory)).unwrap();
+        std::fs::write(dist.path().join(directory).join("demo"), "program").unwrap();
+        // `-a` takes the format from the file's name.
+        let tar = if cfg!(windows) { r"C:\Windows\System32\tar.exe" } else { "tar" };
+        assert!(Command::new(tar).args(["-a", "-cf", &archive, directory]).current_dir(dist.path()).status().unwrap().success());
+
+        let action: serde_json::Value = serde_saphyr::from_str(&file(&demo(), dist.path(), false).unwrap()).unwrap();
+        let script = format!("curl() {{ cp \"$DIST/$archive\" .; }}\n{}", action["runs"]["steps"][0]["run"].as_str().unwrap());
         // The first `bash` that Windows finds is the one of its Linux subsystem; workflows run the one of Git.
         let bash = if cfg!(windows) { r"C:\Program Files\Git\bin\bash.exe" } else { "bash" };
-        let mut bash = Command::new(bash).arg("-n").stdin(Stdio::piped()).spawn().unwrap();
-        std::io::Write::write_all(&mut bash.stdin.take().unwrap(), script.as_bytes()).unwrap();
-        assert!(bash.wait().unwrap().success());
+        let on_path = temporary.path().join("path");
+        let output = Command::new(bash)
+            .args(["--noprofile", "--norc", "-c", &script])
+            .envs([("RUNNER_OS", system), ("RUNNER_ARCH", processor)])
+            .envs([("DIST", dist.path()), ("RUNNER_TEMP", temporary.path()), ("GITHUB_PATH", on_path.as_path())])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let added = std::fs::read_to_string(on_path).unwrap();
+        assert_eq!(std::fs::read_to_string(Path::new(added.trim_end()).join("demo")).unwrap(), "program");
     }
 }
