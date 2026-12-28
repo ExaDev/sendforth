@@ -65,7 +65,7 @@ pub fn rewrite(plan: &Plan, releases: &[&Release], files: &mut Files) -> Result<
     let ignored = filter::globs(plan.config.ignore.iter().map(String::as_str).chain(["**/node_modules/**", "target/**", "vendor/**"]))?;
     // What lies here is no package, so a file that does not parse is a test's business.
     let elsewhere = filter::globs(manifest::NOT_PACKAGES.iter().copied())?;
-    let crates = crates(plan, releases, files, &|path| ignored.is_match(path) || elsewhere.is_match(path));
+    let crates = crates(plan, releases, files, &|path| ignored.is_match(path));
     let mut changed = BTreeSet::new();
     let paths: Vec<String> =
         files.iter().filter(|(path, text)| text.is_some() && !ignored.is_match(path)).map(|(path, _)| path.clone()).collect();
@@ -99,7 +99,7 @@ pub fn rewrite(plan: &Plan, releases: &[&Release], files: &mut Files) -> Result<
     Ok(changed)
 }
 
-/// The new version of each crate whose version a release writes, by the crate's name. Private crates that share a version file with a released one are among them.
+/// The new version of each crate whose version a release writes, by the crate's name. Private crates that share a version file with a released one are among them, in whatever directory they are, because Cargo refuses a lockfile that has an old version of one.
 fn crates(plan: &Plan, releases: &[&Release], files: &Files, skipped: &dyn Fn(&str) -> bool) -> Vec<(String, Version)> {
     let reader = manifest::Reader { files, repository: &plan.repository };
     let manifests = files.iter().filter(|(path, _)| path.rsplit('/').next() == Some("Cargo.toml") && !skipped(path));
