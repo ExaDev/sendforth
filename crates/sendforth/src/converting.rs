@@ -200,7 +200,12 @@ pub fn one_version(settings: &mut Value, repository: &str, files: &Files, tags: 
     };
     let whole =
         tags.iter().find_map(|tag| if format.parse(repository, tag).is_some() { Some(true) } else { is_version(tag).then_some(false) });
-    if manifests.len() < 2 || whole == Some(false) || format.as_str().contains("{name}") {
+    if whole == Some(false) || format.as_str().contains("{name}") {
+        return Ok(());
+    }
+    // The default here depends on the kind of package.
+    set(settings, &["tag"], format.as_str().into());
+    if manifests.len() < 2 {
         return Ok(());
     }
     let npm = manifests.iter().find(|manifest| manifest.ecosystem == Ecosystem::Npm && manifest.directory.is_empty());
@@ -237,6 +242,14 @@ fn analyzer(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
             }
             _ => notes.push(format!("the release rule {rule} is not converted")),
         }
+    }
+    let levels = settings["versioning"].get("types").and_then(Value::as_object).into_iter().flatten();
+    let lowered: Vec<&str> = levels.filter(|(_, level)| *level != "major").map(|(kind, _)| kind.as_str()).collect();
+    if !lowered.is_empty() && settings["versioning"].get("breaking").is_none() {
+        notes.push(format!(
+            "semantic-release takes a release rule for a type before the mark of a breaking change, so a breaking change of the type {} was no major release; it is one now",
+            lowered.join(", ")
+        ));
     }
     // Of the rules that match a commit, semantic-release takes the highest and sendforth the first.
     rules.sort_by_key(|(rank, _)| *rank);
@@ -349,6 +362,17 @@ fn exec(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_that_hid_breaking_changes_is_pointed_out() {
+        let noted = |rules: Value| {
+            let mut notes = Vec::new();
+            convert(&json!({ "plugins": [["@semantic-release/commit-analyzer", { "releaseRules": rules }]] }), &mut notes);
+            notes.iter().any(|note| note.contains("breaking change of the type refactor"))
+        };
+        assert!(noted(json!([{ "type": "refactor", "release": "patch" }])));
+        assert!(!noted(json!([{ "breaking": true, "release": "major" }, { "type": "refactor", "release": "patch" }])));
+    }
 
     #[test]
     fn a_semantic_release_configuration_keeps_its_meaning() {
