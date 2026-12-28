@@ -1,0 +1,31 @@
+name: Update
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo build --locked --package sendforth --bin sendforth && echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      # The workflow's own token may not change a workflow, and the checks of a pull request that it opens wait for a person.
+      - run: sendforth update
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SENDFORTH_UPDATE_TOKEN: ${{ secrets.SENDFORTH_UPDATE_TOKEN || github.token }}

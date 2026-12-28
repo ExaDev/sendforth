@@ -15,10 +15,12 @@ mod affected;
 mod build;
 mod publish;
 mod steps;
+mod update;
 pub use affected::*;
 pub use build::*;
 pub use publish::*;
 pub use steps::*;
+pub use update::*;
 
 /// The file extensions of formats that hold data, in the order the search tries them.
 pub const DATA_EXTENSIONS: &[&str] = &["json", "jsonc", "yaml", "yml", "toml"];
@@ -98,6 +100,8 @@ pub struct Config {
     pub taps: Taps,
     /// Which packages a pull request affects.
     pub affected: AffectedSettings,
+    /// The updates of what the repository depends on.
+    pub update: Updates,
 }
 
 /// A configuration to build on.

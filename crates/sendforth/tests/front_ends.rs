@@ -40,11 +40,13 @@ fn the_command_line_and_the_mcp_server_have_every_operation_with_all_it_takes() 
             "{}",
             operation.name
         );
-        assert!(
-            operation.effect != Effect::Remote || names(&schema, "required").contains("plan"),
-            "{} releases without a plan",
-            operation.name
-        );
+        // Everything else that changes a remote is refused until a dry run has shown it.
+        if operation.effect == Effect::Remote && !names(&schema, "required").contains("plan") {
+            let directory = repository();
+            let server = Server::new(Context { directory: Some(directory.path().to_owned()), ..Context::default() });
+            let refused = server.call(operation.name, Map::new()).unwrap_err().to_string();
+            assert!(refused.contains("call it with `dry_run` first"), "{} changes a remote unseen: {refused}", operation.name);
+        }
     }
 }
 
@@ -84,6 +86,33 @@ fn an_agent_can_release_only_what_it_was_shown() {
     let changed = std::fs::read_to_string(&plan).unwrap().replace("v0.1.0", "v9.0.0");
     std::fs::write(&plan, changed).unwrap();
     assert!(call("release", json!({ "plan": plan })).unwrap_err().to_string().contains("is not a plan"));
+}
+
+#[test]
+fn an_agent_can_update_only_with_the_configuration_it_was_shown() {
+    let directory = repository();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--quiet", "--bare"]);
+    let address = remote.path().display().to_string().replace('\\', "/");
+    let address = format!("file://{}{address}", if address.starts_with('/') { "" } else { "/" });
+    git(directory.path(), &["remote", "add", "origin", "https://github.com/o/demo"]);
+    git(directory.path(), &["config", &format!("url.{address}.insteadOf"), "https://github.com/o/demo"]);
+    git(directory.path(), &["push", "--quiet", "origin", "main"]);
+    let configuration = |name: &str, more: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("[update]\ndelivery = 'commit'\n{more}[update.cargo]\n")).unwrap();
+        path.display().to_string()
+    };
+    let (shown, other) = (configuration("shown.toml", ""), configuration("other.toml", "commit_type = 'fix'\n"));
+    let server = Server::new(Context { directory: Some(directory.path().to_owned()), ..Context::default() });
+    let call = |input: Value| server.call("update", serde_json::from_value::<Map<String, Value>>(input).unwrap());
+    call(json!({"config": shown, "dry_run": true})).unwrap();
+    call(json!({"config": shown})).unwrap();
+    let refused = |input: Value| call(input).unwrap_err().to_string();
+    assert!(refused(json!({"config": other})).contains("call it with `dry_run` first"));
+    // The same file with other content is another configuration.
+    configuration("shown.toml", "commit_type = 'fix'\n");
+    assert!(refused(json!({"config": shown})).contains("call it with `dry_run` first"));
 }
 
 #[test]

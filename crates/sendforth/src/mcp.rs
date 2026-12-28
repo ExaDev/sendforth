@@ -18,8 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[derive(Clone, Debug, Default)]
 pub struct Server {
     context: Context,
-    /// The digest of every plan that the caller has been shown.
+    /// The digest of every plan that the caller has been shown, and of every call that it has seen a dry run of.
     shown: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// The digest of a call to an operation that takes no plan, with the repository, the commit that is checked out and the configuration, all of which decide what it does.
+fn call_fingerprint(name: &str, input: &Map<String, Value>, context: &Context) -> Result<String> {
+    let (git, loaded) = context.open()?;
+    fingerprint(&serde_json::json!([name, input, git.directory(), git.commit_of("HEAD"), loaded.config]))
 }
 
 /// A plan's digest, which does not depend on how its file is laid out.
@@ -40,7 +46,11 @@ pub fn tool(operation: &Definition) -> Tool {
         .open_world(operation.effect == Effect::Remote);
     let mut about = operation.about.to_owned();
     if operation.effect == Effect::Remote {
-        about.push_str(". Takes the file of a plan that the `plan` tool returned in this session, and refuses any other");
+        about.push_str(if operation.takes_plan() {
+            ". Takes the file of a plan that the `plan` tool returned in this session, and refuses any other"
+        } else {
+            ". Refuses to do what a call with `dry_run` has not shown in this session"
+        });
     }
     Tool::new(operation.name, about, Arc::new(call_schema(operation)))
         .with_raw_output_schema(Arc::new(output))
@@ -62,7 +72,12 @@ impl Server {
     pub fn call(&self, name: &str, mut input: Map<String, Value>) -> Result<Outcome> {
         let operation = find(name).with_context(|| format!("there is no tool `{name}`"))?;
         let context = self.context.clone().take(&mut input)?;
-        if operation.effect == Effect::Remote && !context.dry_run {
+        let unplanned = operation.effect == Effect::Remote && !operation.takes_plan();
+        let preview = unplanned.then(|| call_fingerprint(name, &input, &context)).transpose()?;
+        if let Some(preview) = preview.as_ref().filter(|_| !context.dry_run) {
+            let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner).contains(preview);
+            ensure!(shown, "this session has not shown what `{name}` would do here; call it with `dry_run` first, and look at the result");
+        } else if operation.effect == Effect::Remote && !context.dry_run {
             let path = input.get("plan").and_then(Value::as_str).context("`plan` is missing")?;
             let text = std::fs::read_to_string(Path::new(path)).with_context(|| format!("{path} cannot be read"))?;
             let plan = fingerprint(&serde_json::from_str(&text).with_context(|| format!("{path} is not a plan"))?)?;
@@ -73,6 +88,9 @@ impl Server {
             );
         }
         let outcome = (operation.run)(Value::Object(input), &context)?;
+        if let Some(preview) = preview.filter(|_| context.dry_run) {
+            self.shown.lock().unwrap_or_else(PoisonError::into_inner).insert(preview);
+        }
         if operation.name == "plan" {
             self.shown.lock().unwrap_or_else(PoisonError::into_inner).insert(fingerprint(&outcome.value)?);
         }

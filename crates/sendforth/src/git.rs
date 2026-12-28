@@ -78,7 +78,10 @@ impl Git {
     #[must_use]
     pub(crate) fn with_token(mut self, host: &str, token: &str) -> Self {
         let credential = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-        self.settings.push((format!("http.{host}/.extraheader"), format!("authorization: basic {credential}")));
+        let name = format!("http.{host}/.extraheader");
+        // Git sends every header it is configured with. An empty one first forgets the credential that a workflow's checkout left there.
+        self.settings.push((name.clone(), String::new()));
+        self.settings.push((name, format!("authorization: basic {credential}")));
         self
     }
 
@@ -499,6 +502,27 @@ impl Git {
     pub fn push(&self, remote: &str, updates: &[String]) -> Result<()> {
         let arguments = ["push", "--atomic", "--porcelain", remote].into_iter().map(str::to_owned).chain(updates.iter().cloned());
         self.run(arguments, &[]).map(|_| ())
+    }
+
+    /// Moves a branch of a remote to `commit`, or removes it, unless it is no longer at `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the branch is elsewhere, or the remote refuses.
+    pub fn replace(&self, remote: &str, branch: &str, commit: Option<&str>, expected: Option<&str>) -> Result<()> {
+        // An empty value stands for a branch that does not exist yet.
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{}", expected.unwrap_or_default());
+        let update = format!("{}:refs/heads/{branch}", commit.unwrap_or_default());
+        self.run(["push", "--quiet", &lease, remote, &update], &[]).map(|_| ())
+    }
+
+    /// What a commit does to each file: the content before and after, by id. Two commits on different parents with the same answer change the same files in the same way.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the commit does not exist.
+    pub fn change_of(&self, commit: &str) -> Result<String> {
+        self.text(["diff-tree", "-r", "--no-commit-id", "--no-renames", "--raw", "--no-abbrev", commit])
     }
 
     /// The text of these blobs, by id. A partial clone fetches the missing ones in one request.

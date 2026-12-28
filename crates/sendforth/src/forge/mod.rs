@@ -70,6 +70,19 @@ pub struct Proposal {
     pub labels: Vec<String>,
 }
 
+/// A pull request that is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposed {
+    /// Its number.
+    pub number: u64,
+    /// The branch it merges.
+    pub branch: String,
+    /// Its page.
+    pub url: String,
+    /// The text.
+    pub body: String,
+}
+
 /// One job that a CI service runs for a commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CiJob {
@@ -105,7 +118,16 @@ pub enum CiState {
 ///
 /// Fails when the address is not one of a repository on a forge that sendforth knows.
 pub fn open(url: &str) -> Result<Box<dyn Forge>> {
-    Ok(Box::new(github::GitHub::open(url)?))
+    open_as(url, None)
+}
+
+/// The forge that hosts the repository at `url`, with this credential in place of the one in the environment.
+///
+/// # Errors
+///
+/// Fails when the address is not one of a repository on a forge that sendforth knows.
+pub fn open_as(url: &str, token: Option<String>) -> Result<Box<dyn Forge>> {
+    Ok(Box::new(github::GitHub::open(url, token)?))
 }
 
 /// A service that hosts the repository.
@@ -180,6 +202,27 @@ pub trait Forge {
     ///
     /// Fails when the forge refuses.
     fn propose(&self, proposal: &Proposal) -> Result<String>;
+
+    /// The open pull requests from branches of this repository whose names start with `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn proposals(&self, prefix: &str) -> Result<Vec<Proposed>>;
+
+    /// The texts of the pull requests from this branch that were closed without being merged.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn declined(&self, branch: &str) -> Result<Vec<String>>;
+
+    /// Closes a pull request, and says why.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn withdraw(&self, pull: u64, text: &str) -> Result<()>;
 
     /// Comments on an issue or pull request, unless a comment with the same text is there.
     ///

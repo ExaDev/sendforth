@@ -462,7 +462,7 @@ pub fn retarget(range: &str, version: &Version) -> Option<String> {
 }
 
 /// Does what [`retarget`] does for a Python requirement such as `demo[http]>=1.2; python_version > "3"`.
-fn retarget_requirement(requirement: &str, version: &Version) -> Option<String> {
+pub(crate) fn retarget_requirement(requirement: &str, version: &Version) -> Option<String> {
     let (specification, marker) = requirement.split_once(';').map_or((requirement, None), |(before, after)| (before, Some(after)));
     let Some(start) = specification.find(['=', '>', '<', '~', '!']) else { return Some(requirement.to_owned()) };
     let (name, clauses) = specification.split_at(start);

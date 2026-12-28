@@ -26,8 +26,10 @@ clap_complete = "4.6"
 clap_mangen = "0.3"
 flate2 = "1.1"
 httpdate = "1"
+jiff = "1.1"
 jsonc-parser.workspace = true
 ratatui = "0.30"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
@@ -50,6 +52,7 @@ toml.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+jiff = "1.1"
 jsonschema = { version = "0.67", default-features = false }
 sha2 = "0.11"
 tiny_http = "0.12"

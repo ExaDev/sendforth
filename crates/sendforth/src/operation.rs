@@ -116,6 +116,14 @@ pub struct Definition {
     pub run: fn(Value, &Context) -> Result<Outcome>,
 }
 
+impl Definition {
+    /// Whether the operation carries out a plan that another one made.
+    #[must_use]
+    pub fn takes_plan(&self) -> bool {
+        (self.input_schema)().get("properties").and_then(|properties| properties.get("plan")).is_some()
+    }
+}
+
 /// The JSON Schema of a type, complete in itself.
 fn schema_of<T: JsonSchema>() -> Schema {
     SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<T>()
@@ -153,6 +161,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::assets::Finalise>(),
     define::<crate::registry::Publish>(),
     define::<crate::tapping::Tap>(),
+    define::<crate::updating::MakeUpdates>(),
     define::<crate::following::Status>(),
     define::<crate::converting::Init>(),
     define::<crate::skill::WriteSkill>(),

@@ -26,7 +26,7 @@ fn publisher(files: &[(&str, &str)], tags: &[&str]) -> (Demo, Registries) {
 }
 
 /// Makes Cargo find crates.io in the registry that stands in for it. Cargo cannot pack a crate together with another that it needs while a mirror is set.
-fn mirror(demo: &Demo, registries: &Registries) {
+pub fn mirror(demo: &Demo, registries: &Registries) {
     // Without multiplexing Cargo does not ask to go on in HTTP/2, which this server cannot do.
     let settings = format!(
         "[http]\nmultiplexing = false\n[source.crates-io]\nreplace-with = 'here'\n[source.here]\nregistry = 'sparse+{}/index/'\n",

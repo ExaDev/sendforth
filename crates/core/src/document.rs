@@ -92,6 +92,14 @@ impl Document {
         Some(["\"\"\"", "'''", "\"", "'"].into_iter().find_map(inside).unwrap_or(raw))
     }
 
+    /// Where the text that [`Document::scalar`] gives stands in the file.
+    #[must_use]
+    pub fn place(&self, node: &Node) -> Option<Range<usize>> {
+        let (span, text) = (node.span.clone()?, self.scalar(node)?);
+        let quotes = (span.len() - text.len()) / 2;
+        Some(span.start + quotes..span.end - quotes)
+    }
+
     /// Writes `value` in place of a scalar, in the quotes it had. `value` must need no escapes, which holds for versions and version ranges.
     pub fn replace(&mut self, node: &Node, value: &str) {
         let Some(span) = node.span.clone() else { return };
@@ -112,8 +120,10 @@ impl Document {
         let places = object.get(after).and_then(|node| node.span.clone()).zip(object.span.clone());
         let Some((neighbour, object)) = places.filter(|_| self.json) else { return };
         let start = object.start + 1;
-        let inside = self.text.get(start..neighbour.end).unwrap_or_default();
-        let space: String = inside.chars().take_while(|character| character.is_whitespace()).collect();
+        let inside = self.text.get(start..neighbour.start).unwrap_or_default();
+        // The space before the neighbour's own key.
+        let before = inside.rfind(&format!("\"{after}\"")).and_then(|key| inside.get(..key)).unwrap_or_default();
+        let space = before.get(before.trim_end().len()..).unwrap_or_default().to_owned();
         self.edits.push((neighbour.end..neighbour.end, format!(",{space}\"{key}\": \"{value}\"")));
     }
 
@@ -405,6 +415,11 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_added_beside_another() {
+        let mut document = Document::read("a.json", "{\"a\": 1, \"ref\": \"x\"}").unwrap();
+        let root = document.root().clone();
+        document.set(&root, "sha", "ref", "y");
+        assert_eq!(document.finish(), "{\"a\": 1, \"ref\": \"x\", \"sha\": \"y\"}");
+
         let mut document = Document::read("a.json", "{\n    \"name\": \"x\",\n    \"b\": 1\n}").unwrap();
         let root = document.root().clone();
         document.set(&root, "version", "name", "1.0.0");

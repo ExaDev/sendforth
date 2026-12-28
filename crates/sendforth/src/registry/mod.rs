@@ -6,7 +6,9 @@ mod identity;
 mod npm;
 mod python;
 
+pub(crate) use cargo::index_path;
 pub(crate) use npm::missing_files;
+pub(crate) use python::split as wheel_or_source;
 
 use crate::configuration::{self, Source};
 use crate::git::Git;

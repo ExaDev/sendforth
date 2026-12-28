@@ -104,7 +104,7 @@ impl Index {
 }
 
 /// The name and the version that a distribution's file name starts with, and its Python tag if it is a wheel.
-fn split(file: &str) -> Option<(String, &str, Option<&str>)> {
+pub(crate) fn split(file: &str) -> Option<(String, &str, Option<&str>)> {
     if let Some(stem) = file.strip_suffix(".whl") {
         // name-version[-build]-python-abi-platform
         let parts: Vec<&str> = stem.split('-').collect();

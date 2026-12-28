@@ -160,7 +160,7 @@ fn in_range(git: &Git, range: &str) -> Result<Vec<(String, String)>> {
 }
 
 /// What is wrong with a message, or `None`.
-fn problem(parser: &Parser, config: &Config, message: &str) -> Result<Option<String>> {
+pub(crate) fn problem(parser: &Parser, config: &Config, message: &str) -> Result<Option<String>> {
     let header = message.trim_start().lines().next().unwrap_or_default();
     if header.starts_with("Merge ") {
         return Ok(None);
