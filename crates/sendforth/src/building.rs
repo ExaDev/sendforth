@@ -159,7 +159,7 @@ pub(crate) fn tool(command: &mut Command) -> Result<Vec<u8>> {
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
-        .with_context(|| format!("`{name}` cannot start; is it installed?"))?;
+        .with_context(|| format!("`{name}` cannot start; install it, or put it on the path"))?;
     ensure!(output.status.success(), "`{name}` failed ({})", output.status);
     Ok(output.stdout)
 }
