@@ -26,6 +26,19 @@ fn each_package_has_its_own_tag_and_paths() {
 }
 
 #[test]
+fn a_package_without_a_manifest_has_every_file_below_it_that_is_in_no_other_package() {
+    let config = "tag = '{name}-v{version}'\n[packages.all]\npath = '.'\n[packages.solo]";
+    let files = [
+        ("packages/lib/package.json", r#"{"name":"lib","version":"2.0.0"}"#),
+        ("packages/solo/package.json", r#"{"name":"solo","version":"3.0.0"}"#),
+    ];
+    let repository = Fixture::new(&files).tag(&["all-v1.0.0", "solo-v3.0.0"]);
+    assert_eq!(repository.clone().touch("feat: a", "packages/lib/a.js").tags(config), ["all-v1.1.0"]);
+    assert_eq!(repository.clone().touch("feat: a", "tools/a.js").tags(config), ["all-v1.1.0"]);
+    assert_eq!(repository.touch("feat: a", "packages/solo/a.js").tags(config), ["solo-v3.1.0"]);
+}
+
+#[test]
 fn dependents_are_patch_released_after_what_they_depend_on() {
     let plan = npm().touch("feat!: a", "packages/lib/a.js").plan("");
     let tags: Vec<&str> = plan.releases.iter().map(|release| release.tag.as_str()).collect();

@@ -445,6 +445,15 @@ impl Selection {
         }
     }
 
+    /// The released package in `directory`, or else in the closest directory above it.
+    fn closest(&self, directory: &str) -> Option<usize> {
+        let above = self.released.keys().filter_map(|index| Some((*index, self.manifests.get(*index)?.directory.as_str())));
+        let above = above.filter(|(_, other)| {
+            other.is_empty() || directory.strip_prefix(other).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        above.max_by_key(|(_, other)| other.len()).map(|(index, _)| index)
+    }
+
     /// Which files belong to `package`. When the repository releases as `one_unit`, files at the root that no released package holds belong to every package: a script or a schema there can change what ships, and a missed release costs more than an extra patch.
     fn sources(&self, config: &Config, package: &Package, one_unit: bool) -> Result<Sources, GlobError> {
         let Some(position) = self.position(&package.id) else { return Sources::nothing() };
@@ -456,8 +465,13 @@ impl Selection {
         let root_released =
             self.released.keys().filter_map(|index| self.manifests.get(*index)).any(|manifest| manifest.directory.is_empty());
         let root = (self.whole || (one_unit && !root_released)).then(String::new);
+        // Without a manifest a package cannot say what it depends on, so all that is below it and in no other package is its own.
+        let below = self.manifests.iter().filter(|manifest| {
+            package.ecosystem == Ecosystem::Generic && !self.whole && self.closest(&manifest.directory) == Some(position)
+        });
+        let directories = inside.iter().copied().filter(|_| !self.whole).chain(below).map(|manifest| manifest.directory.clone());
         Ok(Sources {
-            directories: inside.iter().filter(|_| !self.whole).map(|manifest| manifest.directory.clone()).chain(root).collect(),
+            directories: directories.chain(root).collect(),
             globs: filter::globs(settings.sources.iter().map(String::as_str))?,
             inherited: inside.iter().flat_map(|manifest| manifest.inherited.iter().cloned()).collect(),
             releases: Filter::new(releases, package.ecosystem)?,
