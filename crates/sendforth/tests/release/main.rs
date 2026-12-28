@@ -569,6 +569,26 @@ fn a_failure_runs_its_hooks_and_is_reported_once_per_cause() {
 }
 
 #[test]
+fn a_release_has_the_title_files_and_hook_that_its_settings_ask_for() {
+    let version = if cfg!(windows) { "%SENDFORTH_VERSION%" } else { "$SENDFORTH_VERSION" };
+    for draft in [true, false] {
+        let demo = Demo::released(&format!(
+            "[release]\ndraft = {draft}\ntitle = 'Demo {{version}}'\nassets = ['docs/*.txt']\n[hooks]\nreleased = ['git config demo.released {version}']\n"
+        ));
+        demo.commit("docs: explain", &[("docs/guide.txt", "one"), ("docs/plan.md", "")]);
+        demo.git(&["push", "--quiet", "origin", "main"]);
+        demo.plan();
+        demo.step("release");
+        let release = demo.github.release("v1.3.0");
+        assert_eq!((&release["draft"], &release["name"]), (&json!(draft), &json!("Demo 1.3.0")));
+        demo.step("finalise");
+        assert_eq!(demo.github.release("v1.3.0")["draft"], false);
+        assert_eq!(demo.github.assets("v1.3.0"), ["SHA256SUMS", "guide.txt"]);
+        assert_eq!(demo.git(&["config", "demo.released"]), "1.3.0");
+    }
+}
+
+#[test]
 fn an_actions_major_tag_moves_forward_and_never_back() {
     let demo = Demo::new();
     demo.commit(
