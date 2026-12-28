@@ -2,6 +2,7 @@
 
 use crate::git::Git;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use sendforth_core::config::{self, Config, DATA_EXTENSIONS, Preset, RepositoryPreset, SCRIPT_EXTENSIONS};
 use serde_json::{Map, Value};
@@ -236,8 +237,14 @@ fn normalise(path: &Path) -> Result<PathBuf> {
     Ok(normal)
 }
 
+/// The JSON Schema of a type, in the draft that editors know best.
+#[must_use]
+pub fn schema_of<T: JsonSchema>() -> Value {
+    SchemaSettings::draft07().into_generator().into_root_schema_for::<T>().to_value()
+}
+
 /// The JSON Schema of a configuration file.
 #[must_use]
 pub fn schema() -> Value {
-    SchemaSettings::draft07().into_generator().into_root_schema_for::<Config>().to_value()
+    schema_of::<Config>()
 }

@@ -14,6 +14,7 @@ mod galaxy;
 mod github;
 mod publishing;
 mod registries;
+mod templates;
 mod updating;
 
 use github::GitHub;

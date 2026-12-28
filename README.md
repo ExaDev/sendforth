@@ -104,6 +104,10 @@ A merge from `beta` into `main` makes the full release. A merge from `next` give
 - **A registry that limits uploads** is waited for up to `--wait` minutes. Then the step fails and names what is left, which the same step or the next release publishes.
 - **Ansible Galaxy** gets a collection from its `galaxy.yml`, built with `ansible-galaxy`, or imports a role that is a repository of its own.
 
+### Notes and changelog
+
+`notes.template` and `changelog.template` name files with [Jinja](https://docs.rs/minijinja/latest/minijinja/syntax/index.html) templates, which write the notes and the changelog's sections in place of the default. `sendforth schema template` shows what they can use.
+
 ### Updates
 
 `sendforth update` takes new versions of the actions, crates, npm packages, Python distributions, Go modules and Claude Code plugins that a repository depends on, and opens a pull request for each update or group of them. It does nothing until the configuration names a kind:

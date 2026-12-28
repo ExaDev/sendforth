@@ -11,14 +11,16 @@ use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
 use sendforth_core::channel;
+use sendforth_core::config::Config;
 use sendforth_core::notes;
 use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
+use sendforth_core::template::{self, Template, Templates};
 use sendforth_core::unit::Unit;
 use sendforth_core::version::Bump;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The plan of what `HEAD` would release, and what is known besides.
 pub(crate) struct Draft {
@@ -59,16 +61,39 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
         }
     }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
-    let mut plan = plan::plan(&repository, &loaded.config)?;
-    if is_proposal(&git, &plan)? {
-        plan.propose();
-    }
+    let mut plan = complete(&git, &repository, &loaded.config)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
     plan.config_file = loaded.file;
     notes.extend(promoting::outstanding(context, &mut plan)?);
     Ok(Draft { repository, plan, notes })
+}
+
+/// The plan of `repository`, which `git` has checked out, with the templates that the configuration names.
+pub(crate) fn complete(git: &Git, repository: &Repository, config: &Config) -> Result<Plan> {
+    let mut plan = plan::plan(repository, config)?;
+    plan.templates = templates(git.directory(), config)?;
+    plan.templates.check(&plan)?;
+    if is_proposal(git, &plan)? {
+        plan.propose();
+    }
+    Ok(plan)
+}
+
+/// The templates that the configuration names, from the working tree as the configuration itself is.
+fn templates(directory: &Path, config: &Config) -> Result<Templates> {
+    let read = |setting: &str, file: Option<&String>| {
+        let read = |file: &String| {
+            let text = std::fs::read_to_string(directory.join(file)).with_context(|| format!("{setting}: {file} cannot be read"))?;
+            Ok::<_, anyhow::Error>(Template { file: file.clone(), text })
+        };
+        file.map(read).transpose()
+    };
+    Ok(Templates {
+        notes: read("notes.template", config.notes.template.as_ref())?,
+        changelog: read("changelog.template", config.changelog.as_ref().and_then(|settings| settings.template.as_ref()))?,
+    })
 }
 
 /// Whether a step after the tags of `plan` failed. The tags must be all that this plan makes, or another version of the configuration or of sendforth made them.
@@ -332,11 +357,11 @@ impl Operation for Notes {
         let wanted = select(&plan, input.package.as_deref())?;
         let units = plan.units().into_iter().filter(|unit| wanted.iter().any(|release| release.tag == unit.tag));
         let write = |unit: Unit<'_>| {
-            let notes = notes::document(&plan, &unit);
             let packages = unit.releases.iter().map(|release| release.package.id.clone()).collect();
-            PackageNotes { packages, tag: unit.tag.to_owned(), markdown: notes.to_string(), notes }
+            let markdown = template::notes(&plan, &unit)?;
+            Ok(PackageNotes { packages, tag: unit.tag.to_owned(), markdown, notes: notes::document(&plan, &unit) })
         };
-        Ok(ReleaseNotes { releases: units.map(write).collect() })
+        Ok(ReleaseNotes { releases: units.map(write).collect::<Result<_>>()? })
     }
 }
 

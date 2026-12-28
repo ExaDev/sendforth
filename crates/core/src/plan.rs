@@ -7,6 +7,7 @@ use crate::config::{CommitMode, Config, FirstRelease, Group, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::packages::{Package, Packages, PackagesError};
 use crate::tag::TagFormat;
+use crate::template::Templates;
 use crate::version::{self, Bump};
 use schemars::JsonSchema;
 use semver::Version;
@@ -94,6 +95,9 @@ pub struct Plan {
     pub jobs: Vec<Job>,
     /// What a person should know before going ahead.
     pub warnings: Vec<String>,
+    /// The templates of the notes and the changelog.
+    #[serde(default, skip_serializing_if = "Templates::is_empty")]
+    pub templates: Templates,
     /// The file the configuration was found in, from the repository's root. Absent when there is none.
     pub config_file: Option<String>,
     /// The configuration the plan was made with. Later steps read this one, never the file.
@@ -434,6 +438,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         unchanged: Vec::new(),
         jobs: Vec::new(),
         warnings,
+        templates: Templates::default(),
         config_file: None,
         config: config.clone(),
     };

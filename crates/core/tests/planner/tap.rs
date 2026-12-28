@@ -145,16 +145,16 @@ fn a_changelog_gains_one_section_for_each_version() {
     let plan = planned();
     let unit = &plan.units()[0];
     let settings = Changelog::default();
-    let first = changelog::add(&settings, &plan, unit, None);
+    let first = changelog::add(&settings, &plan, unit, None).unwrap();
     assert!(
         first.starts_with(
             "# Changelog\n\n## [1.1.0](https://example.com/demo/compare/v1.0.0...v1.1.0) (1970-01-01)\n\n### Features\n\n- x ("
         ),
         "{first}"
     );
-    assert_eq!(changelog::add(&settings, &plan, unit, Some(&first)), first);
+    assert_eq!(changelog::add(&settings, &plan, unit, Some(&first)).unwrap(), first);
     let older = "# Changelog\n\nWords.\n\n## 1.0.0\n\n- old\n";
-    let added = changelog::add(&settings, &plan, unit, Some(older));
+    let added = changelog::add(&settings, &plan, unit, Some(older)).unwrap();
     assert!(added.starts_with("# Changelog\n\nWords.\n\n## [1.1.0]") && added.ends_with("\n\n## 1.0.0\n\n- old\n"), "{added}");
 }
 
@@ -175,7 +175,7 @@ fn a_changelog_keeps_its_line_endings() {
     let fixture = Fixture::new(&[("run.sh", "")]).tag(&["v1.0.0"]).touch("feat: a", "run.sh");
     let plan = fixture.plan("");
     let older = "# Changelog\r\n\r\nWhat changed.\r\n\r\n## 1.0.0\r\n\r\n- x\r\n";
-    let added = changelog::add(&Default::default(), &plan, &plan.units()[0], Some(older));
+    let added = changelog::add(&Default::default(), &plan, &plan.units()[0], Some(older)).unwrap();
     let (head, rest) = older.split_at(older.find("## ").unwrap());
     assert!(added.starts_with(head) && added.ends_with(rest) && added.contains("1.1.0"), "{added:?}");
     assert_eq!(added.matches('\n').count(), added.matches("\r\n").count(), "{added:?}");

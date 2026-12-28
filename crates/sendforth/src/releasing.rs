@@ -14,7 +14,7 @@ use sendforth_core::manifest::Files;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
 use sendforth_core::unit::Unit;
-use sendforth_core::{changelog, filter, manifest, notes, rewrite, tap};
+use sendforth_core::{changelog, filter, manifest, rewrite, tap, template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<Str
                 Err(error) => return Err(error).with_context(|| format!("{path} cannot be read")),
             },
         };
-        let text = changelog::add(settings, plan, unit, existing.as_deref());
+        let text = changelog::add(settings, plan, unit, existing.as_deref())?;
         written.insert(path, text);
     }
     Ok(written)
@@ -249,13 +249,7 @@ pub(crate) fn is_for_some(plan: &Plan, version: &Version) -> bool {
 pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Content> {
     let version = unit.version.to_string();
     let title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
-    Ok(Content {
-        tag: unit.tag.to_owned(),
-        title,
-        body: notes::document(plan, unit).to_string(),
-        prerelease: is_for_some(plan, unit.version),
-        latest,
-    })
+    Ok(Content { tag: unit.tag.to_owned(), title, body: template::notes(plan, unit)?, prerelease: is_for_some(plan, unit.version), latest })
 }
 
 /// Whether `release` only opens a pull request for this plan, which is so in the `pull-request` mode until the versions and the changelogs are on the branch.
@@ -438,7 +432,7 @@ fn propose(session: &mut Session, base: &str, commit: &str, tags: &BTreeSet<Stri
     })?;
     let mut body = String::from("Merging this releases:\n");
     for unit in plan.units() {
-        body.push_str(&format!("\n# {}\n\n{}", unit.tag, notes::document(&plan, &unit)));
+        body.push_str(&format!("\n# {}\n\n{}", unit.tag, template::notes(&plan, &unit)?));
     }
     let proposal = Proposal { head, base: base.to_owned(), title: message(&plan, tags)?, body, labels: settings.labels.clone() };
     let forge = session.forge()?;

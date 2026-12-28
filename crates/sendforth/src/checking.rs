@@ -5,13 +5,15 @@ use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::planning::Draft;
 use anyhow::{Context as _, Result, ensure};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use schemars::JsonSchema;
 use sendforth_core::commit::Parser;
 use sendforth_core::config::Config;
 use sendforth_core::filter;
 use sendforth_core::packages::Package;
+use sendforth_core::plan::Plan;
 use sendforth_core::publishable::obstacles;
+use sendforth_core::template::TemplateData;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt::{self, Display, Formatter};
@@ -214,24 +216,51 @@ impl Display for Resolved {
     }
 }
 
-/// Shows the schema.
+/// Shows a schema.
 #[derive(Debug)]
-pub struct ConfigurationSchema;
+pub struct ShowSchema;
+
+/// What a schema can describe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Described {
+    /// The configuration file.
+    #[default]
+    Configuration,
+    /// The plan file.
+    Plan,
+    /// What a template of the notes or the changelog can use.
+    Template,
+}
+
+/// What `schema` takes.
+#[derive(Clone, Debug, Default, Args, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchemaInput {
+    /// What to describe.
+    #[arg(value_enum, default_value_t)]
+    of: Described,
+}
 
 /// A JSON Schema.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct JsonSchemaDocument(Map<String, Value>);
 
-impl Operation for ConfigurationSchema {
+impl Operation for ShowSchema {
     const NAME: &'static str = "schema";
-    const ABOUT: &'static str = "Print the JSON Schema of the configuration file";
+    const ABOUT: &'static str = "Print the JSON Schema of the configuration, a plan or a template";
     const EFFECT: Effect = Effect::Read;
-    type Input = NoInput;
+    type Input = SchemaInput;
     type Output = JsonSchemaDocument;
 
-    fn run(_: NoInput, _: &Context) -> Result<JsonSchemaDocument> {
-        Ok(JsonSchemaDocument(configuration::schema().as_object().cloned().context("the schema is not an object")?))
+    fn run(input: SchemaInput, _: &Context) -> Result<JsonSchemaDocument> {
+        let schema = match input.of {
+            Described::Configuration => configuration::schema(),
+            Described::Plan => configuration::schema_of::<Plan>(),
+            Described::Template => configuration::schema_of::<TemplateData>(),
+        };
+        Ok(JsonSchemaDocument(schema.as_object().cloned().context("the schema is not an object")?))
     }
 }
 
