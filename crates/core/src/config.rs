@@ -79,6 +79,8 @@ pub struct Config {
     pub versioning: Versioning,
     /// How commit messages are read.
     pub commits: CommitSettings,
+    /// Whether files in `.changeset` say what to release.
+    pub change_files: ChangeFiles,
     /// Which changed files make a commit count towards a release.
     pub user_facing: UserFacing,
     /// What the release notes hold.
@@ -245,6 +247,12 @@ pub struct ReleaseRule {
 }
 
 impl Versioning {
+    /// Whether a setting or a default says what this type releases.
+    #[must_use]
+    pub fn names(&self, kind: &str) -> bool {
+        self.types.contains_key(kind) || self.types.contains_key("*") || matches!(kind, "feat" | "fix" | "perf" | "revert")
+    }
+
     /// What a commit with this type, scope and breaking mark releases.
     #[must_use]
     pub fn release(&self, kind: &str, scope: Option<&str>, breaking: bool) -> Level {
@@ -371,6 +379,23 @@ impl Default for CommitSettings {
             types: Vec::new(),
             scopes: Vec::new(),
         }
+    }
+}
+
+/// Files in `.changeset` that say what a change releases, in the form of changesets, knope or monochange. One counts for each package that it names, from the commit that adds it until the next release of the package.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChangeFiles {
+    /// Whether to read them.
+    pub enabled: bool,
+    /// Whether commits count besides them. The commit that adds a change file never counts for the packages that the file names, because the file says what it means to them.
+    pub with_commits: bool,
+}
+
+impl Default for ChangeFiles {
+    fn default() -> Self {
+        Self { enabled: true, with_commits: true }
     }
 }
 

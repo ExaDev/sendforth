@@ -171,6 +171,8 @@ sendforth finds the packages of a repository from their manifests: Cargo, npm, P
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
+A file in `.changeset` counts too, in the form of changesets, knope or monochange. `sendforth change "Read empty input" --bump minor` writes one. It speaks for the commit that adds it, whose own message then does not count.
+
 ### Branches
 
 Any branch can release until `branches` names the ones that may, in the order in which a change reaches people:

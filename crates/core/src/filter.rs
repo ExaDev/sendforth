@@ -1,5 +1,6 @@
 //! Which commits change something a consumer receives.
 
+use crate::change_file;
 use crate::commit::Change;
 use crate::config::{self, Ecosystem, UserFacing};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -141,7 +142,8 @@ impl Filter {
 /// Whether the verdict on `path` depends on its content, so that a [`Change`] to it must carry the text.
 #[must_use]
 pub fn is_judged_by_content(path: &str) -> bool {
-    manifest_kind(path).is_some() || path.ends_with("pnpm-workspace.yaml")
+    // A change file counts from the commit that adds it, which is the one without a text before it.
+    manifest_kind(path).is_some() || path.ends_with("pnpm-workspace.yaml") || change_file::is_change_file(path)
 }
 
 #[derive(Clone, Copy)]

@@ -57,6 +57,9 @@ pub struct Line {
     pub commit: Option<Link>,
     /// The issues and pull requests the commit mentions, other than those its text shows.
     pub references: Vec<Link>,
+    /// More about it, in Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 /// A link.
@@ -88,6 +91,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
     }
     let mut sections = Vec::new();
     let breaking = commits.iter().filter_map(|entry| Some((*entry, entry.message.breaking.clone()?)));
+    let breaking = breaking.map(|(entry, text)| (entry, text, entry.details.clone()));
     sections.extend(part(settings, settings.breaking_title.clone(), breaking.collect(), links));
     let mut left = commits;
     for section in layout {
@@ -97,7 +101,11 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         sections.extend(part(
             settings,
             section.title.clone(),
-            inside.into_iter().map(|entry| (entry, entry.message.description.clone())).collect(),
+            inside
+                .into_iter()
+                // The details of a breaking change are above, under what breaks.
+                .map(|entry| (entry, entry.message.description.clone(), entry.details.clone().filter(|_| entry.message.breaking.is_none())))
+                .collect(),
             links,
         ));
     }
@@ -111,7 +119,13 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         .into_iter()
         .filter_map(|package| plan.releases.iter().find(|other| other.package.id == *package))
         .filter(|other| other.tag != unit.tag)
-        .map(|other| Line { scope: None, text: format!("{} {}", other.package.name, other.version), commit: None, references: Vec::new() })
+        .map(|other| Line {
+            scope: None,
+            text: format!("{} {}", other.package.name, other.version),
+            commit: None,
+            references: Vec::new(),
+            details: None,
+        })
         .collect();
     if !updated.is_empty() {
         sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![ScopeLines { scope: None, lines: updated }] });
@@ -133,12 +147,12 @@ fn holds(section: &Section, entry: &Entry) -> bool {
 }
 
 /// A section with these commits, or `None` when there are none.
-fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, links: Option<Links<'_>>) -> Option<Part> {
+fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String, Option<String>)>, links: Option<Links<'_>>) -> Option<Part> {
     if entries.is_empty() {
         return None;
     }
     let mut groups: BTreeMap<Option<String>, Vec<Line>> = BTreeMap::new();
-    for (entry, text) in entries {
+    for (entry, text, details) in entries {
         let scope = entry.message.scope.clone();
         let (group, scope) = if settings.group_by_scope { (scope, None) } else { (None, scope) };
         let references = entry.references.iter().filter(|number| !text.contains(&format!("#{number}")));
@@ -149,6 +163,7 @@ fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, links: 
                 .map(|number| Link { text: format!("#{number}"), url: links.map(|links| links.issue(*number)) })
                 .collect(),
             text,
+            details,
         };
         groups.entry(group).or_default().push(line);
     }
@@ -175,6 +190,11 @@ impl Display for Line {
         if !links.is_empty() {
             write!(formatter, " ({})", links.join(", "))?;
         }
+        writeln!(formatter)?;
+        let Some(details) = &self.details else { return Ok(()) };
+        // Indented, so that it belongs to the entry of the list.
+        writeln!(formatter)?;
+        details.lines().try_for_each(|line| if line.trim().is_empty() { writeln!(formatter) } else { writeln!(formatter, "  {line}") })?;
         writeln!(formatter)
     }
 }

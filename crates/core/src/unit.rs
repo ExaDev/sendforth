@@ -66,14 +66,14 @@ impl<'a> Unit<'a> {
         let mut merged = Vec::new();
         loop {
             // Every list has the history's order, so a commit comes next once no list holds it below another.
-            let later: HashSet<&str> = lists.iter().flat_map(|list| list.iter().skip(1)).map(|entry| entry.id.as_str()).collect();
-            let Some(next) = lists.iter().filter_map(|list| list.first()).find(|entry| !later.contains(entry.id.as_str())) else {
+            let later: HashSet<(&str, Option<&str>)> = lists.iter().flat_map(|list| list.iter().skip(1)).map(Entry::key).collect();
+            let Some(next) = lists.iter().filter_map(|list| list.first()).find(|entry| !later.contains(&entry.key())) else {
                 return merged;
             };
             merged.push(next);
             for list in &mut lists {
                 if let Some((first, rest)) = list.split_first()
-                    && first.id == next.id
+                    && first.key() == next.key()
                 {
                     *list = rest;
                 }

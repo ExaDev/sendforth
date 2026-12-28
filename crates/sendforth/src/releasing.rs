@@ -179,6 +179,15 @@ fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTre
         })?;
         written.insert(path);
     }
+    // A file can wait for several packages, so the commit for the last of them removes it.
+    let is_last = plan.units().last().is_some_and(|last| tags.contains(last.tag));
+    for path in plan.change_files.iter().filter(|_| is_last) {
+        written.insert(path.clone());
+        let full = git.directory().join(path);
+        if full.exists() {
+            session.report.act(format!("remove {path}, which is released"), || Ok(std::fs::remove_file(&full)?))?;
+        }
+    }
     session.hooks("before_commit", &plan.config.hooks.before_commit, &[])?;
     Ok(written)
 }
