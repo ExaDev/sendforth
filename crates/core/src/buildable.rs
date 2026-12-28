@@ -1,13 +1,14 @@
-//! What would stop the installers and the lists of components of a release, found before anything is made.
+//! What would stop the installers, the lists of components, the signatures and the images of a release, found before anything is made.
 
 use crate::config::{Build, BuildTarget, MacFormat, MacSignature, Makes};
+use crate::image::{PreparedImage, targets};
 use crate::manifest::Files;
 use crate::plan::Plan;
 use crate::publishable::Obstacle;
 use crate::target::{Os, Target};
 use crate::wix;
 
-/// Why the files of `plan` could not be made, each with the setting that has the problem.
+/// Why the files and images of `plan` could not be made, each with the setting that has the problem.
 #[must_use]
 pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
     let mut found = Vec::new();
@@ -27,6 +28,49 @@ pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
             let missing = named(build).into_iter().filter(|path| !files.contains_key(*path));
             found.extend(missing.map(|path| Obstacle { file: place.clone(), problem: format!("{path} is not in the repository") }));
         }
+    }
+    for (name, image) in &plan.config.images {
+        let place = format!("images.{name}");
+        if let Some(build) = plan.config.build.get(image.build.as_deref().unwrap_or(name))
+            && let Err(error) = targets(name, image, build)
+        {
+            found.push(Obstacle { file: place.clone(), problem: error.to_string() });
+            continue;
+        }
+        if image.names.is_empty() || image.tags.is_empty() {
+            found.push(Obstacle { file: place.clone(), problem: "it needs at least one name and one tag".to_owned() });
+        }
+        if image.dockerfile.is_none() && !image.arguments.is_empty() {
+            found.push(Obstacle { file: place.clone(), problem: "`arguments` are for your own `dockerfile`, and it has none".to_owned() });
+        }
+        if plan.config.hooks.prepared.is_empty() {
+            let named = image.dockerfile.iter().chain(image.files.iter().map(|file| &file.source));
+            let missing = named.filter(|path| !files.contains_key(*path));
+            found.extend(missing.map(|path| Obstacle { file: place.clone(), problem: format!("{path} is not in the repository") }));
+        }
+    }
+    let rendered = PreparedImage::all(plan).and_then(|images| {
+        images.iter().try_for_each(|image| {
+            image.names()?;
+            image.tags()?;
+            image.labels()?;
+            image.render_all(&image.image.environment)?;
+            image.render_all(&image.image.arguments).map(|_| ())
+        })
+    });
+    if let Err(error) = rendered.map_err(|error| error.to_string())
+        && !found.iter().any(|obstacle| obstacle.problem == error)
+    {
+        found.push(Obstacle { file: "images".to_owned(), problem: error });
+    }
+    let sign = &plan.config.sign;
+    if sign.sigstore.as_ref().is_some_and(|sigstore| sigstore.key.is_none() && !sigstore.log) {
+        let problem = "a signature without a key is worth nothing without the log, which proves when it was made".to_owned();
+        found.push(Obstacle { file: "sign.sigstore".to_owned(), problem });
+    }
+    if sign.services.as_ref().is_some_and(|services| services.rekor.is_none() && services.timestamp.is_none()) {
+        let problem = "it needs `rekor` or `timestamp`, or nothing proves when a signature was made".to_owned();
+        found.push(Obstacle { file: "sign.services".to_owned(), problem });
     }
     found
 }

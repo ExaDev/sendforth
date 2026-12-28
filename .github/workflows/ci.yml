@@ -45,8 +45,26 @@ jobs:
         # Installs the Linux packages in containers of the distributions.
         run: cargo test --package sendforth --lib --locked -- --ignored
       - if: runner.os == 'Linux'
-        # Publishes a wheel that maturin made from a crate, and installs an Ansible collection.
-        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy
+        # The tools that people check signatures and lists of components with.
+        run: |
+          pipx install spdx-tools==0.8.5
+          sudo apt-get update --quiet && sudo apt-get install --yes --quiet minisign
+          mkdir "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl --fail --silent --show-error --location --output cosign https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
+          curl --fail --silent --show-error --location --output cyclonedx https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64
+          sha256sum --check <<'SUMS'
+          51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign
+          bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746  cyclonedx
+          SUMS
+          chmod +x cosign cyclonedx && echo "$PWD" >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: dotnet tool install --global wix --version 5.0.2
+      # Publishes a wheel, installs an Ansible collection, checks signatures and runs container images.
+      - if: runner.os == 'Linux'
+        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy signing listing imaging
+      # Installs the signed installers of the runner's own system.
+      - if: runner.os != 'Linux'
+        run: cargo test --package sendforth --test release --locked -- --ignored installing
 
   lint:
     runs-on: ubuntu-24.04

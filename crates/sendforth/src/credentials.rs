@@ -12,6 +12,12 @@ pub(crate) const APPLE_CERTIFICATE: [&str; 2] = ["APPLE_CERTIFICATE_P12", "APPLE
 pub(crate) const APPLE_INSTALLER: [&str; 2] = ["APPLE_INSTALLER_CERTIFICATE_P12", "APPLE_INSTALLER_CERTIFICATE_PASSWORD"];
 /// The key for Apple's notary service, its id and its issuer.
 pub(crate) const APPLE_NOTARY: [&str; 3] = ["APPLE_NOTARY_KEY", "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER_ID"];
+/// An OpenPGP secret key and its passphrase.
+pub(crate) const GPG: [&str; 2] = ["GPG_PRIVATE_KEY", "GPG_PASSPHRASE"];
+/// A minisign secret key and its password.
+pub(crate) const MINISIGN: [&str; 2] = ["MINISIGN_PRIVATE_KEY", "MINISIGN_PASSWORD"];
+/// A cosign private key and its password.
+pub(crate) const COSIGN: [&str; 2] = ["COSIGN_PRIVATE_KEY", "COSIGN_PASSWORD"];
 
 /// The value of a variable that is set and not empty, as a workflow sets one whose secret does not exist.
 pub(crate) fn variable(name: &str) -> Option<String> {
@@ -35,12 +41,12 @@ pub(crate) fn file(value: &str) -> Vec<u8> {
 
 /// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
 pub(crate) fn withhold(command: &mut Command) {
-    for name in [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY].concat() {
+    for name in [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY, &GPG, &MINISIGN, &COSIGN].concat() {
         command.env_remove(name);
     }
 }
 
-/// The variables that each step needs and this process does not have, for a person to compare with the workflow.
+/// The secrets that each step needs and this process does not have, and the permissions, for a person to compare with the workflow.
 pub(crate) fn absent(config: &Config) -> Vec<String> {
     let mut needed: Vec<(String, Vec<&str>)> = Vec::new();
     for (name, build) in &config.build {
@@ -56,11 +62,33 @@ pub(crate) fn absent(config: &Config) -> Vec<String> {
         let installer = macos.signature == MacSignature::DeveloperId && macos.formats.contains(&MacFormat::Pkg);
         needed.push((if installer { format!("{step}, with an installer certificate,") } else { step }, names));
     }
+    let mut names = Vec::new();
+    if config.sign.gpg.is_some() {
+        names.extend(GPG.first());
+    }
+    if config.sign.minisign {
+        names.extend(MINISIGN.first());
+    }
+    let key = config.sign.sigstore.as_ref().and_then(|sigstore| sigstore.key.as_deref());
+    names.extend(key.and_then(|key| key.strip_prefix("env://")));
+    needed.push(("`sign`".to_owned(), names));
     let absent = needed.into_iter().filter_map(|(step, names)| {
         let names: Vec<&str> = names.into_iter().filter(|name| variable(name).is_none()).collect();
         (!names.is_empty()).then(|| format!("the job that runs {step} needs {}, which is not set here", names.join(", ")))
     });
-    absent.collect()
+    let mut notes: Vec<String> = absent.collect();
+    let keyless = config.sign.sigstore.as_ref().is_some_and(|sigstore| sigstore.key.is_none());
+    if keyless || config.sign.attestations {
+        notes.push("the job that runs `sign` needs the permission `id-token: write`".to_owned());
+    }
+    if config.sign.attestations {
+        notes.push("the job that runs `sign` needs the permission `attestations: write`".to_owned());
+    }
+    if !config.images.is_empty() {
+        let names = config.images.values().flat_map(|image| &image.names).map(|name| name.as_str()).collect::<Vec<_>>().join(", ");
+        notes.push(format!("the job that runs `image` needs a credential that can push to {names}"));
+    }
+    notes
 }
 
 #[cfg(test)]
@@ -75,10 +103,20 @@ mod tests {
 
     #[test]
     fn a_missing_secret_is_named_with_the_step_that_needs_it() {
-        let config: Config =
-            toml::from_str("[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n").unwrap();
+        let config: Config = toml::from_str(
+            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n",
+        )
+        .unwrap();
         let notes = absent(&config).join("\n");
-        for name in ["APPLE_CERTIFICATE_P12", "APPLE_NOTARY_ISSUER_ID", "installer certificate"] {
+        for name in [
+            "APPLE_CERTIFICATE_P12",
+            "APPLE_NOTARY_ISSUER_ID",
+            "installer certificate",
+            "GPG_PRIVATE_KEY",
+            "SENDFORTH_TEST_NO_SUCH_KEY",
+            "id-token",
+            "example.com/demo",
+        ] {
             assert!(notes.contains(name), "{notes}");
         }
         let error = require(&["SENDFORTH_TEST_NO_SUCH_KEY"], "signing").unwrap_err().to_string();

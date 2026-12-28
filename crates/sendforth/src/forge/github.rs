@@ -375,6 +375,26 @@ impl Forge for GitHub {
         Ok(())
     }
 
+    fn attest(&self, bundle: &Value) -> Result<()> {
+        match self.http.tell(&Method::POST, &format!("{}/attestations", self.api), Some(&json!({ "bundle": bundle }))) {
+            Err(error) if is_refused(&error, StatusCode::FORBIDDEN) => {
+                Err(anyhow!("{error:#}; a workflow needs the permission `attestations: write` to store one"))
+            }
+            result => result,
+        }
+    }
+
+    fn is_attested(&self, sha256: &str, kind: &str) -> Result<bool> {
+        #[derive(Default, Deserialize)]
+        struct Known {
+            attestations: Vec<Value>,
+        }
+        let mut url = reqwest::Url::parse(&format!("{}/attestations/sha256:{sha256}", self.api))?;
+        url.query_pairs_mut().append_pair("predicate_type", kind);
+        let known: Known = self.http.get(url.as_str())?.unwrap_or_default();
+        Ok(!known.attestations.is_empty())
+    }
+
     fn jobs(&self, commit: &str) -> Result<Vec<CiJob>> {
         let runs: Option<Runs> = self.http.get(&format!("{}/actions/runs?head_sha={commit}&per_page={PAGE}", self.api))?;
         let mut found = Vec::new();

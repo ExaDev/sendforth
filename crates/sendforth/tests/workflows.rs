@@ -142,6 +142,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("skill", "writes files for the agent of whoever runs it"),
     ("pack", "makes packages for a registry, and no package of this repository is on one yet"),
     ("publish", "uploads to a registry, and no package of this repository is on one yet"),
+    ("image", "makes container images, and this repository's program is not a service that people run in one"),
     ("config", "shows a person the configuration that `check` reads"),
 ];
 

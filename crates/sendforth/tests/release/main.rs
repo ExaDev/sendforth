@@ -12,11 +12,13 @@ mod building;
 mod channels;
 mod galaxy;
 mod github;
+mod imaging;
 mod installing;
 mod listing;
 mod plugins;
 mod publishing;
 mod registries;
+mod signing;
 mod templates;
 mod updating;
 

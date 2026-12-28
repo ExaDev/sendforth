@@ -262,4 +262,18 @@ pub trait Forge {
     ///
     /// Fails when the forge cannot be asked.
     fn jobs(&self, commit: &str) -> Result<Vec<CiJob>>;
+
+    /// Stores a signed statement about files, where the forge's own tools look for it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn attest(&self, bundle: &serde_json::Value) -> Result<()>;
+
+    /// Whether the forge has a statement of this kind about the file with this SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn is_attested(&self, sha256: &str, kind: &str) -> Result<bool>;
 }

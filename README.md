@@ -15,6 +15,8 @@
 | Debian, Fedora and Alpine | The `.deb`, `.rpm` and `.apk` files of a [release](https://github.com/ExaDev/sendforth/releases). They are not signed. |
 | Any other | The archive for your platform from a [release](https://github.com/ExaDev/sendforth/releases). |
 
+`gh attestation verify <file> --repo ExaDev/sendforth` shows that a file of a release was built by this repository's workflow.
+
 ## Use
 
 ```sh
@@ -73,6 +75,26 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
         run: sendforth affected --base origin/${{ github.base_ref }} --github-output
 ```
 
+### Installers, signatures and images
+
+| To make | Set | Needs |
+|---|---|---|
+| A `.pkg` or `.dmg`, and programs signed and notarised by Apple | `build.<name>.macos` | a macOS runner, and your certificate and key in the `APPLE_` variables that the schema names |
+| An `.msi`, and programs signed by a command of yours | `build.<name>.windows` | a Windows runner with [WiX](https://wixtoolset.org) 5 |
+| SPDX or CycloneDX lists of what a program is made of | `build.<name>.sbom` | |
+| Sigstore, OpenPGP or minisign signatures | `sign` | `id-token: write`, or a key |
+| Attestations that `gh attestation verify` checks | `sign.attestations` | `id-token: write` and `attestations: write` |
+| Container images for several platforms | `images.<name>` | `packages: write` for `ghcr.io`, or `docker login`; in the job that signs them too |
+
+Two more steps, which come before `finalise`, make the signatures, attestations and images. `finalise` keeps the release a draft until all of them are there. Give the job that signs no source and no compiler, as [this repository](.github/workflows/release.yml) does.
+
+```sh
+sendforth image --plan plan.json --output images.json dist   # push the images, made from the compiled programs
+sendforth sign --plan plan.json --images images.json dist    # sign and attest the files and the images
+```
+
+Secrets come only from environment variables. A step looks for all of them before it makes anything, and `sendforth check` lists those it will need.
+
 ### Versions
 
 sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Ansible collections and roles, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
@@ -124,7 +146,7 @@ sendforth starts the program once for each call, writes one JSON object to its s
 
 A plugin takes its part in `finalise` when the releases are public, after the hooks in `hooks.released`. A check that must stop a release from becoming public is a hook in `hooks.before_public`.
 
-No plugin starts in `publish cargo`, `npm`, `python` or `galaxy`, because such a job holds the identity that publishes. So `failure` does not report a failed upload to a registry.
+No plugin starts in `publish cargo`, `npm`, `python` or `galaxy`, or in `sign`, because such a job holds the identity or the keys. So `failure` does not report a failed upload to a registry or a failed signature.
 
 A step can run again, so a plugin looks at what exists before it changes anything. When `dry_run` is true, it only says what it would do.
 

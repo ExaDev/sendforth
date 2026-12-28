@@ -1,6 +1,6 @@
 //! The package registries: what they have, and how a package gets there.
 
-mod attestation;
+pub(crate) mod attestation;
 mod cargo;
 mod galaxy;
 mod identity;
