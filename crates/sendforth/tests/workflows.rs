@@ -155,18 +155,46 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("move", "says how far a person is with an issue"),
     ("init", "ran once, before there was a configuration"),
     ("skill", "writes files for the agent of whoever runs it"),
-    ("pack", "makes packages for a registry, and no package of this repository is on one yet"),
-    ("publish", "uploads to a registry, and no package of this repository is on one yet"),
     ("image", "makes container images, and this repository's program is not a service that people run in one"),
 ];
 
-#[test]
-fn the_repository_releases_itself_with_every_operation_it_offers() {
-    let runs: Vec<String> = workflows()
+/// Every command that a workflow runs.
+fn runs() -> Vec<String> {
+    workflows()
         .iter()
         .flat_map(|(_, _, workflow)| jobs(workflow).flat_map(|(_, job)| steps(job).cloned().collect::<Vec<_>>()).collect::<Vec<_>>())
         .filter_map(|step| step["run"].as_str().map(str::to_owned))
-        .collect();
+        .collect()
+}
+
+/// Registries that the repository's own workflows do not publish to, each with the reason.
+const NOT_PUBLISHED_TO: &[(&str, &str)] = &[
+    ("npm", "takes npm packages, and none of this repository's libraries is one"),
+    ("galaxy", "takes Ansible collections and roles, and this repository has none"),
+    ("maven", "takes a jar only with its sources, its documentation and an OpenPGP signature, and this one is a file of the release"),
+    ("dart", "takes Dart packages, and none of this repository's libraries is one"),
+    ("cocoapods", "takes podspecs, and the Swift package is fetched by its tag"),
+    ("jsr", "takes TypeScript and JavaScript modules, and this repository has none"),
+    ("go", "asks the module proxy for a version, and the first `go get` of the Go module's tag does that"),
+    ("plugins", "is whatever a plugin publishes to, and this repository's configuration has none"),
+];
+
+#[test]
+fn the_repository_publishes_to_every_registry_that_takes_its_packages() {
+    use clap::ValueEnum as _;
+    let runs = runs();
+    for kind in sendforth::registry::Kind::value_variants() {
+        let name = kind.to_possible_value().unwrap().get_name().to_owned();
+        let command = format!("sendforth publish {name} ");
+        let used = runs.iter().flat_map(|run| run.lines()).any(|line| line.contains(&command) && !line.contains("--dry-run"));
+        let excused = NOT_PUBLISHED_TO.iter().any(|(excused, _)| *excused == name);
+        assert!(used != excused, "{name}: used {used}, excused {excused}");
+    }
+}
+
+#[test]
+fn the_repository_releases_itself_with_every_operation_it_offers() {
+    let runs = runs();
     for operation in sendforth::operation::ALL {
         let used = runs.iter().any(|run| {
             run.contains(&format!("sendforth {} ", operation.name))
@@ -222,6 +250,17 @@ fn each_rule_catches_a_workflow_that_breaks_it() {
         on("push", "permissions: {}\njobs: {a: {runs-on: '${{ matrix.runner }}', strategy: {matrix: {runner: [ubuntu-24.04, big-box]}}}}")
             .contains("big-box")
     );
+}
+
+#[test]
+fn a_published_crate_needs_no_git_repository() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lockfile: Value = toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
+    let packages = lockfile["package"].as_array().unwrap();
+    assert!(packages.len() > 1);
+    let git: Vec<&Value> =
+        packages.iter().filter(|package| package["source"].as_str().is_some_and(|from| from.starts_with("git+"))).collect();
+    assert!(git.is_empty(), "{git:?}");
 }
 
 #[test]

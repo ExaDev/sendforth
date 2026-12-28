@@ -92,6 +92,32 @@ jobs:
           path: library
           if-no-files-found: error
 
+  # The crates, each compiled from what its package holds, and what crates.io would say to them.
+  pack:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.COMMIT }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - run: |
+          chmod +x "$RUNNER_TEMP/plan/sendforth"
+          echo "$RUNNER_TEMP/plan" >> "$GITHUB_PATH"
+      - run: sendforth pack --plan "$RUNNER_TEMP/plan/plan.json" --output crates.io
+      # `pack` has compiled them.
+      - run: cargo publish --dry-run --workspace --locked --allow-dirty --no-verify
+      - run: sendforth publish cargo --dry-run --plan "$RUNNER_TEMP/plan/plan.json" crates.io
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: crates.io
+          if-no-files-found: error
+
   assemble:
     needs: build
     runs-on: ubuntu-24.04
@@ -127,6 +153,7 @@ jobs:
             echo "MAVEN_HOME=$(mvn --version | sed --quiet 's/^Maven home: //p')"
             echo "SENDFORTH_PLAN=$RUNNER_TEMP/plan/plan.json"
           } >> "$GITHUB_ENV"
+      - run: sendforth publish python --dry-run --plan "$SENDFORTH_PLAN" dist
       # Writes what the tag will hold into the working tree, and the packages take their version from there.
       - run: sendforth prepare --plan "$SENDFORTH_PLAN"
       - run: |
