@@ -32,6 +32,8 @@ pub enum Statement {
     Call(&'static str, Vec<Expression>),
     /// `name arguments do ... end`.
     Block(&'static str, Vec<Expression>, Vec<Statement>),
+    /// A method call without parentheses, made only when the condition holds.
+    CallIf(&'static str, Vec<Expression>, &'static str),
     /// `def name ... end`.
     Method(&'static str, Vec<Statement>),
     /// `class Name < Base ... end`.
@@ -125,6 +127,11 @@ impl Statement {
                     joined(formatter, arguments)?;
                 }
                 writeln!(formatter)
+            }
+            Self::CallIf(method, arguments, condition) => {
+                write!(formatter, "{indent}{method} ")?;
+                joined(formatter, arguments)?;
+                writeln!(formatter, " if {condition}")
             }
             Self::Block(method, arguments, statements) => {
                 write!(formatter, "{indent}{method}")?;

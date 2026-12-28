@@ -229,6 +229,44 @@ fn a_release_goes_from_plan_to_tap_and_a_second_run_changes_nothing() {
 }
 
 #[test]
+fn a_target_can_have_programs_of_its_own_from_any_package_of_the_workspace() {
+    let target = host();
+    let demo = Demo::new();
+    let manifest = |name: &str| MANIFEST.replace("\"demo\"", &format!("\"{name}\""));
+    let lock = format!("{LOCK}\n[[package]]\nname = \"demo-helper\"\nversion = \"1.2.0\"\n");
+    let configuration = format!(
+        "[groups.all]\nmode = 'fixed'\nmembers = ['*']\ntag = 'v{{version}}'\n[build.demo]\ntargets = [{{target = '{target}', binaries = ['demo', 'demo-helper']}}, 'aarch64-pc-windows-msvc']\n[build.demo.linux]\nformats = ['deb']\nmaintainer = 'T <t@example.com>'\nlocations = {{demo-helper = '/usr/libexec/demo-helper'}}\n"
+    );
+    demo.commit(
+        "feat: start",
+        &[
+            ("Cargo.toml", "[workspace]\nresolver = '2'\nmembers = ['demo', 'helper']\n"),
+            ("Cargo.lock", &lock),
+            ("demo/Cargo.toml", &manifest("demo")),
+            ("demo/src/main.rs", "fn main() {}\n"),
+            ("helper/Cargo.toml", &manifest("demo-helper")),
+            ("helper/src/main.rs", "fn main() {\n    println!(\"helps\");\n}\n"),
+            ("sendforth.toml", &configuration),
+        ],
+    );
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    demo.plan();
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    let dist = demo.path().join("dist");
+    let stem = format!("demo-v1.2.0-{target}");
+    let archive = format!("{stem}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+    assert!(Command::new("tar").current_dir(&dist).args(["-xf", &archive]).status().unwrap().success());
+    assert_eq!(Command::new(dist.join(stem).join("demo-helper")).output().unwrap().stdout.trim_ascii(), b"helps");
+    if cfg!(target_os = "linux") {
+        let package = std::fs::read_dir(&dist).unwrap().map(|entry| entry.unwrap().path());
+        let package = package.into_iter().find(|path| path.extension().is_some_and(|kind| kind == "deb")).unwrap();
+        let output = Command::new("dpkg-deb").arg("--contents").arg(package).output().unwrap();
+        let listed = String::from_utf8(output.stdout).unwrap();
+        assert!(listed.contains("./usr/bin/demo\n") && listed.contains("./usr/libexec/demo-helper\n"), "{listed}");
+    }
+}
+
+#[test]
 fn go_programs_are_built_from_the_same_list_of_targets() {
     let target = host();
     let demo = Demo::new();

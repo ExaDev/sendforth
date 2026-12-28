@@ -51,7 +51,14 @@ impl Contents {
         let mut members = Vec::new();
         for program in programs {
             let name = program.file_name().context("a program has no name")?.to_string_lossy().into_owned();
-            members.push(Member { path: format!("usr/bin/{name}"), content: read(program)?, mode: 0o755, config: false });
+            let path = match settings.locations.get(&name) {
+                Some(path) => {
+                    let place = || format!("build.{}.linux.locations: `{path}` does not start with /", job.name);
+                    path.strip_prefix('/').with_context(place)?.to_owned()
+                }
+                None => format!("usr/bin/{name}"),
+            };
+            members.push(Member { path, content: read(program)?, mode: 0o755, config: false });
         }
         for file in &settings.files {
             let place = format!("build.{}.linux.files: `{}`", job.name, file.destination);

@@ -16,6 +16,7 @@ use sendforth_core::pattern::Pattern;
 use sendforth_core::plan::Plan;
 use sendforth_core::target::{Arch, Os, compiled_targets};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -221,6 +222,30 @@ fn taken(from: &Path, output: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The ids of the workspace's packages that make `programs`. Cargo looks for a program only in the packages it is told to build, which are otherwise those of the directory it runs in.
+fn packages_of(programs: &[&str], directory: &Path) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        id: String,
+        targets: Vec<Made>,
+    }
+    #[derive(Deserialize)]
+    struct Made {
+        kind: Vec<String>,
+        name: String,
+    }
+    let text = tool(Command::new("cargo").args(["metadata", "--no-deps", "--format-version=1"]).current_dir(directory))?;
+    let metadata: Metadata = serde_json::from_slice(&text).context("cargo described the workspace in an unknown way")?;
+    let makes = |package: &Package| {
+        package.targets.iter().any(|made| made.kind.iter().any(|kind| kind == "bin") && programs.contains(&made.name.as_str()))
+    };
+    Ok(metadata.packages.into_iter().filter(makes).map(|package| package.id).collect())
+}
+
 /// Compiles the job's programs with Cargo for one target.
 fn cargo(job: &Prepared<'_>, target: &str, directory: &Path, prepare: &dyn Fn(&mut Command)) -> Result<Vec<PathBuf>> {
     // Without rustup, the toolchain either has the target or Cargo says that it does not.
@@ -229,6 +254,9 @@ fn cargo(job: &Prepared<'_>, target: &str, directory: &Path, prepare: &dyn Fn(&m
     }
     let mut command = Command::new("cargo");
     command.args(["build", "--release", "--locked", "--message-format=json-render-diagnostics", "--target", target]);
+    for package in packages_of(&job.programs(), directory)? {
+        command.args(["--package", &package]);
+    }
     for program in job.programs() {
         command.args(["--bin", program]);
     }
