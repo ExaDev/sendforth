@@ -8,6 +8,7 @@
     reason = "a failed step in a fixture is a failed test"
 )]
 
+mod announcing;
 mod building;
 mod channels;
 mod containers;

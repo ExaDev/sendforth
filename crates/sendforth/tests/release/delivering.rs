@@ -187,7 +187,9 @@ fn a_snapshot_is_built_and_goes_nowhere() {
 #[test]
 fn a_nightly_takes_the_place_of_the_one_before_it() {
     let target = crate::host();
-    let demo = Demo::released(&format!("[build.demo]\ntargets = ['{target}']\n[release]\ncomment = true\n[taps.formula.demo]\n"));
+    let demo = Demo::released(&format!(
+        "[build.demo]\ntargets = ['{target}']\n[release]\nmilestone = 'x'\ncomment = true\n[taps.formula.demo]\n[announce.channels]\na = {{kind = 'slack'}}\n"
+    ));
     let night = || {
         demo.ok(&["plan", "--nightly", "--output", "plan.json"]);
         let plan: Value = serde_json::from_str(&std::fs::read_to_string(demo.path().join("plan.json")).unwrap()).unwrap();
@@ -210,8 +212,10 @@ fn a_nightly_takes_the_place_of_the_one_before_it() {
     let release = demo.github.release("nightly");
     assert_eq!((&release["draft"], &release["prerelease"], &release["make_latest"]), (&json!(false), &json!(true), &json!("false")));
     assert_eq!((&release["name"], demo.there(&["rev-parse", "nightly^{commit}"])), (&json!(format!("demo {first}")), head()));
-    // No tap leads to it.
-    assert!(demo.step("tap").contains("a build between releases"));
+    // Neither taps nor people hear of it.
+    for step in ["tap", "announce"] {
+        assert!(demo.step(step).contains("a build between releases"));
+    }
     demo.sync();
     assert_eq!(night(), None);
 

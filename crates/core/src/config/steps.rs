@@ -408,6 +408,9 @@ pub struct ForgeRelease {
     pub labels: Vec<String>,
     /// Whether to open an issue when a release fails, and to close it when one succeeds.
     pub failure_issue: bool,
+    /// The title of the milestone to close with each release, such as `{tag}`. The placeholders are `{name}`, `{version}` and `{tag}`. None is closed when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<Pattern>,
 }
 
 impl Default for ForgeRelease {
@@ -423,6 +426,7 @@ impl Default for ForgeRelease {
             comment: false,
             labels: Vec::new(),
             failure_issue: false,
+            milestone: None,
         }
     }
 }

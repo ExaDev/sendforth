@@ -348,6 +348,7 @@ impl Operation for Finalise {
                 for unit in plan.units() {
                     move_tags(session, forge.as_ref(), &plan, &unit)?;
                     announce(session, forge.as_ref(), &plan, &unit)?;
+                    close_milestone(session, forge.as_ref(), &plan, &unit)?;
                 }
                 promoting::on_forge(forge.as_ref(), &session.git, &plan, &mut session.report)?;
                 if plan.config.release.failure_issue && !plan.releases.is_empty() {
@@ -517,6 +518,20 @@ fn move_nightly(session: &mut Session, plan: &Plan, unit: &Unit<'_>) -> Result<(
     // The tag is one without a message, so what it leads to is what the lease compares.
     let lease = format!("--force-with-lease={reference}:{current}");
     session.report.act(action, || git.run(["push", "--quiet", &lease, "origin", &format!("{}:{reference}", plan.head)], &[]))?;
+    Ok(())
+}
+
+/// Closes the milestone of a release.
+fn close_milestone(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>) -> Result<()> {
+    let Some(title) = &plan.config.release.milestone else { return Ok(()) };
+    let version = unit.version.to_string();
+    let title = title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
+    let action = format!("close the milestone {title}");
+    match forge.milestone(&title)? {
+        Some(milestone) if milestone.open => session.report.act(action, || forge.close(&milestone)).map(|_| ())?,
+        Some(_) => session.report.already(action),
+        None => session.report.notes.push(format!("there is no milestone {title} to close")),
+    }
     Ok(())
 }
 

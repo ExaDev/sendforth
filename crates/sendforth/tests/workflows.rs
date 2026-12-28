@@ -149,6 +149,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("change", "writes down what a person changed"),
     ("status", "follows a workflow from outside it"),
     ("deliver", "copies files to servers, and this repository's are on GitHub alone"),
+    ("announce", "tells people in channels, and this repository has none"),
     ("issues", "shows a person what there is to work on"),
     ("start", "is where a person starts to work on an issue"),
     ("move", "says how far a person is with an issue"),
