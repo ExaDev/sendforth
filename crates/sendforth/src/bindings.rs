@@ -2,7 +2,7 @@
 
 use crate::git::{Git, Surroundings};
 use crate::operation::Context;
-use crate::planning;
+use crate::{cli, library, planning};
 use boltffi::{error, export};
 use sendforth_core::config::Config;
 use sendforth_core::plan::Plan;
@@ -41,4 +41,16 @@ pub fn plan_with(directory: String, config: Config) -> Result<Plan, Failure> {
         planning::complete(&git, &mut repository, &config)
     };
     Ok(planned()?)
+}
+
+/// Runs any operation. `input` is a JSON object of the operation's own fields and of `directory`, `config` and `dry_run`; the result is the operation's output as JSON.
+#[export]
+pub fn call(operation: String, input: String) -> Result<String, Failure> {
+    Ok(library::run(&operation, &input)?.value.to_string())
+}
+
+/// Runs an operation as the command line does, with the arguments that follow `sendforth` there, and returns what the command would print.
+#[export]
+pub fn command(arguments: Vec<String>) -> Result<String, Failure> {
+    Ok(cli::capture(&arguments)?)
 }

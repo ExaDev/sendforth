@@ -232,3 +232,14 @@ fn a_configuration_can_come_from_a_file_or_standard_input() {
     assert_eq!(child.wait_with_output().unwrap().stdout, b"1.2.1\n");
     assert!(repository.error(&["next", "--config", "absent.toml"]).contains("absent.toml cannot be read"));
 }
+
+#[test]
+fn a_caller_in_the_same_process_gets_what_the_command_would_print() {
+    let run = |arguments: &[&str]| sendforth::cli::capture(&arguments.iter().map(|&argument| argument.to_owned()).collect::<Vec<_>>());
+    assert!(run(&["--version"]).unwrap().starts_with("sendforth "));
+    assert!(run(&["plan", "--help"]).unwrap().contains("--output"));
+    assert!(run(&["check-message", "--message", "feat: add this"]).unwrap().contains("No problems"));
+    for (arguments, reason) in [(&["plna"][..], "plna"), (&["check-message", "--message", "no type"][..], "no type"), (&[][..], "--help")] {
+        assert!(run(arguments).unwrap_err().to_string().contains(reason), "{arguments:?}");
+    }
+}

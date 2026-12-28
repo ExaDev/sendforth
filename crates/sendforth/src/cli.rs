@@ -2,7 +2,7 @@
 
 use crate::configuration::Source;
 use crate::operation::{ALL, Context, find};
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use clap_complete::Shell;
 use std::ffi::OsString;
@@ -71,11 +71,7 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
 /// Runs the chosen operation and says whether it passed.
 fn run(matches: &ArgMatches) -> Result<bool> {
     let (name, arguments) = matches.subcommand().unwrap_or(("", matches));
-    let context = Context {
-        directory: arguments.get_one::<PathBuf>("directory").cloned(),
-        source: source(arguments)?,
-        dry_run: arguments.get_flag("dry-run"),
-    };
+    let context = context(arguments)?;
     match name {
         "" if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) => {
             command().write_long_help(&mut std::io::stderr())?;
@@ -96,14 +92,45 @@ fn run(matches: &ArgMatches) -> Result<bool> {
         }
         _ => {}
     }
-    let operation = find(name).with_context(|| format!("`{name}` is not an operation"))?;
-    let outcome = (operation.run)((operation.input)(arguments)?, &context)?;
-    let text = if arguments.get_flag("json") { format!("{:#}\n", outcome.value) } else { outcome.text };
+    let (text, passed) = operate(name, arguments, &context)?;
     match std::io::stdout().write_all(text.as_bytes()) {
         // The reader has what it wanted, as in `sendforth plan | head`.
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(outcome.passed),
-        written => Ok(written.map(|()| outcome.passed)?),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(passed),
+        written => Ok(written.map(|()| passed)?),
     }
+}
+
+/// Runs an operation and returns what it prints, and whether it passed.
+fn operate(name: &str, arguments: &ArgMatches, context: &Context) -> Result<(String, bool)> {
+    let operation = find(name).with_context(|| format!("`{name}` is not an operation"))?;
+    let outcome = (operation.run)((operation.input)(arguments)?, context)?;
+    let text = if arguments.get_flag("json") { format!("{:#}\n", outcome.value) } else { outcome.text };
+    Ok((text, outcome.passed))
+}
+
+/// Runs an operation as the command line would, for a caller in this process, and returns what the command would print.
+///
+/// # Errors
+///
+/// Fails when the arguments make no sense, or the operation fails or does not pass.
+pub fn capture(arguments: &[String]) -> Result<String> {
+    let matches = match command().try_get_matches_from(std::iter::once("sendforth").chain(arguments.iter().map(String::as_str))) {
+        // The help and the version arrive as errors that belong on standard output.
+        Err(asked) if !asked.use_stderr() => return Ok(asked.to_string()),
+        matches => matches?,
+    };
+    let (name, arguments) = matches.subcommand().context("the arguments name no operation; `--help` lists them")?;
+    let (text, passed) = operate(name, arguments, &context(arguments)?)?;
+    ensure!(passed, "{}", text.trim_end());
+    Ok(text)
+}
+
+fn context(arguments: &ArgMatches) -> Result<Context> {
+    Ok(Context {
+        directory: arguments.get_one::<PathBuf>("directory").cloned(),
+        source: source(arguments)?,
+        dry_run: arguments.get_flag("dry-run"),
+    })
 }
 
 fn source(arguments: &ArgMatches) -> Result<Source> {
