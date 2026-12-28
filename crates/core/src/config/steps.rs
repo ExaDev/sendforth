@@ -122,11 +122,14 @@ pub struct Changelog {
     /// The headings and the commit types under them, when they differ from those of the release notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sections: Option<Vec<super::Section>>,
+    /// A file, from the repository's root, with a Jinja template that writes each release's section in place of the default. The section starts with a second-level heading that holds the version, by which it is found again. `sendforth schema template` shows what the template can use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 impl Default for Changelog {
     fn default() -> Self {
-        Self { file: "CHANGELOG.md".to_owned(), title: "# Changelog".to_owned(), sections: None }
+        Self { file: "CHANGELOG.md".to_owned(), title: "# Changelog".to_owned(), sections: None, template: None }
     }
 }
 

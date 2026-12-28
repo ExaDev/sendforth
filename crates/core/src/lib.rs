@@ -26,6 +26,7 @@ mod ruby;
 pub mod tag;
 pub mod tap;
 pub mod target;
+pub mod template;
 pub mod unit;
 pub mod update;
 pub mod version;

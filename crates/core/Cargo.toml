@@ -19,6 +19,7 @@ boltffi = { workspace = true, optional = true }
 git-conventional = "1.1"
 globset = "0.4"
 jsonc-parser.workspace = true
+minijinja.workspace = true
 quick-xml = "0.43"
 regex = "1"
 schemars.workspace = true

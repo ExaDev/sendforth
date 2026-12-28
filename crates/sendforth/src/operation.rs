@@ -168,7 +168,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::checking::Check>(),
     define::<crate::checking::CheckMessage>(),
     define::<crate::checking::Resolve>(),
-    define::<crate::checking::ConfigurationSchema>(),
+    define::<crate::checking::ShowSchema>(),
 ];
 
 /// What a call by name takes besides the operation's own input, each with its type and what it is for.
