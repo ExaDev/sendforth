@@ -27,6 +27,7 @@ pub mod packing;
 pub mod planning;
 pub mod registry;
 pub mod releasing;
+pub mod skill;
 pub mod steps;
 pub mod tapping;
 pub mod tui;

@@ -210,6 +210,52 @@ fn init_keeps_the_one_version_that_semantic_release_gives_to_several_packages() 
     assert_eq!(planned("open-v1.0.0"), ["open-v1.0.1", "other-v1.0.0"]);
 }
 
+#[test]
+fn the_skill_holds_every_operation_and_argument_and_follows_the_format() {
+    let directory = repository();
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sendforth")).current_dir(directory.path()).args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&["skill", "--dry-run"]).contains("would write") && !directory.path().join(".claude").exists());
+    run(&["skill"]);
+    run(&["skill", "--agent", "any"]);
+    let read =
+        |holder: &str, file: &str| std::fs::read_to_string(directory.path().join(holder).join("skills/sendforth").join(file)).unwrap();
+    let (skill, reference) = (read(".claude", "SKILL.md"), read(".claude", "references/operations.md"));
+    assert_eq!((&skill, &reference), (&read(".agents", "SKILL.md"), &read(".agents", "references/operations.md")));
+
+    // The format's own rules: https://agentskills.io/specification
+    let (frontmatter, body) = skill.strip_prefix("---\n").unwrap().split_once("---\n").unwrap();
+    let frontmatter: Value = serde_saphyr::from_str(frontmatter).unwrap();
+    let length = |field: &str| frontmatter[field].as_str().unwrap().chars().count();
+    assert_eq!((&frontmatter["name"], &frontmatter["metadata"]["version"]), (&json!("sendforth"), &json!(env!("CARGO_PKG_VERSION"))));
+    assert!((1..=1024).contains(&length("description")) && (1..=500).contains(&length("compatibility")));
+    assert!(body.lines().count() < 500 && body.contains("](references/operations.md)"));
+
+    let command = sendforth::cli::command();
+    for operation in ALL {
+        assert!(body.contains(&format!("- `{}`: {}.", operation.name, operation.about)), "{}", operation.name);
+        let section = reference.split(&format!("\n## {}\n", operation.name)).nth(1).unwrap().split("\n## ").next().unwrap();
+        for argument in command.find_subcommand(operation.name).unwrap().get_arguments() {
+            let written = argument
+                .get_long()
+                .map_or_else(|| format!("- `<{}>", argument.get_value_names().unwrap()[0]), |long| format!("- `--{long}"));
+            assert!(section.contains(&written), "{}: {written} is not in {section}", operation.name);
+        }
+    }
+    // Every command it tells an agent to run exists.
+    for example in skill.split('`').skip(1).step_by(2).filter(|text| text.starts_with("sendforth ") && !text.contains('<')) {
+        command.clone().try_get_matches_from(example.split(' ')).unwrap();
+    }
+
+    assert!(run(&["skill"]).lines().all(|line| line.starts_with("already done: write")));
+    std::fs::write(directory.path().join(".claude/skills/sendforth/SKILL.md"), "old").unwrap();
+    run(&["skill"]);
+    assert_eq!(read(".claude", "SKILL.md"), skill);
+}
+
 /// Calls the C function as another language does.
 fn call(operation: &std::ffi::CStr, input: &std::ffi::CStr) -> Value {
     // SAFETY: both are texts that end in a zero byte, and the result is freed once, after it was copied.

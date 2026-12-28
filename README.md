@@ -26,7 +26,7 @@ sendforth         # do the same in a terminal interface
 
 `sendforth help` lists every command. Each one takes `--json` for output that a program reads and `--dry-run` to say what it would do.
 
-`sendforth mcp` is an MCP server with the same operations, for an agent. It refuses to release a plan that it has not shown first.
+`sendforth mcp` is an MCP server with the same operations, for an agent. It refuses to release a plan that it has not shown first. `sendforth skill` writes a skill that teaches Claude Code to use the command line, and `sendforth skill --agent any` one for the other agents that read `.agents/skills`.
 
 ### In a workflow
 
