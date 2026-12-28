@@ -68,7 +68,9 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     let of = |ecosystem| -> Vec<&Release> {
         plan.releases.iter().filter(|release| release.package.published && release.package.ecosystem == ecosystem).collect()
     };
-    let (crates, npm, python, galaxy) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python), of(Ecosystem::Galaxy));
+    let (crates, npm, mut python, galaxy) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python), of(Ecosystem::Galaxy));
+    // A build makes the wheels of one without a manifest, and it has no source to pack.
+    python.retain(|release| release.package.manifest.is_some());
     let (maven, dart, pods, jsr) = (of(Ecosystem::Maven), of(Ecosystem::Dart), of(Ecosystem::Cocoapods), of(Ecosystem::Jsr));
     if [&crates, &npm, &python, &galaxy, &maven, &dart, &pods, &jsr].iter().all(|releases| releases.is_empty()) {
         return Ok(());

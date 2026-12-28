@@ -85,6 +85,18 @@ pub fn package_of(name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<Str
     }
 }
 
+/// The id of the package that the build `name` makes wheels for, if it makes any.
+fn wheels_for(config: &Config, name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<Option<String>, BuildError> {
+    if build.kind == BuildKind::Maturin {
+        return package_of(name, build, ids).map(Some);
+    }
+    let Some((key, _)) = config.packages.iter().find(|(_, settings)| settings.wheels.as_deref() == Some(name)) else { return Ok(None) };
+    // A package has its kind in its id only when another has its name.
+    let bare = key.split_once(':').map_or(key.as_str(), |(_, bare)| bare);
+    let found = ids.iter().find(|(id, _)| id == key).or_else(|| ids.iter().find(|(_, known)| *known == bare));
+    Ok(found.map(|(id, _)| (*id).to_owned()))
+}
+
 /// How many wheels the builds of `config` make at least for the package `id`, which is one for each target.
 ///
 /// # Errors
@@ -92,8 +104,8 @@ pub fn package_of(name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<Str
 /// Fails when a build belongs to no package.
 pub fn wheels(config: &Config, ids: &[(&str, &str)], id: &str) -> Result<usize, BuildError> {
     let mut wheels = 0;
-    for (name, build) in config.build.iter().filter(|(_, build)| build.kind == BuildKind::Maturin) {
-        if package_of(name, build, ids)? == id {
+    for (name, build) in &config.build {
+        if wheels_for(config, name, build, ids)?.as_deref() == Some(id) {
             wheels += build.targets.len();
         }
     }
@@ -114,9 +126,15 @@ pub fn installed<'a>(builds: &'a BTreeMap<String, Build>, named: Option<&'a str>
 ///
 /// Fails when a build has an unknown target or belongs to no package.
 pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpublished: &[Unpublished]) -> Result<Vec<Job>, BuildError> {
+    if let Some(missing) =
+        config.packages.values().filter_map(|settings| settings.wheels.as_ref()).find(|name| !config.build.contains_key(*name))
+    {
+        return Err(BuildError::Unknown(missing.clone()));
+    }
     let mut jobs = Vec::new();
     for (name, build) in &config.build {
         let package = package_of(name, build, ids)?;
+        let wheels = wheels_for(config, name, build, ids)?;
         for entry in &build.targets {
             let target = Target::parse(entry.triple()).map_err(|source| BuildError::Target { build: name.clone(), source })?;
             let runner = match entry {
@@ -125,7 +143,7 @@ pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpubli
             };
             let releases = releases.iter().any(|release| release.package.id == package);
             // The files of the forge release were made when the version was tagged. Only a wheel goes to a registry.
-            let earlier = unpublished.iter().find(|entry| build.kind == BuildKind::Maturin && entry.release.package.id == package);
+            let earlier = unpublished.iter().find(|entry| wheels.as_ref() == Some(&entry.release.package.id));
             if releases || earlier.is_some() {
                 jobs.push(Job {
                     build: name.clone(),

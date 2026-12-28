@@ -155,6 +155,13 @@ impl Packages {
         let manifests = manifest::read(files, repository, &config.ignore, &|ecosystem| config.looks_for(ecosystem))?;
         let selection = Selection::new(config, repository, manifests, Scope::Released)?;
         let mut packages = selection.packages(&config.publish);
+        // A package whose wheels a build makes may have no manifest, and then nothing can be read from it or written to it.
+        let built: BTreeSet<&String> =
+            selection.released.values().filter(|(.., settings)| settings.wheels.is_some()).map(|(id, ..)| id).collect();
+        for package in packages.iter_mut().filter(|package| built.contains(&package.id)) {
+            package.manifest = package.manifest.take().filter(|file| files.contains_key(file));
+            package.version_file = package.version_file.take().filter(|file| files.contains_key(file));
+        }
         let names = Names::new(&packages);
         for (id, dependencies) in selection.dependencies(config, &names)? {
             if let Some(package) = packages.iter_mut().find(|package| package.id == id) {

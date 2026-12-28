@@ -292,6 +292,42 @@ fn a_python_version_is_whole_once_every_build_has_given_its_wheel() {
     assert_eq!(demo.plan()["unpublished"], Value::Null);
 }
 
+#[test]
+fn a_python_package_without_a_manifest_is_the_wheels_of_a_build() {
+    let (demo, registries) = publisher(&[("demo.c", "")], &["v1.0.0"]);
+    let configuration = |build: &str| {
+        format!(
+            "{}[packages.demo_text]\npath = '.'\necosystem = 'python'\ntag = 'v{{version}}'\nwheels = '{build}'\n[build.bindings]\nkind = 'command'\nrun = ['true']\ntargets = ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin']\n",
+            registries.configuration()
+        )
+    };
+    demo.commit("feat: more", &[("other.c", ""), ("sendforth.toml", &configuration("absent"))]);
+    push(&demo);
+    assert!(demo.error(&["plan"]).contains("no build named `absent`"));
+    demo.commit("fix: name the build", &[("sendforth.toml", &configuration("bindings"))]);
+    push(&demo);
+    demo.ok(&["check"]);
+    assert_eq!(demo.plan()["jobs"].as_array().unwrap().len(), 2);
+    // There is no source to pack.
+    demo.step("pack");
+    assert!(!demo.path().join("packages").exists());
+    let dist = demo.path().join("dist");
+    distributions(&dist, "demo_text", "1.1.0");
+    std::fs::remove_file(dist.join("demo_text-1.1.0.tar.gz")).unwrap();
+    let publish = ["publish", "python", "--plan", "plan.json", "dist"];
+    assert!(demo.error(&publish).contains("has 1 of its 2 wheels"));
+    demo.step("release");
+    demo.sync();
+    demo.commit("ci: test more", &[("test.yml", "")]);
+    push(&demo);
+    // The version did not reach the index, so its wheels are built again from its tag.
+    let again = demo.plan();
+    assert_eq!((&again["unpublished"][0]["release"]["tag"], again["jobs"].as_array().unwrap().len()), (&json!("v1.1.0"), 2));
+    std::fs::copy(dist.join("demo_text-1.1.0-py3-none-any.whl"), dist.join("demo_text-1.1.0-py3-none-macosx_11_0_arm64.whl")).unwrap();
+    demo.ok(&publish);
+    assert_eq!(demo.plan()["unpublished"], Value::Null);
+}
+
 /// The files of a Python version that has a wheel and a source.
 fn distributions(directory: &Path, name: &str, version: &str) {
     std::fs::create_dir_all(directory).unwrap();
