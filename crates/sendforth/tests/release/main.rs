@@ -729,6 +729,20 @@ fn a_release_whose_answer_was_lost_is_not_made_twice() {
 }
 
 #[test]
+fn a_release_that_the_forge_does_not_list_yet_is_waited_for() {
+    let demo = Demo::released("");
+    demo.plan();
+    demo.step("release");
+    std::fs::write(demo.path().join("NOTES.txt"), "notes").unwrap();
+    demo.github.state().late = 1;
+    demo.ok(&["upload", "--plan", "plan.json", "NOTES.txt"]);
+    assert_eq!(demo.github.assets("v1.3.0"), ["NOTES.txt"]);
+    demo.github.state().late = 1;
+    demo.step("finalise");
+    assert_eq!(demo.github.release("v1.3.0")["draft"], false);
+}
+
+#[test]
 fn a_document_in_another_encoding_does_not_stop_a_release() {
     let demo = Demo::released("[commit]\nmode = 'commit'\n");
     std::fs::write(demo.path().join("NOTES.md"), b"caf\xe9\n").unwrap();

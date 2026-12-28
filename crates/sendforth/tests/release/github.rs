@@ -16,6 +16,8 @@ pub struct State {
     pub changes: Vec<String>,
     /// Whether to do the next change and then answer as a gateway that timed out.
     pub lose_next_answer: bool,
+    /// How many of the next lists of releases leave the newest one out.
+    pub late: usize,
     next: u64,
 }
 
@@ -95,7 +97,16 @@ impl State {
         let missing = (404, json!({"message": "Not Found"}).to_string().into_bytes());
         match (method, parts.as_slice()) {
             (Method::Get, []) => ok(json!({"permissions": {"push": true}})),
-            (Method::Get, ["releases"]) => ok(json!(self.releases)),
+            // A list is behind what each release says by itself.
+            (Method::Get, ["releases"]) => {
+                let is_late = self.late > 0;
+                self.late = self.late.saturating_sub(1);
+                let mut listed: Vec<Value> = self.releases.iter().skip(usize::from(is_late)).cloned().collect();
+                for release in &mut listed {
+                    release["assets"] = json!([]);
+                }
+                ok(json!(listed))
+            }
             (Method::Get, ["releases", "assets", id]) => match self.files.iter().find(|(file, _)| file.to_string() == *id) {
                 Some((_, content)) => (200, content.clone()),
                 None => missing,

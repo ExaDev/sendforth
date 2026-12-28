@@ -188,7 +188,9 @@ impl Forge for GitHub {
 
     fn find(&self, tag: &str) -> Result<Option<Published>> {
         // The address by tag leaves drafts out.
-        let release = self.list::<Release>("releases")?.into_iter().find(|release| release.tag_name == tag);
+        let Some(listed) = self.list::<Release>("releases")?.into_iter().find(|release| release.tag_name == tag) else { return Ok(None) };
+        // The list is behind the release itself for a while after a change.
+        let release: Option<Release> = self.http.get(&format!("{}/releases/{}", self.api, listed.id))?;
         release.map(|release| self.published(release).and_then(|release| self.with_digests(release))).transpose()
     }
 
@@ -197,7 +199,7 @@ impl Forge for GitHub {
         match self.http.json(&Method::POST, &url, &Self::body(content, draft)) {
             Ok(release) => self.published(release),
             // The release may be there although the answer was lost, and a second one would have the same tag.
-            Err(error) if is_uncertain(&error) => self.find(&content.tag)?.ok_or(error),
+            Err(error) if is_uncertain(&error) => self.expect(&content.tag)?.ok_or(error),
             Err(error) => Err(error),
         }
     }

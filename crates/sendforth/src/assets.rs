@@ -155,7 +155,7 @@ impl Operation for Upload {
                 let release = match releases.get(&tag) {
                     Some(release) => release.clone(),
                     None => {
-                        let release = forge.find(&tag)?;
+                        let release = if session.report.dry_run { forge.find(&tag)? } else { forge.expect(&tag)? };
                         releases.insert(tag.clone(), release.clone());
                         release
                     }
@@ -285,7 +285,7 @@ fn complete(
     expected: Option<&BTreeSet<String>>,
 ) -> Result<Option<Published>> {
     let settings = &plan.config.release;
-    let found = forge.find(unit.tag)?;
+    let found = if session.report.dry_run { forge.find(unit.tag)? } else { forge.expect(unit.tag)? };
     let Some(release) = found else {
         ensure!(session.report.dry_run, "there is no release {}; `sendforth release` makes it", unit.tag);
         session.report.act(format!("make the release {} public", unit.tag), || Ok(()))?;
@@ -297,7 +297,7 @@ fn complete(
         let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
         attach(&mut session.report, forge, &release, &name, &session.git.directory().join(&path), true)?;
     }
-    let release = if session.report.dry_run { release } else { forge.find(unit.tag)?.context("the release is gone")? };
+    let release = if session.report.dry_run { release } else { forge.expect(unit.tag)?.context("the release is gone")? };
     let whole: BTreeSet<&str> =
         release.assets.iter().filter(|attached| attached.complete).map(|attached| attached.asset.name.as_str()).collect();
     let recorded = if release.draft { recorded(forge, plan, unit, &release)? } else { BTreeSet::new() };
