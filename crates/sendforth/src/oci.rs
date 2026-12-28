@@ -2,6 +2,7 @@
 
 use crate::credentials::variable;
 use crate::digest;
+use crate::forge::place::github_token;
 use anyhow::{Context as _, Result, bail, ensure};
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::blocking::Client;
@@ -73,7 +74,7 @@ pub(crate) struct Repository {
     auth: RegistryAuth,
 }
 
-/// The credential for a registry: the one that `docker login` stored, or for GitHub's registry the workflow's own.
+/// The credential for a registry: the one that `docker login` stored, or else the job's own for the registry of GitHub or of its GitLab.
 fn credential(registry: &str) -> Result<RegistryAuth> {
     // Docker knows its own registry by an older address.
     let known = if matches!(registry, "docker.io" | "index.docker.io") { "https://index.docker.io/v1/" } else { registry };
@@ -91,10 +92,17 @@ fn credential(registry: &str) -> Result<RegistryAuth> {
         Err(CredentialRetrievalError::HelperFailure { helper, .. }) => bail!("the credential helper `{helper}` failed for {registry}"),
         Err(error) => bail!("the credential for {registry} cannot be read: {error}"),
     }
-    let token = ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(variable).filter(|_| registry == "ghcr.io");
-    Ok(token.map_or(RegistryAuth::Anonymous, |token| {
-        RegistryAuth::Basic(variable("GITHUB_ACTOR").unwrap_or_else(|| "x-access-token".to_owned()), token)
-    }))
+    Ok(own(registry, github_token(), &variable).map_or(RegistryAuth::Anonymous, |(user, secret)| RegistryAuth::Basic(user, secret)))
+}
+
+/// The credential that a job has for the registry of its own forge. `token` is one for GitHub, and `read` reads the job's variables.
+fn own(registry: &str, token: Option<String>, read: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    if registry == "ghcr.io" {
+        return Some((read("GITHUB_ACTOR").unwrap_or_else(|| "x-access-token".to_owned()), token?));
+    }
+    // GitLab names its registry and the credential for it together.
+    read("CI_REGISTRY").filter(|own| own == registry)?;
+    Some((read("CI_REGISTRY_USER")?, read("CI_REGISTRY_PASSWORD")?))
 }
 
 fn is_local(registry: &str) -> bool {
@@ -267,3 +275,23 @@ impl Repository {
 
 /// The annotation that says what kind of statement a bundle holds.
 const PREDICATE: &str = "dev.sigstore.bundle.predicateType";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jobs_own_credential_goes_only_to_the_registry_of_its_forge() {
+        let gitlab = |name: &str| match name {
+            "CI_REGISTRY" => Some("registry.example.com".to_owned()),
+            "CI_REGISTRY_USER" | "CI_REGISTRY_PASSWORD" => Some(name.to_lowercase()),
+            _ => None,
+        };
+        let pair = |user: &str, secret: &str| Some((user.to_owned(), secret.to_owned()));
+        assert_eq!(own("registry.example.com", None, &gitlab), pair("ci_registry_user", "ci_registry_password"));
+        assert_eq!(own("ghcr.io", Some("token".to_owned()), &gitlab), pair("x-access-token", "token"));
+        // The runners of Gitea and Forgejo have no token for GitHub, whatever its variable holds.
+        assert_eq!(own("ghcr.io", None, &gitlab), None);
+        assert_eq!(own("docker.io", Some("token".to_owned()), &gitlab), None);
+    }
+}

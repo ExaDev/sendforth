@@ -1,6 +1,6 @@
 //! What would stop the installers, the lists of components, the signatures and the images of a release, found before anything is made.
 
-use crate::config::{Build, BuildTarget, MacFormat, MacSignature, Makes};
+use crate::config::{Build, BuildTarget, ForgeKind, MacFormat, MacSignature, Makes};
 use crate::image::{PreparedImage, targets};
 use crate::manifest::Files;
 use crate::plan::Plan;
@@ -67,6 +67,10 @@ pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
     if sign.sigstore.as_ref().is_some_and(|sigstore| sigstore.key.is_none() && !sigstore.log) {
         let problem = "a signature without a key is worth nothing without the log, which proves when it was made".to_owned();
         found.push(Obstacle { file: "sign.sigstore".to_owned(), problem });
+    }
+    if sign.attestations && plan.forge != ForgeKind::Github {
+        let problem = "only GitHub keeps statements of where files were built; `sign.sigstore` works with any forge".to_owned();
+        found.push(Obstacle { file: "sign.attestations".to_owned(), problem });
     }
     if sign.services.as_ref().is_some_and(|services| services.rekor.is_none() && services.timestamp.is_none()) {
         let problem = "it needs `rekor` or `timestamp`, or nothing proves when a signature was made".to_owned();

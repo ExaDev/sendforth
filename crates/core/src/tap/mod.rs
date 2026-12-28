@@ -15,7 +15,7 @@ pub(crate) use manifests::sdkman_platforms;
 pub use manifests::{desktop_entry, snap_manifest};
 
 use crate::build::{self, BuildError, Prepared};
-use crate::config::{Listing, Makes, Taps};
+use crate::config::{ForgeKind, Listing, Makes, Taps};
 use crate::pattern::{Pattern, UnknownPlaceholder};
 use crate::plan::{Plan, Release};
 use crate::target::Os;
@@ -303,6 +303,11 @@ pub fn deliveries(plan: &Plan, assets: &dyn Fn(&str) -> Vec<Asset>) -> Result<Ve
         if listing.pull_request.is_some() && listing.repository.is_none() {
             return Err(context.missing("set `listing.repository` to your fork, from which the pull request is made"));
         }
+        if listing.pull_request.is_some() && plan.forge != ForgeKind::Github {
+            return Err(context.missing(
+                "only a repository on GitHub can propose files with `listing.pull_request`; leave it out, and propose them from `listing.repository` yourself",
+            ));
+        }
         found.push(Delivery { manager: kind, name: name.to_owned(), package, to });
     }
     Ok(found)
@@ -355,7 +360,7 @@ impl<'a> Context<'a> {
 
     /// The page of the release on the forge.
     fn page(&self) -> Option<String> {
-        self.plan.url.as_ref().map(|url| format!("{url}/releases/tag/{}", self.release.tag))
+        self.plan.links().map(|links| links.release(&self.release.tag))
     }
 
     fn asset(&self, name: &str) -> Result<&Asset, TapError> {

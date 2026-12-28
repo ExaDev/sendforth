@@ -1,5 +1,6 @@
 //! The operation that follows a commit through CI.
 
+use crate::forge::place::locate;
 use crate::forge::{CiJob, CiState, open};
 use crate::operation::{Context, Effect, Operation};
 use anyhow::{Context as _, Result};
@@ -45,10 +46,11 @@ impl Operation for Status {
     type Output = Progress;
 
     fn run(input: StatusInput, context: &Context) -> Result<Progress> {
-        let git = context.git()?;
+        let (git, loaded) = context.open()?;
         let commit = git.commit_of(&input.revision).with_context(|| format!("`{}` names no commit", input.revision))?;
         let url = git.address().context("the repository has no remote named `origin` on a forge")?;
-        let jobs = open(&url)?.jobs(&commit)?;
+        let (kind, url) = locate(&loaded.config.forge, &url)?;
+        let jobs = open(kind, &url, &loaded.config.forge)?.jobs(&commit)?;
         Ok(Progress { commit, settled: jobs.iter().all(|job| !matches!(job.state, CiState::Waiting | CiState::Running)), jobs })
     }
 

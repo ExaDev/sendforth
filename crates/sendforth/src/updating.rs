@@ -6,6 +6,7 @@ mod survey;
 
 use crate::checking::{NoInput, problem};
 use crate::digest;
+use crate::forge::place::{github_token, locate};
 use crate::forge::{self, Forge, Proposal, Proposed};
 use crate::git::{Author, Git, Surroundings};
 use crate::operation::{Context, Effect, Operation};
@@ -14,7 +15,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use managers::{Manager, TooYoung};
 use schemars::JsonSchema;
 use sendforth_core::commit::Parser;
-use sendforth_core::config::{Config, Delivery, Ecosystem, Updates};
+use sendforth_core::config::{Config, Delivery, Ecosystem, ForgeKind, Updates};
 
 use sendforth_core::update::plugins::{self, Move, Origin};
 use sendforth_core::update::uses::{self, Target, is_commit, standing, tag_for};
@@ -81,6 +82,8 @@ fn line(update: &Update) -> String {
 
 /// One run.
 struct Run {
+    /// The kind of forge that hosts the repository.
+    kind: ForgeKind,
     git: Git,
     config: Config,
     token: Option<String>,
@@ -116,6 +119,7 @@ impl Run {
             "the configuration names nothing to update; add a table such as `[update.cargo]` for each kind of dependency"
         );
         let url = git.address().context("the repository has no remote named `origin` on a forge")?;
+        let (kind, url) = locate(&config.forge, &url)?;
         let host = url.split('/').take(3).collect::<Vec<_>>().join("/");
         let author = Author::choose(&git, config.commit.author_name.as_deref(), config.commit.author_email.as_deref());
         let git = match &token {
@@ -127,11 +131,13 @@ impl Run {
         let branch = config.commit.branch.clone().or(checked_out);
         let branch = branch.context("this checkout is on no branch; set `commit.branch` to the one to update")?;
         let base = git.commit_of("HEAD").context("the repository has no commit")?;
-        let api_token = token.clone().or_else(forge::github::token);
+        // The versions of actions are looked up on GitHub, which must not get the token of another forge.
+        let api_token = token.clone().filter(|_| kind == ForgeKind::Github).or_else(github_token);
         Ok(Self {
             author,
             report: Report { dry_run, ..Report::default() },
             problems: Vec::new(),
+            kind,
             sources: Sources::new(api_token.as_deref())?,
             now: surroundings.time,
             git,
@@ -238,7 +244,7 @@ impl Run {
 
     /// Opens a pull request for each unit, or brings the one that is open up to date.
     fn propose(&mut self, units: &[Unit], found: &Found) -> Result<()> {
-        let forge = forge::open_as(&self.url, self.token.clone())?;
+        let forge = forge::open_as(self.kind, &self.url, &self.config.forge, self.token.clone())?;
         if !self.report.dry_run {
             forge.check_access()?;
         }

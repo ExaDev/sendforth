@@ -16,7 +16,7 @@ pub struct Signing {
     pub gpg: Option<Gpg>,
     /// Whether to make a minisign signature of each file, `<file>.minisig`. The job needs the secret key file's text in `MINISIGN_PRIVATE_KEY`, and its password in `MINISIGN_PASSWORD` if it has one.
     pub minisign: bool,
-    /// Whether to give the forge a signed statement of which workflow built each file and image, and one for each list of components. `gh attestation verify` checks them.
+    /// Whether to give the forge a signed statement of which workflow built each file and image, and one for each list of components. `gh attestation verify` checks them, and only GitHub keeps them.
     pub attestations: bool,
     /// The Sigstore services that sign without a stored key, when they are not the public ones.
     #[serde(skip_serializing_if = "Option::is_none")]

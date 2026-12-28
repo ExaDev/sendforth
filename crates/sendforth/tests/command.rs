@@ -13,7 +13,7 @@ impl Repository {
     fn new() -> Self {
         let repository = Self(tempfile::tempdir().unwrap());
         repository.git(&["init", "--quiet", "--initial-branch=main"]);
-        repository.git(&["remote", "add", "origin", "https://user:secret@example.com/o/demo.git"]);
+        repository.git(&["remote", "add", "origin", "https://user:secret@github.com/o/demo.git"]);
         repository
     }
 
@@ -80,7 +80,7 @@ fn a_plan_is_the_same_as_data_text_and_file() {
     let plan = repository.json(&["plan", "--output", "plan.json"]);
     assert_eq!(
         (&plan["releases"][0]["tag"], &plan["url"], &plan["branch"]),
-        (&"v1.3.0".into(), &"https://example.com/o/demo".into(), &"main".into())
+        (&"v1.3.0".into(), &"https://github.com/o/demo".into(), &"main".into())
     );
     assert_eq!(plan["head"], repository.git(&["rev-parse", "HEAD"]).as_str());
     let written: Value = serde_json::from_str(&std::fs::read_to_string(repository.path().join("plan.json")).unwrap()).unwrap();
@@ -105,7 +105,7 @@ fn next_and_identity_print_one_value_for_a_script_to_read() {
 fn notes_are_markdown_with_links() {
     let text = released().text(&["notes"]);
     assert!(text.starts_with("## Features\n\n- **api:** add a thing (#3) (["), "{text}");
-    assert!(text.ends_with("[Full changes](https://example.com/o/demo/compare/v1.2.0...v1.3.0)\n"), "{text}");
+    assert!(text.ends_with("[Full changes](https://github.com/o/demo/compare/v1.2.0...v1.3.0)\n"), "{text}");
 }
 
 #[test]

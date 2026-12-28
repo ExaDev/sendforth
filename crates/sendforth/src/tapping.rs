@@ -6,6 +6,7 @@ pub use stores::nupkg;
 
 use crate::forge::Forge;
 use crate::forge::contribution::Contribution;
+use crate::forge::place::{Place, github_token, place};
 use crate::git::{Author, Content, Git};
 use crate::operation::{Context, Effect, Operation};
 use crate::releasing::is_newest;
@@ -14,6 +15,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
 use sendforth_core::channel::Track;
+use sendforth_core::config::ForgeKind;
 use sendforth_core::plan::Plan;
 use sendforth_core::tap::{self, Asset, Delivery, Destination, File, MANAGERS, Proposal};
 use serde::{Deserialize, Serialize};
@@ -161,14 +163,16 @@ fn assets(forge: &dyn Forge, plan: &Plan, dry_run: bool) -> Result<BTreeMap<Stri
     Ok(assets)
 }
 
-/// The address of the forge that has the repository at `url`.
-pub(crate) fn host(url: Option<&str>) -> Result<String> {
-    let url = url.context("the repository has no remote named `origin` on a forge")?;
-    Ok(url.split('/').take(3).collect::<Vec<_>>().join("/"))
+/// Where the repository of the plan is. Every other one that it names is on the same server.
+fn home(plan: &Plan) -> Result<Place> {
+    let url = plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
+    place(plan.forge, url, &plan.config.forge)
 }
 
-fn check_repository(name: &str) -> Result<()> {
-    ensure!(name.split('/').count() == 2, "`{name}` is not a repository; write it as `owner/name`");
+fn check_repository(forge: ForgeKind, name: &str) -> Result<()> {
+    // A project of GitLab can be in a group of a group.
+    let parts = name.split('/').count();
+    ensure!(parts == 2 || (parts > 2 && forge == ForgeKind::Gitlab), "`{name}` is not a repository; write it as `owner/name`");
     Ok(())
 }
 
@@ -179,13 +183,13 @@ pub(crate) fn tap_token() -> Option<String> {
 
 /// Asks another repository to take the files.
 fn propose(session: &mut Session, fork: &str, proposal: &Proposal, branch: &str, files: &[File]) -> Result<()> {
-    check_repository(fork)?;
-    check_repository(&proposal.repository)?;
-    let host = host(session.plan.url.as_deref())?;
+    let home = home(&session.plan)?;
+    check_repository(home.kind, fork)?;
+    check_repository(home.kind, &proposal.repository)?;
     let own = tap_token();
     // Any token may look, and GitHub answers few questions without one.
-    let token = own.clone().or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|token| !token.is_empty()));
-    let contribution = Contribution { host: &host, fork, branch, proposal, files, token };
+    let token = own.clone().or_else(github_token);
+    let contribution = Contribution { home: &home, fork, branch, proposal, files, token };
     let action = format!("ask {} to take {}", proposal.repository, listed(files));
     if contribution.is_done()? {
         session.report.already(action);
@@ -212,7 +216,7 @@ fn push(session: &mut Session, repository: Option<&str>, files: &[(String, File)
     let scratch = tempfile::tempdir()?;
     let (git, remote, branch) = match repository {
         None => (session.git.clone(), "origin".to_owned(), session.branch()?.to_owned()),
-        Some(repository) => elsewhere(&host(plan.url.as_deref())?, repository, scratch.path(), tap_token().as_deref())?,
+        Some(repository) => elsewhere(&home(&plan)?, repository, scratch.path(), tap_token().as_deref())?,
     };
     let mut releases: Vec<String> = Vec::new();
     for unit in plan.units() {
@@ -228,9 +232,10 @@ fn push(session: &mut Session, repository: Option<&str>, files: &[(String, File)
     target.bring_up_to_date(&mut session.report, &files, &place, &message, &author)
 }
 
-/// An empty clone in `scratch`, the address and the default branch of another repository of the forge at `host`.
-pub(crate) fn elsewhere(host: &str, repository: &str, scratch: &Path, token: Option<&str>) -> Result<(Git, String, String)> {
-    check_repository(repository)?;
+/// An empty clone in `scratch`, the address and the default branch of another repository on the server of `home`.
+pub(crate) fn elsewhere(home: &Place, repository: &str, scratch: &Path, token: Option<&str>) -> Result<(Git, String, String)> {
+    check_repository(home.kind, repository)?;
+    let host = &home.server;
     let git = Git::bare(scratch);
     git.run(["init", "--quiet", "--bare"], &[])?;
     let git = if let Some(token) = token { git.with_token(host, token) } else { git };

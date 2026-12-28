@@ -11,7 +11,7 @@ use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
 use sendforth_core::channel;
-use sendforth_core::config::Config;
+use sendforth_core::config::{Config, ForgeKind};
 use sendforth_core::notes;
 use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
 use sendforth_core::plugin::PluginStep;
@@ -19,6 +19,7 @@ use sendforth_core::template::{self, Template, Templates};
 use sendforth_core::unit::Unit;
 use sendforth_core::version::Bump;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::fmt::{self, Display, Formatter};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,15 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
             Err(error) => notes.push(format!("could not see whether the release of {tags} is finished: {error:#}")),
         }
     }
+    if let Some(url) = repository.url.as_deref().filter(|_| repository.forge == ForgeKind::Git)
+        && loaded.config.forge.kind.is_none()
+        && loaded.config.release.enabled
+    {
+        let host = url.split('/').nth(2).unwrap_or(url);
+        notes.push(format!(
+            "{host} is not a forge that sendforth knows, so tags are made and no release page; if it is one, set `forge.kind` and `forge.url`, and otherwise `forge.kind = \"git\"`"
+        ));
+    }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
     let mut plan = complete(&git, &mut repository, &loaded.config)?;
     let used = loaded.file.as_deref().unwrap_or_default();
@@ -101,10 +111,11 @@ fn templates(directory: &Path, config: &Config) -> Result<Templates> {
 fn is_unfinished(git: &Git, repository: &Repository, plan: &Plan) -> Result<bool> {
     let units = plan.units();
     let is_tagged = |tag: &str| repository.tags.iter().any(|made| made.name == tag && made.planned.as_ref() == Some(&repository.head));
-    if !plan.config.release.enabled || units.is_empty() || !units.iter().all(|unit| is_tagged(unit.tag)) {
+    if !plan.has_release_pages() || units.is_empty() || !units.iter().all(|unit| is_tagged(unit.tag)) {
         return Ok(false);
     }
-    let forge = forge::open(plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?)?;
+    let url = plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
+    let forge = forge::open(plan.forge, url, &plan.config.forge)?;
     let expected = expected(plan)?;
     for unit in &units {
         // Without a token that may write, a draft looks as if it did not exist. Both are unfinished.
@@ -147,33 +158,65 @@ pub struct PlanInput {
     /// Also write the plan to this file, for the steps that carry it out.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
-    /// Also set the outputs of this GitHub Actions step: `release`, `build` and `publish` say whether there is anything to do, `promote` whether a merge has brought versions from another channel, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
+    /// Also set the outputs of this step of GitHub, Gitea or Forgejo Actions: `release`, `build` and `publish` say whether there is anything to do, `promote` whether a merge has brought versions from another channel, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
     #[arg(long)]
     github_output: bool,
+    /// Also write the same facts to this file as variables for later GitLab jobs, such as `SENDFORTH_RELEASE`. The job names it under `artifacts:reports:dotenv`.
+    #[arg(long, value_name = "FILE")]
+    gitlab_output: Option<PathBuf>,
+    /// Also write a GitLab child pipeline to this file, with a job for each build. Each extends the job `.sendforth-build` in `.gitlab/sendforth-build.yml`, and gets `SENDFORTH_BUILD` and `SENDFORTH_TARGET`.
+    #[arg(long, value_name = "FILE")]
+    gitlab_pipeline: Option<PathBuf>,
 }
 
-/// Sets outputs of the running GitHub Actions step.
+/// Sets outputs of the running step of GitHub Actions, or of a service that works like it.
 pub(crate) fn set_outputs(outputs: &[(&str, String)]) -> Result<()> {
-    let path =
-        std::env::var_os("GITHUB_OUTPUT").context("`--github-output` works only in a step of GitHub Actions, which sets GITHUB_OUTPUT")?;
+    let path = std::env::var_os("GITHUB_OUTPUT")
+        .context("`--github-output` works only in a step of GitHub, Gitea or Forgejo Actions, which set GITHUB_OUTPUT")?;
     let text: String = outputs.iter().map(|(name, value)| format!("{name}={value}\n")).collect();
     std::fs::OpenOptions::new().append(true).create(true).open(path)?.write_all(text.as_bytes())?;
     Ok(())
 }
 
-fn write_outputs(plan: &Plan) -> Result<()> {
+/// What a CI service may want to know about a plan, by name.
+fn outputs(plan: &Plan) -> Vec<(&'static str, String)> {
     let has_plugin = plan.plugins.iter().any(|plugin| plugin.steps.contains(&PluginStep::Publish)) && plan.pending().next().is_some();
     let mut outputs = vec![
         ("release", (!plan.releases.is_empty()).to_string()),
         ("build", (!plan.jobs.is_empty()).to_string()),
         ("publish", (has_plugin || plan.pending().chain(&plan.promotions).any(|release| release.package.published)).to_string()),
         ("promote", (!plan.promotions.is_empty()).to_string()),
-        ("matrix", serde_json::json!({ "include": plan.jobs }).to_string()),
     ];
     if let [unit] = plan.units().as_slice() {
         outputs.extend([("tag", unit.tag.to_owned()), ("version", unit.version.to_string())]);
     }
+    outputs
+}
+
+fn write_outputs(plan: &Plan) -> Result<()> {
+    let mut outputs = outputs(plan);
+    outputs.insert(4, ("matrix", json!({ "include": plan.jobs }).to_string()));
     set_outputs(&outputs)
+}
+
+/// The GitLab pipeline with a job for each build of the plan. GitLab reads YAML, which JSON is a part of.
+fn child_pipeline(plan: &Plan) -> Value {
+    let mut pipeline = Map::new();
+    if plan.jobs.is_empty() {
+        // GitLab refuses a pipeline without a job.
+        pipeline.insert("nothing-to-build".to_owned(), json!({ "script": ["true"] }));
+        return Value::Object(pipeline);
+    }
+    pipeline.insert("include".to_owned(), json!([{ "local": "/.gitlab/sendforth-build.yml" }]));
+    for job in &plan.jobs {
+        let settings = json!({
+            "extends": ".sendforth-build",
+            "tags": [job.runner],
+            "variables": { "SENDFORTH_BUILD": job.build, "SENDFORTH_TARGET": job.target },
+        });
+        pipeline.insert(format!("{} {}", job.build, job.target), settings);
+    }
+    Value::Object(pipeline)
 }
 
 /// A plan, displayed for people.
@@ -196,6 +239,15 @@ impl Operation for MakePlan {
         }
         if input.github_output {
             write_outputs(&plan)?;
+        }
+        let write =
+            |path: PathBuf, text: String| std::fs::write(&path, text).with_context(|| format!("{} cannot be written", path.display()));
+        if let Some(path) = input.gitlab_output {
+            let line = |(name, value): (&str, String)| format!("SENDFORTH_{}={value}\n", name.to_uppercase());
+            write(path, outputs(&plan).into_iter().map(line).collect())?;
+        }
+        if let Some(path) = input.gitlab_pipeline {
+            write(path, format!("{:#}\n", child_pipeline(&plan)))?;
         }
         Ok(PlanReport(plan))
     }

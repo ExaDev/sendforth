@@ -127,6 +127,7 @@ mod tests {
         let repository = Repository {
             name: "sendforth".to_owned(),
             url: Some("https://github.com/o/sendforth".to_owned()),
+            forge: sendforth_core::config::ForgeKind::Github,
             branch: None,
             head: commit.id.clone(),
             time: 0,

@@ -7,6 +7,7 @@ use crate::operation::Context;
 use crate::plugins;
 use anyhow::{Context as _, Result, bail, ensure};
 use schemars::JsonSchema;
+use sendforth_core::config::ForgeKind;
 use sendforth_core::plan::{FORMAT, Plan};
 use sendforth_core::plugin::{Call, PluginStep};
 pub use sendforth_core::plugin::{Step, StepOutcome};
@@ -117,7 +118,7 @@ impl Session {
     /// The forge that hosts the repository.
     pub fn forge(&self) -> Result<Box<dyn Forge>> {
         let url = self.plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
-        forge::open(url)
+        forge::open(self.plan.forge, url, &self.plan.config.forge)
     }
 
     /// The branch that releases are made from.
@@ -166,7 +167,7 @@ impl Session {
             also.extend(hooks::run(self.git.directory(), command, &self.plan, &self.plan_file, step, &more).err());
         }
         also.extend(plugins::failed(self.git.directory(), &self.plan, step, &reason).err());
-        if self.plan.config.release.failure_issue {
+        if self.plan.config.release.failure_issue && self.plan.forge != ForgeKind::Git {
             let tags = self.plan.units().iter().map(|unit| unit.tag.to_owned()).collect::<Vec<_>>().join(", ");
             let text = format!("`sendforth {step}` failed while releasing {tags} from {}:\n\n```text\n{reason}\n```\n", self.plan.head);
             also.extend(self.forge().and_then(|forge| forge.report(FAILURE_TITLE, &text)).err());

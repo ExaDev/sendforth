@@ -1,6 +1,6 @@
 # sendforth
 
-> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the GitHub release with its assets, publishes to package registries, and gives package managers such as Homebrew, WinGet and the AUR their files.
+> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the release with its assets on GitHub, GitLab, Gitea or Forgejo, publishes to package registries, and gives package managers such as Homebrew, WinGet and the AUR their files.
 > Rust
 
 **Status: in development.** A feature that this file calls "planned" does not work yet. The [releases](https://github.com/ExaDev/sendforth/releases) say what is out.
@@ -83,8 +83,8 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
 | An `.msi`, and programs signed by a command of yours | `build.<name>.windows` | a Windows runner with [WiX](https://wixtoolset.org) 5 |
 | SPDX or CycloneDX lists of what a program is made of | `build.<name>.sbom` | |
 | Sigstore, OpenPGP or minisign signatures | `sign` | `id-token: write`, or a key |
-| Attestations that `gh attestation verify` checks | `sign.attestations` | `id-token: write` and `attestations: write` |
-| Container images for several platforms | `images.<name>` | `packages: write` for `ghcr.io`, or `docker login`; in the job that signs them too |
+| Attestations that `gh attestation verify` checks | `sign.attestations` | GitHub, with `id-token: write` and `attestations: write` |
+| Container images for several platforms | `images.<name>` | `packages: write` for `ghcr.io`, a job on GitLab for its own registry, or `docker login`; in the job that signs them too |
 
 Two more steps, which come before `finalise`, make the signatures, attestations and images. `finalise` keeps the release a draft until all of them are there. Give the job that signs no source and no compiler, as [this repository](.github/workflows/release.yml) does.
 
@@ -110,7 +110,7 @@ Secrets come only from environment variables. A step looks for all of them befor
 
 [GoFish is archived](https://github.com/fishworks/gofish), and the files are for people who still have it.
 
-sendforth opens a pull request on another project's repository only when the configuration names that repository:
+sendforth opens a pull request on another project's repository only when the configuration names that repository, and only from a repository on GitHub:
 
 ```toml
 [taps.winget.demo]
@@ -148,6 +148,22 @@ print(plan.releases[0].tag)
 buildscript { dependencies { classpath files("sendforth-<version>.jar") } }
 apply plugin: "io.exadev.sendforth"
 ```
+
+### Forges
+
+GitHub, GitLab, Codeberg and Gitea's own server are known by their addresses, and the CI service of a server of your own names it. Elsewhere, say what it is:
+
+```toml
+[forge]
+kind = "forgejo"
+url = "https://git.example.com"
+```
+
+The token is in `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN` or `FORGEJO_TOKEN`. A job on GitLab, Gitea or Forgejo can use its own, though on GitLab that one cannot comment on issues or open merge requests. Any other git server gets versions, tags and changelogs, and no release page.
+
+GitLab has no drafts. The files of a release wait in the project's package registry, where whoever may read the project can see them, and the release appears once all of them are there.
+
+In a workflow of Gitea or Forgejo, `plan --github-output` works as on GitHub, and each target needs the label of a `runner`. In GitLab CI, `plan --gitlab-output build.env` writes the same facts for a `dotenv` report, and `plan --gitlab-pipeline child.yml` a child pipeline with a job for each target, which extends the job `.sendforth-build` in `.gitlab/sendforth-build.yml`.
 
 ### Versions
 
