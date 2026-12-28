@@ -13,6 +13,7 @@ use sendforth_core::config::{Checksums, CommitMode, CommitPer, Ecosystem, Moving
 use sendforth_core::manifest::Files;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
+use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::unit::Unit;
 use sendforth_core::{changelog, filter, manifest, rewrite, tap, template};
 use serde::{Deserialize, Serialize};
@@ -124,19 +125,26 @@ fn write_units(session: &mut Session, units: &[Unit<'_>]) -> Result<BTreeSet<Str
     let mut files = working_files(&git, &plan)?;
     // An earlier step may have written some of them already, so the last commit says which files the release changes.
     let mut committed = committed_files(&git, &plan, &files)?;
-    let written = rewrite::rewrite(&plan, &releases, &mut committed)?.into_iter().collect();
+    let mut written = rewrite::rewrite(&plan, &releases, &mut committed)?;
     for path in rewrite::rewrite(&plan, &releases, &mut files)? {
         let text = files.get(&path).cloned().flatten().unwrap_or_default();
         session.report.act(format!("write the new versions into {path}"), || Ok(std::fs::write(git.directory().join(&path), text)?))?;
     }
     session.hooks("prepared", &plan.config.hooks.prepared, &[])?;
+    let tags: Vec<String> = units.iter().map(|unit| unit.tag.to_owned()).collect();
+    for file in session.plugins(PluginStep::Prepare, |plan| Call::Prepare { plan, tags: tags.clone() })? {
+        let path = manifest::join("", &file).filter(|_| !Path::new(&file).is_absolute());
+        let path = path.with_context(|| format!("a plugin wrote {file}, which is not a path from the repository's root"))?;
+        ensure!(session.report.dry_run || git.directory().join(&path).exists(), "a plugin says that it wrote {path}, which does not exist");
+        written.insert(path);
+    }
     Ok(written)
 }
 
-/// Writes every version of the plan into the manifests, for a build.
-pub(crate) fn write_manifests(session: &mut Session) -> Result<()> {
+/// Writes every version of the plan into the manifests, for a build, and returns the files that this and the plugins changed.
+pub(crate) fn write_manifests(session: &mut Session) -> Result<BTreeSet<String>> {
     let plan = session.plan.clone();
-    write_units(session, &plan.units()).map(|_| ())
+    write_units(session, &plan.units())
 }
 
 /// Writes the versions of the units with these tags and their changelogs into the working tree, runs the hooks around them, and returns the files it wrote.
@@ -227,7 +235,7 @@ impl Operation for MakeRelease {
                     }
                 }
             }
-            Ok(())
+            session.plugins(PluginStep::Release, |plan| Call::Release { plan }).map(|_| ())
         })
     }
 }
@@ -344,7 +352,7 @@ fn tag(session: &mut Session) -> Result<bool> {
         // The other steps go by the plan, so a tag that they do not know of would be released without its files.
         ensure!(
             settings.mode != CommitMode::PullRequest || parent == *tip,
-            "the hooks change files that the merged pull request has already; they have to write the same each time"
+            "a hook or a plugin changes files that the merged pull request has already; it has to write the same each time"
         );
         session.hooks("before_tag", &plan.config.hooks.before_tag, &[])?;
     }

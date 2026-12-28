@@ -17,6 +17,9 @@ pub struct Document {
     pub preamble: Option<String>,
     /// The sections that hold something, in order.
     pub sections: Vec<Part>,
+    /// Markdown that plugins add below the sections.
+    #[serde(default)]
+    pub added: Vec<String>,
     /// The page that compares this release with the one before it.
     pub compare: Option<String>,
 }
@@ -113,7 +116,8 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![Lines { scope: None, lines: updated }] });
     }
     let compare = url.zip(unit.previous()).map(|(url, previous)| format!("{url}/compare/{previous}...{}", unit.tag));
-    Document { preamble: settings.preamble.clone(), sections, compare }
+    let added = unit.releases.iter().flat_map(|release| release.added.iter().cloned()).collect();
+    Document { preamble: settings.preamble.clone(), sections, added, compare }
 }
 
 fn holds(section: &Section, entry: &Entry) -> bool {
@@ -212,6 +216,10 @@ impl Document {
                 }
                 group.lines.iter().try_for_each(|line| line.fmt(formatter))?;
             }
+        }
+        for text in &self.added {
+            gap(formatter)?;
+            writeln!(formatter, "{}", text.trim_end())?;
         }
         if let Some(compare) = &self.compare {
             gap(formatter)?;

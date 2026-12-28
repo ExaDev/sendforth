@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod operation;
 pub mod packing;
 pub mod planning;
+mod plugins;
 mod promoting;
 pub mod registry;
 pub mod releasing;

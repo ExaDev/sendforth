@@ -5,7 +5,7 @@ use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::releasing::is_proposal;
 use crate::tapping::is_behind;
-use crate::{forge, promoting, registry};
+use crate::{forge, plugins, promoting, registry};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use schemars::JsonSchema;
@@ -14,6 +14,7 @@ use sendforth_core::channel;
 use sendforth_core::config::Config;
 use sendforth_core::notes;
 use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
+use sendforth_core::plugin::PluginStep;
 use sendforth_core::template::{self, Template, Templates};
 use sendforth_core::unit::Unit;
 use sendforth_core::version::Bump;
@@ -48,8 +49,8 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
             repository.branch.as_ref().map_or_else(|| "this checkout is on none".to_owned(), |name| format!("`{name}` is none of them"));
         notes.push(format!("releases are made from the branches that `branches` names, and {branch}, so there is nothing to release"));
     }
-    if let Some(before) = repository.before_release(&channel::channel(&repository, &loaded.config)?) {
-        let made = plan::plan(&before, &loaded.config)?;
+    if let Some(mut before) = repository.before_release(&channel::channel(&repository, &loaded.config)?) {
+        let made = plugins::plan(git.directory(), &mut before, &loaded.config)?;
         let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
         match is_unfinished(&git, &repository, &made) {
             Ok(true) => {
@@ -61,7 +62,7 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
         }
     }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
-    let mut plan = complete(&git, &repository, &loaded.config)?;
+    let mut plan = complete(&git, &mut repository, &loaded.config)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
@@ -70,9 +71,9 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
     Ok(Draft { repository, plan, notes })
 }
 
-/// The plan of `repository`, which `git` has checked out, with the templates that the configuration names.
-pub(crate) fn complete(git: &Git, repository: &Repository, config: &Config) -> Result<Plan> {
-    let mut plan = plan::plan(repository, config)?;
+/// The plan of `repository`, which `git` has checked out, with what the plugins ask for and the templates that the configuration names.
+pub(crate) fn complete(git: &Git, repository: &mut Repository, config: &Config) -> Result<Plan> {
+    let mut plan = plugins::plan(git.directory(), repository, config)?;
     plan.templates = templates(git.directory(), config)?;
     plan.templates.check(&plan)?;
     if is_proposal(git, &plan)? {
@@ -161,10 +162,11 @@ pub(crate) fn set_outputs(outputs: &[(&str, String)]) -> Result<()> {
 }
 
 fn write_outputs(plan: &Plan) -> Result<()> {
+    let has_plugin = plan.plugins.iter().any(|plugin| plugin.steps.contains(&PluginStep::Publish)) && plan.pending().next().is_some();
     let mut outputs = vec![
         ("release", (!plan.releases.is_empty()).to_string()),
         ("build", (!plan.jobs.is_empty()).to_string()),
-        ("publish", plan.pending().chain(&plan.promotions).any(|release| release.package.published).to_string()),
+        ("publish", (has_plugin || plan.pending().chain(&plan.promotions).any(|release| release.package.published)).to_string()),
         ("promote", (!plan.promotions.is_empty()).to_string()),
         ("matrix", serde_json::json!({ "include": plan.jobs }).to_string()),
     ];
@@ -215,6 +217,7 @@ impl Display for Reason<'_> {
         match self.0 {
             Cause::Commits { bump } => write!(formatter, "its commits call for a {} release", bump_name(*bump)),
             Cause::Dependency { package } => write!(formatter, "it depends on {package}, which releases"),
+            Cause::Plugin { plugin, reason } => write!(formatter, "the plugin {plugin} asks for it: {reason}"),
             Cause::Group { group, member } => write!(formatter, "it is in the group {group} with {member}, which releases"),
         }
     }
@@ -406,8 +409,8 @@ impl Operation for Identity {
     type Output = BuildIdentity;
 
     fn run(input: PackageInput, context: &Context) -> Result<BuildIdentity> {
-        let (repository, loaded) = context.read("HEAD")?;
-        let plan = plan::plan(&repository, &loaded.config)?;
+        let (mut repository, loaded) = context.read("HEAD")?;
+        let plan = plugins::plan(context.git()?.directory(), &mut repository, &loaded.config)?;
         select(&plan, input.package.as_deref())?;
         let next = |id: &str| plan.releases.iter().find(|release| release.package.id == id).map(|release| release.version.clone());
         let packages = plan::tagged_at_head(&repository, &loaded.config)?

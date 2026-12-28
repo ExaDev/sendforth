@@ -3,6 +3,7 @@
 use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, Makes};
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
+use crate::plugin::PluginStep;
 use crate::target::{Arch, Os, Target, UnknownTarget};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ pub struct Job {
     pub commit: Option<String>,
 }
 
-/// What a job made, for a tool whose files only the tool itself names. `build` writes one beside the files, `upload` attaches it to the draft, and `finalise` checks the draft against it and takes it away.
+/// What a job made, where only the tool or a plugin itself names its files. `build` writes one beside the files, `upload` attaches it to the draft, and `finalise` checks the draft against it and takes it away.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -161,6 +162,8 @@ pub struct Prepared<'a> {
     /// The archive's name without its extension, which is also the directory in it.
     pub stem: String,
     checksums: Checksums,
+    /// Whether a plugin adds files to it.
+    extended: bool,
 }
 
 impl<'a> Prepared<'a> {
@@ -176,7 +179,9 @@ impl<'a> Prepared<'a> {
         let package = package_of(name, build, &ids)?;
         let release = plan.versions().find(|release| release.package.id == package).ok_or_else(unknown)?;
         let target = Target::parse(triple).map_err(|source| BuildError::Target { build: name.clone(), source })?;
-        let mut prepared = Self { name, build, release, target, stem: String::new(), checksums: plan.config.release.checksums };
+        let extended = plan.plugins.iter().any(|plugin| plugin.steps.contains(&PluginStep::Build));
+        let checksums = plan.config.release.checksums;
+        let mut prepared = Self { name, build, release, target, stem: String::new(), checksums, extended };
         prepared.stem = prepared.render(&build.archive.name)?;
         Ok(prepared)
     }
@@ -287,7 +292,7 @@ impl<'a> Prepared<'a> {
     /// The file name of the [`Record`] of what the job made, or `None` when [`Self::assets`] knows that beforehand.
     #[must_use]
     pub fn record(&self) -> Option<String> {
-        (self.build.makes() == Makes::Unknown).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
+        (self.extended || self.build.makes() == Makes::Unknown).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
     }
 
     /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel, of a source RPM or of a build made by commands.

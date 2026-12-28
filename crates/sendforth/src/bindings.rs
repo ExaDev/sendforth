@@ -37,7 +37,8 @@ pub fn plan(directory: String) -> Result<Plan, Failure> {
 pub fn plan_with(directory: String, config: Config) -> Result<Plan, Failure> {
     let planned = || -> anyhow::Result<Plan> {
         let git = Git::open(Path::new(&directory))?;
-        planning::complete(&git, &git.repository("HEAD", &config, &Surroundings::read()?)?, &config)
+        let mut repository = git.repository("HEAD", &config, &Surroundings::read()?)?;
+        planning::complete(&git, &mut repository, &config)
     };
     Ok(planned()?)
 }

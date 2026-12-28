@@ -173,7 +173,8 @@ impl Git {
         let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
         let time = surroundings.time;
         let (commits, absent) = (Vec::new(), Vec::new());
-        let unread = Repository { name, url, branch, head, time, graph, tags: before, branches, commits, files, absent };
+        let (requests, added) = (Vec::new(), Vec::new());
+        let unread = Repository { name, url, branch, head, time, graph, tags: before, branches, commits, files, absent, requests, added };
         let commits = self.commits(&plan::unreleased(&unread, config)?)?;
         Ok(Repository { tags, commits, ..unread })
     }
