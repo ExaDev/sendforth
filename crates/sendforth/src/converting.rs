@@ -367,7 +367,8 @@ mod tests {
     fn a_rule_that_hid_breaking_changes_is_pointed_out() {
         let noted = |rules: Value| {
             let mut notes = Vec::new();
-            convert(&json!({ "plugins": [["@semantic-release/commit-analyzer", { "releaseRules": rules }]] }), &mut notes);
+            let source = json!({ "plugins": [["@semantic-release/commit-analyzer", { "releaseRules": rules }]] });
+            assert_eq!(convert(&source, &mut notes)["versioning"]["types"]["refactor"], "patch");
             notes.iter().any(|note| note.contains("breaking change of the type refactor"))
         };
         assert!(noted(json!([{ "type": "refactor", "release": "patch" }])));
