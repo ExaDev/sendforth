@@ -1,12 +1,13 @@
 #:schema https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json
 
-# The tag leads to a commit of its own, which holds the action and the new versions. Neither is on `main`.
+# The tag leads to a commit of its own, which holds the new versions, the action, the Go module and the Swift package. None of them is on `main`.
 [commit]
 mode = "detached"
-files = ["action.yml"]
+files = ["action.yml", "go.mod", "go.sum", "*.go", "Package.swift", "Sources/**", "FFI/**"]
 
+# They hold the digests of the release's files, so they are made when those are there.
 [hooks]
-prepared = ["cargo run --quiet --package packaging"]
+before_commit = ["cargo run --quiet --package packaging -- tag"]
 before_public = ["cargo run --quiet --package packaging -- check"]
 
 [build.sendforth]
@@ -27,6 +28,22 @@ files = ["LICENSE", "README.md"]
 formats = ["deb", "rpm", "apk"]
 maintainer = "ExaDev <noreply@github.com>"
 depends = ["git"]
+
+# The library for other languages, and the parts of their packages that only its platform can make.
+[build.library]
+package = "sendforth"
+kind = "command"
+directory = "."
+run = ["cargo run --quiet --package packaging -- library"]
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  # The oldest runners there are, because the library needs the glibc of the one that builds it or a newer one.
+  { target = "aarch64-unknown-linux-gnu", runner = "ubuntu-22.04-arm" },
+  { target = "x86_64-unknown-linux-gnu", runner = "ubuntu-22.04" },
+  "aarch64-pc-windows-msvc",
+  "x86_64-pc-windows-msvc",
+]
 
 [sign]
 attestations = true
