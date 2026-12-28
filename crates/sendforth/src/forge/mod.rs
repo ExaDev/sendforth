@@ -1,10 +1,14 @@
 //! Releases, issues and pull requests on the service that hosts the repository.
 
 pub mod contribution;
+pub mod gitea;
 pub mod github;
+pub mod gitlab;
+pub mod place;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use schemars::JsonSchema;
+use sendforth_core::config::{ForgeKind, ForgeSettings};
 use sendforth_core::tap::Asset;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -16,16 +20,18 @@ const LISTED_AFTER: [u64; 5] = [1, 2, 4, 8, 16];
 /// A release on a forge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
-    /// The forge's own id for it.
+    /// The forge's own id for it. Zero on a forge that knows releases by their tags.
     pub id: u64,
-    /// Whether only the repository's maintainers can see it.
+    /// The tag it belongs to.
+    pub tag: String,
+    /// The title it shows.
+    pub title: String,
+    /// Whether it is still kept from the public.
     pub draft: bool,
-    /// Whether the forge says that it is not for everyone.
-    pub prerelease: bool,
+    /// Whether the forge says that it is not for everyone. `None` on a forge that says nothing about that.
+    pub prerelease: Option<bool>,
     /// Its page.
     pub url: String,
-    /// Its title.
-    pub title: String,
     /// The notes it shows.
     pub body: String,
     /// The files attached to it.
@@ -48,6 +54,8 @@ pub struct Attached {
 pub struct Content {
     /// The tag it belongs to.
     pub tag: String,
+    /// The commit to put the tag on when it does not exist.
+    pub commit: String,
     /// The title.
     pub title: String,
     /// The notes.
@@ -115,22 +123,69 @@ pub enum CiState {
     Skipped,
 }
 
+/// A milestone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Milestone {
+    /// The forge's own id for it.
+    pub id: u64,
+    /// Whether it is open.
+    pub open: bool,
+}
+
+/// An issue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Ticket {
+    /// What its tracker calls it, such as `12` or `DEMO-12`.
+    pub key: String,
+    /// Its title.
+    pub title: String,
+    /// Its page.
+    pub url: String,
+    /// Its labels on a forge, or its status in a tracker that has one.
+    pub states: Vec<String>,
+}
+
 /// The forge that hosts the repository at `url`.
 ///
 /// # Errors
 ///
-/// Fails when the address is not one of a repository on a forge that sendforth knows.
-pub fn open(url: &str) -> Result<Box<dyn Forge>> {
-    open_as(url, None)
+/// Fails when the address is not one of a repository on a forge, or nothing but the address itself names the server.
+pub fn open(kind: ForgeKind, url: &str, settings: &ForgeSettings) -> Result<Box<dyn Forge>> {
+    open_as(kind, url, settings, None)
 }
 
 /// The forge that hosts the repository at `url`, with this credential in place of the one in the environment.
 ///
 /// # Errors
 ///
-/// Fails when the address is not one of a repository on a forge that sendforth knows.
-pub fn open_as(url: &str, token: Option<String>) -> Result<Box<dyn Forge>> {
-    Ok(Box::new(github::GitHub::open(url, token)?))
+/// Fails when the address is not one of a repository on a forge, or nothing but the address itself names the server.
+pub fn open_as(kind: ForgeKind, url: &str, settings: &ForgeSettings, token: Option<String>) -> Result<Box<dyn Forge>> {
+    if kind == ForgeKind::Git {
+        let host = url.split('/').nth(2).unwrap_or(url);
+        bail!("{host} is not a forge that sendforth knows; if it is one, set `forge.kind` and `forge.url`");
+    }
+    let place = place::place(kind, url, settings)?;
+    Ok(match kind {
+        ForgeKind::Gitlab => Box::new(gitlab::GitLab::open(&place, token)?),
+        ForgeKind::Gitea | ForgeKind::Forgejo => Box::new(gitea::Gitea::open(&place, token)?),
+        ForgeKind::Github | ForgeKind::Git => Box::new(github::GitHub::open(&place, token)?),
+    })
+}
+
+/// The name that a file is attached under.
+fn name_of(file: &Path) -> Result<&str> {
+    file.file_name().and_then(|name| name.to_str()).with_context(|| format!("{} has no usable name", file.display()))
+}
+
+/// The media type of an asset, by its extension.
+fn media_type(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("gz" | "tgz") => "application/gzip",
+        Some("zip" | "whl") => "application/zip",
+        Some("json") => "application/json",
+        Some("sha256" | "txt" | "SHA256SUMS") => "text/plain",
+        _ => "application/octet-stream",
+    }
 }
 
 /// A service that hosts the repository.
@@ -176,7 +231,14 @@ pub trait Forge {
     /// # Errors
     ///
     /// Fails when the forge refuses.
-    fn update(&self, id: u64, content: &Content, draft: bool) -> Result<Published>;
+    fn update(&self, release: &Published, content: &Content, draft: bool) -> Result<Published>;
+
+    /// Removes a release, its files and its tag.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn remove(&self, release: &Published) -> Result<()>;
 
     /// Attaches a file under its own name.
     ///
@@ -190,14 +252,14 @@ pub trait Forge {
     /// # Errors
     ///
     /// Fails when the forge refuses.
-    fn read(&self, asset: u64) -> Result<Vec<u8>>;
+    fn read(&self, release: &Published, asset: &Attached) -> Result<Vec<u8>>;
 
     /// Removes an attached file.
     ///
     /// # Errors
     ///
     /// Fails when the forge refuses.
-    fn detach(&self, asset: u64) -> Result<()>;
+    fn detach(&self, release: &Published, asset: &Attached) -> Result<()>;
 
     /// Opens the pull request, or brings the open one from the same branch up to date, and returns its page.
     ///
@@ -255,6 +317,41 @@ pub trait Forge {
     /// Fails when the forge refuses.
     fn resolve(&self, title: &str, text: &str) -> Result<()>;
 
+    /// The milestone with this title.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn milestone(&self, title: &str) -> Result<Option<Milestone>>;
+
+    /// Closes a milestone.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn close(&self, milestone: &Milestone) -> Result<()>;
+
+    /// The open issues that have all of these labels, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn issues(&self, labels: &[String]) -> Result<Vec<Ticket>>;
+
+    /// The issue with this number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn issue(&self, number: u64) -> Result<Option<Ticket>>;
+
+    /// Takes a label off an issue that has it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn unlabel(&self, issue: u64, label: &str) -> Result<()>;
+
     /// The CI jobs of a commit.
     ///
     /// # Errors
@@ -266,13 +363,17 @@ pub trait Forge {
     ///
     /// # Errors
     ///
-    /// Fails when the forge refuses.
-    fn attest(&self, bundle: &serde_json::Value) -> Result<()>;
+    /// Fails when the forge refuses. Only GitHub has a place for them.
+    fn attest(&self, _bundle: &serde_json::Value) -> Result<()> {
+        bail!("only GitHub keeps statements of where files were built")
+    }
 
     /// Whether the forge has a statement of this kind about the file with this SHA-256 digest.
     ///
     /// # Errors
     ///
     /// Fails when the forge cannot be asked.
-    fn is_attested(&self, sha256: &str, kind: &str) -> Result<bool>;
+    fn is_attested(&self, _sha256: &str, _kind: &str) -> Result<bool> {
+        Ok(false)
+    }
 }

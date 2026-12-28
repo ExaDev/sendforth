@@ -1,10 +1,11 @@
 //! Runs git and reads a repository out of it.
 
+use crate::forge::place::{locate, service};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use sendforth_core::channel::Tip;
 use sendforth_core::commit::{Change, Commit};
-use sendforth_core::config::{CommitMode, Config};
+use sendforth_core::config::{CommitMode, Config, ForgeKind};
 use sendforth_core::history::{Node, Tag};
 use sendforth_core::plan::{self, Repository};
 use sendforth_core::{filter, manifest};
@@ -182,6 +183,8 @@ impl Git {
         self.ensure_whole()?;
         let head = self.text(["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")])?;
         let url = self.address();
+        let located = url.map(|url| locate(&config.forge, &url)).transpose()?;
+        let (forge, url) = located.map_or((ForgeKind::Git, None), |(forge, url)| (forge, Some(url)));
         let name = self.name(url.as_deref())?;
         let names: Vec<String> = config.branches.iter().map(|branch| branch.settings().name).collect();
         let named = filter::globs(names.iter().map(String::as_str))?;
@@ -198,7 +201,8 @@ impl Git {
         let time = surroundings.time;
         let (commits, absent) = (Vec::new(), Vec::new());
         let (requests, added) = (Vec::new(), Vec::new());
-        let unread = Repository { name, url, branch, head, time, graph, tags: before, branches, commits, files, absent, requests, added };
+        let unread =
+            Repository { name, url, forge, branch, head, time, graph, tags: before, branches, commits, files, absent, requests, added };
         let commits = self.commits(&plan::unreleased(&unread, config)?)?;
         Ok(Repository { tags, commits, ..unread })
     }
@@ -691,8 +695,17 @@ impl Author {
             return Self(Some((name.to_owned(), email.to_owned())));
         }
         let known = git.text(["config", "user.email"]).is_ok() || std::env::var_os("GIT_AUTHOR_EMAIL").is_some();
-        let bot = ("github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com");
-        Self((!known && std::env::var_os("GITHUB_ACTIONS").is_some()).then(|| (bot.0.to_owned(), bot.1.to_owned())))
+        let account = |name: &str, email: &str| Some((name.to_owned(), email.to_owned()));
+        Self(match service() {
+            _ if known => None,
+            Some(ForgeKind::Github) => account("github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"),
+            // These are the names that the two give to what their own jobs do.
+            Some(ForgeKind::Forgejo) => account("forgejo-actions", "noreply@forgejo.org"),
+            Some(ForgeKind::Gitea) => account("gitea-actions", "teabot@gitea.io"),
+            // GitLab has no account for a job, and says who started it.
+            Some(ForgeKind::Gitlab) => std::env::var("GITLAB_USER_NAME").ok().zip(std::env::var("GITLAB_USER_EMAIL").ok()),
+            Some(ForgeKind::Git) | None => None,
+        })
     }
 
     fn apply(&self, command: &mut Command) {
@@ -723,10 +736,10 @@ impl Surroundings {
     ///
     /// Fails when the clock is set before 1970.
     pub fn read() -> Result<Self> {
-        let base = std::env::var("GITHUB_BASE_REF").ok().filter(|name| !name.is_empty());
-        let built =
-            || std::env::var("GITHUB_REF_NAME").ok().filter(|_| std::env::var("GITHUB_REF_TYPE").is_ok_and(|kind| kind == "branch"));
-        let branch = base.or_else(built);
+        let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let base = set("GITHUB_BASE_REF").or_else(|| set("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"));
+        let built = || set("GITHUB_REF_NAME").filter(|_| std::env::var("GITHUB_REF_TYPE").is_ok_and(|kind| kind == "branch"));
+        let branch = base.or_else(built).or_else(|| set("CI_COMMIT_BRANCH"));
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the clock is set before 1970")?;
         Ok(Self { branch, time: time.as_secs().try_into()? })
     }

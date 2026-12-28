@@ -4,6 +4,7 @@ use crate::support::Fixture;
 use sendforth_core::build::Prepared;
 use sendforth_core::buildable::obstacles;
 use sendforth_core::channel::{Track, TrackKind};
+use sendforth_core::config::ForgeKind;
 use sendforth_core::image::PreparedImage;
 use sendforth_core::plan::Plan;
 
@@ -121,6 +122,14 @@ fn an_image_has_the_versions_tags_and_a_prerelease_moves_none() {
     let mut early = plan.clone();
     early.releases[0].version = "2.0.0-rc.1+b".parse().unwrap();
     assert_eq!(tags(&PreparedImage::all(&early).unwrap()[0]), [("v2.0.0-rc.1-b".to_owned(), true)]);
+}
+
+#[test]
+fn only_github_keeps_attestations() {
+    let mut plan = planned("[sign]\nattestations = true\n");
+    assert!(obstacles(&fixture().repository().files, &plan).is_empty());
+    plan.forge = ForgeKind::Gitlab;
+    assert!(obstacles(&fixture().repository().files, &plan)[0].problem.contains("only GitHub"));
 }
 
 #[test]

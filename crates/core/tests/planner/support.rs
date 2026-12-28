@@ -2,7 +2,7 @@
 
 use sendforth_core::channel::Tip;
 use sendforth_core::commit::{Change, Commit};
-use sendforth_core::config::Config;
+use sendforth_core::config::{Config, ForgeKind};
 use sendforth_core::filter::is_judged_by_content;
 use sendforth_core::history::{Node, Tag};
 use sendforth_core::plan::{Cause, Plan, PlanError, Release, Repository, plan};
@@ -103,6 +103,7 @@ impl Fixture {
         Repository {
             name: "demo".to_owned(),
             url: Some("https://example.com/demo".to_owned()),
+            forge: ForgeKind::default(),
             branch: Some(name(&self.branch)),
             head: self.head(),
             branches: self.tips.iter().map(|(branch, head)| Tip { name: name(branch), head: head.clone() }).collect(),

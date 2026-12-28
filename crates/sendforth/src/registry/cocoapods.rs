@@ -1,13 +1,14 @@
 //! A git repository of podspecs. The trunk of CocoaPods is read-only, as <https://blog.cocoapods.org/CocoaPods-Specs-Repo/> announced.
 
 use super::{First, Presence, Registry, Wanted, check_content, check_trusted, field, only};
+use crate::forge::place::{Place, known_servers, locate, place as place_of};
 use crate::git::{Author, Git};
 use crate::steps::Report;
-use crate::tapping::{Target, elsewhere, host, tap_token};
+use crate::tapping::{Target, elsewhere, tap_token};
 use anyhow::{Context as _, Result};
 use reqwest::Url;
 use semver::Version;
-use sendforth_core::config::{Config, SpecsRepository};
+use sendforth_core::config::{Config, ForgeKind, ForgeSettings, SpecsRepository};
 use sendforth_core::plan::{Plan, Release};
 use sendforth_core::tap::File;
 use std::cell::OnceCell;
@@ -18,6 +19,7 @@ pub struct Specs {
     repository: String,
     /// The address of the repository that is released. The other one is on the same forge.
     url: Option<String>,
+    forge: ForgeSettings,
     /// The configured name and address of whoever commits.
     author: (Option<String>, Option<String>),
     /// What git has of the repository, once something has been asked of it.
@@ -48,9 +50,22 @@ impl Specs {
         Self {
             repository: settings.repository.clone(),
             url: url.map(str::to_owned),
+            forge: config.forge.clone(),
             author: (config.commit.author_name.clone(), config.commit.author_email.clone()),
             copy: OnceCell::new(),
         }
+    }
+
+    /// Where the repository that is released is.
+    fn home(&self) -> Result<Place> {
+        let url = self.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
+        let (kind, url) = locate(&self.forge, url)?;
+        if kind != ForgeKind::Git {
+            return place_of(kind, &url, &self.forge);
+        }
+        // Nothing knows this server, and `check` keeps the token from it.
+        let (server, path) = url.match_indices('/').nth(2).map_or((url.as_str(), ""), |(at, _)| url.split_at(at));
+        Ok(Place { kind, server: server.to_owned(), path: path.trim_start_matches('/').to_owned() })
     }
 
     fn copy(&self) -> Result<&Copied> {
@@ -58,7 +73,7 @@ impl Specs {
             let scratch = tempfile::tempdir()?;
             // Looking needs no credential where everybody may look, so one that may not go there is left out.
             let token = tap_token().filter(|_| self.check().is_ok());
-            let (git, remote, branch) = elsewhere(&host(self.url.as_deref())?, &self.repository, scratch.path(), token.as_deref())?;
+            let (git, remote, branch) = elsewhere(&self.home()?, &self.repository, scratch.path(), token.as_deref())?;
             self.copy.set(Copied { git, remote, branch, _scratch: scratch }).ok();
         }
         self.copy.get().context("the copy of the repository is gone")
@@ -71,10 +86,8 @@ impl Registry for Specs {
     }
 
     fn check(&self) -> Result<()> {
-        // GitHub's runner sets this for each step, and no step can change it for another.
-        let own = std::env::var("GITHUB_SERVER_URL").ok().and_then(|url| Url::parse(&url).ok()?.host_str().map(str::to_owned));
-        let public: Vec<&str> = std::iter::once("github.com").chain(own.as_deref()).collect();
-        check_trusted(&host(self.url.as_deref())?, &public)
+        let known: Vec<String> = known_servers().filter_map(|url| Url::parse(&url).ok()?.host_str().map(str::to_owned)).collect();
+        check_trusted(&self.home()?.server, &known.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
@@ -135,7 +148,9 @@ mod tests {
     fn the_token_goes_to_no_other_forge() {
         let settings = SpecsRepository { repository: "o/specs".to_owned() };
         let check = |url| Specs::new(&settings, &Config::default(), Some(url)).check();
-        assert!(check("https://github.com/o/demo").is_ok());
+        for known in ["https://github.com/o/demo", "https://gitlab.com/g/s/demo", "https://codeberg.org/o/demo"] {
+            assert!(check(known).is_ok(), "{known}");
+        }
         let error = check("https://git.example.com/o/demo").unwrap_err().to_string();
         assert!(error.contains("set SENDFORTH_REGISTRIES"), "{error}");
     }

@@ -1,6 +1,8 @@
 //! What the builds of a plan are and what their files are called.
 
-use crate::config::{ArchiveFormat, Build, BuildKind, Checksums, Config, JvmPackage, LinuxFormat, Listing, MacFormat, Makes, SbomFormat};
+use crate::config::{
+    ArchiveFormat, Build, BuildKind, Checksums, Config, ForgeKind, JvmPackage, LinuxFormat, Listing, MacFormat, Makes, SbomFormat,
+};
 use crate::pattern::UnknownPlaceholder;
 use crate::plan::{Plan, Release, Unpublished};
 use crate::plugin::PluginStep;
@@ -57,6 +59,16 @@ pub enum BuildError {
         /// The reason.
         source: UnknownPlaceholder,
     },
+    /// The forge has no runner of a known name for a target.
+    #[error(
+        "build.{build}: the CI service of this forge has no runner of a known name for `{target}`; write the target as `{{ target = \"{target}\", runner = \"<label>\" }}`"
+    )]
+    Runner {
+        /// The build.
+        build: String,
+        /// The target.
+        target: String,
+    },
     /// Nothing says which package a build belongs to.
     #[error("build.{build} belongs to no package: set its `package` to one of {packages}")]
     Package {
@@ -112,8 +124,14 @@ pub fn installed<'a>(builds: &'a BTreeMap<String, Build>, named: Option<&'a str>
 ///
 /// # Errors
 ///
-/// Fails when a build has an unknown target or belongs to no package.
-pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpublished: &[Unpublished]) -> Result<Vec<Job>, BuildError> {
+/// Fails when a build has an unknown target or one without a runner, or belongs to no package.
+pub fn jobs(
+    config: &Config,
+    forge: ForgeKind,
+    ids: &[(&str, &str)],
+    releases: &[Release],
+    unpublished: &[Unpublished],
+) -> Result<Vec<Job>, BuildError> {
     let mut jobs = Vec::new();
     for (name, build) in &config.build {
         let package = package_of(name, build, ids)?;
@@ -127,10 +145,11 @@ pub fn jobs(config: &Config, ids: &[(&str, &str)], releases: &[Release], unpubli
             // The files of the forge release were made when the version was tagged. Only a wheel goes to a registry.
             let earlier = unpublished.iter().find(|entry| build.kind == BuildKind::Maturin && entry.release.package.id == package);
             if releases || earlier.is_some() {
+                let runner = runner.or_else(|| target.runner_on(forge).map(str::to_owned));
                 jobs.push(Job {
                     build: name.clone(),
                     target: target.triple.clone(),
-                    runner: runner.unwrap_or_else(|| target.runner().to_owned()),
+                    runner: runner.ok_or_else(|| BuildError::Runner { build: name.clone(), target: target.triple.clone() })?,
                     commit: earlier.map(|entry| entry.commit.clone()),
                 });
             }

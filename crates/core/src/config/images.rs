@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
-    /// Where to push it, such as `ghcr.io/{repository}`. A workflow's `GITHUB_TOKEN` is the credential for `ghcr.io`; `docker login` stores those for other registries.
+    /// Where to push it, such as `ghcr.io/{repository}`. A workflow's `GITHUB_TOKEN` is the credential for `ghcr.io`, and a GitLab job has its own for the registry in `CI_REGISTRY`; `docker login` stores those for others.
     pub names: Vec<Pattern>,
     /// The build whose binaries it holds. The one with the image's name when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

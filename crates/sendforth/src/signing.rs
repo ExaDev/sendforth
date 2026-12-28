@@ -3,6 +3,7 @@
 use crate::assets::{collect, read_record};
 use crate::credentials::{self, GPG, MINISIGN};
 use crate::digest;
+use crate::forge::place::service;
 use crate::forge::{self, Forge};
 use crate::images::Pushed;
 use crate::oci::Repository;
@@ -15,7 +16,7 @@ use minisign::{SecretKey, SecretKeyBox};
 use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, RECORD};
 use sendforth_core::changelog::timestamp;
-use sendforth_core::config::{Gpg, SbomFormat, Sigstore, SigstoreServices};
+use sendforth_core::config::{ForgeKind, Gpg, SbomFormat, Sigstore, SigstoreServices};
 use sendforth_core::plan::Plan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -378,11 +379,12 @@ struct Attester {
 impl Attester {
     fn open(plan: &Plan, dry_run: bool) -> Result<Self> {
         let url = plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
-        let forge = forge::open(url)?;
+        ensure!(plan.forge == ForgeKind::Github, "only GitHub keeps statements of where files were built; leave `sign.attestations` out");
+        let forge = forge::open(plan.forge, url, &plan.config.forge)?;
         if dry_run {
             return Ok(Self { forge, keyless: None });
         }
-        ensure!(std::env::var_os("GITHUB_ACTIONS").is_some(), "only a GitHub Actions job can attest where files were built");
+        ensure!(service() == Some(ForgeKind::Github), "only a GitHub Actions job can attest where files were built");
         forge.check_access()?;
         let keyless = Keyless::open(plan.config.sign.services.as_ref())?.context(NO_IDENTITY)?;
         Ok(Self { forge, keyless: Some(keyless) })

@@ -25,7 +25,7 @@ pub fn workflow() -> String {
 
 /// A signed statement by the CI service of which workflow this is, for one reader. `None` outside CI and in a job without the permission.
 ///
-/// `variable` is where a CI service that cannot make one on demand, such as GitLab's, puts it.
+/// `variable` is where a CI service that cannot make one on demand, such as GitLab's, puts it. Gitea and Forgejo make them as GitHub does.
 ///
 /// # Errors
 ///
@@ -45,7 +45,7 @@ pub fn token(audience: &str, variable: &str) -> Result<Option<String>> {
     let mut address = Url::parse(&address).context("ACTIONS_ID_TOKEN_REQUEST_URL is not an address")?;
     address.query_pairs_mut().append_pair("audience", audience);
     let answer: Option<Answer> = Http::new(Some(format!("Bearer {secret}")))?.get(address.as_str())?;
-    Ok(Some(answer.context("GitHub made no identity token")?.value))
+    Ok(Some(answer.context("the CI service made no identity token")?.value))
 }
 
 /// One claim of a token. The reader of the token checks the signature; this only looks.
@@ -56,4 +56,4 @@ pub fn claim(token: &str, name: &str) -> Option<String> {
 }
 
 /// Why nothing can be published, for a person.
-pub const NO_CREDENTIAL: &str = "in GitHub Actions the job needs the permission `id-token: write` and the registry a trusted publisher for this workflow; elsewhere set";
+pub const NO_CREDENTIAL: &str = "in GitHub Actions the job needs the permission `id-token: write`, in GitLab CI an entry of `id_tokens` and in Forgejo Actions `enable-openid-connect: true`, and the registry a trusted publisher for it; elsewhere set";

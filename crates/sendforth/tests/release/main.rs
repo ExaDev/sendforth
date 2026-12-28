@@ -10,9 +10,12 @@
 
 mod building;
 mod channels;
+mod containers;
+mod forges;
 mod forks;
 mod galaxy;
 mod github;
+mod gitlab;
 mod imaging;
 mod installing;
 mod libraries;
@@ -26,6 +29,7 @@ mod tapping;
 mod templates;
 mod updating;
 
+use base64::Engine as _;
 use github::GitHub;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -35,6 +39,8 @@ use tempfile::TempDir;
 /// A repository cloned from `o/demo`, which git finds in a directory while it believes to talk to github.com.
 struct Demo {
     directory: TempDir,
+    /// The path of the remote on its server.
+    remote: String,
     github: GitHub,
     /// More variables for the commands.
     environment: Vec<(&'static str, String)>,
@@ -46,24 +52,53 @@ const MANIFEST: &str =
 
 impl Demo {
     fn new() -> Self {
-        let demo = Self { directory: tempfile::tempdir().unwrap(), github: GitHub::start(), environment: Vec::new() };
+        Self::on("https://github.com", "o/demo")
+    }
+
+    /// A clone of `remote` on `server`, whose repositories git finds in a directory.
+    fn on(server: &str, remote: &str) -> Self {
+        let demo = Self::cloned(server, remote);
+        let bare = demo.bare(remote);
+        demo.github.state().repository = Some(bare);
+        demo
+    }
+
+    /// A clone of `remote` on a server that runs, and which takes this token.
+    fn on_server(server: &str, remote: &str, token: &str) -> Self {
+        let mut demo = Self::cloned("https://unused.example.com", remote);
+        demo.git(&["remote", "set-url", "origin", &format!("{server}/{remote}.git")]);
+        let credential = base64::engine::general_purpose::STANDARD.encode(format!("o:{token}"));
+        let header = format!("authorization: basic {credential}");
+        demo.git_in(demo.directory.path(), &["config", "--global", &format!("http.{server}/.extraheader"), &header]);
+        // Where `there` looks, which for these is the server itself.
+        demo.remote = format!("{server}/{remote}.git");
+        demo
+    }
+
+    fn cloned(server: &str, remote: &str) -> Self {
+        let demo =
+            Self { directory: tempfile::tempdir().unwrap(), remote: remote.to_owned(), github: GitHub::start(), environment: Vec::new() };
         let remotes = demo.directory.path().join("remotes").display().to_string().replace('\\', "/");
         let settings = [
             "[user]\nname = T\nemail = t@example.com\n",
             "[init]\ndefaultBranch = main\n[core]\nautocrlf = false\n[commit]\ngpgSign = false\n[tag]\ngpgSign = false\n",
-            &format!("[url \"file://{}{remotes}/\"]\ninsteadOf = https://github.com/\n", if remotes.starts_with('/') { "" } else { "/" }),
+            &format!("[url \"file://{}{remotes}/\"]\ninsteadOf = {server}/\n", if remotes.starts_with('/') { "" } else { "/" }),
         ];
         std::fs::write(demo.directory.path().join("gitconfig"), settings.concat()).unwrap();
-        demo.remote("demo");
         std::fs::create_dir(demo.path()).unwrap();
         demo.git(&["init", "--quiet"]);
-        demo.git(&["remote", "add", "origin", "https://github.com/o/demo.git"]);
+        demo.git(&["remote", "add", "origin", &format!("{server}/{remote}.git")]);
         demo
     }
 
     /// A crate released at 1.2.0, with a feature since that closes issue 3.
     fn released(configuration: &str) -> Self {
-        let demo = Self::new();
+        Self::new().start(configuration)
+    }
+
+    /// The same history in this repository.
+    fn start(self, configuration: &str) -> Self {
+        let demo = self;
         demo.commit(
             "feat: start",
             &[
@@ -87,7 +122,11 @@ impl Demo {
 
     /// Makes an empty repository on the stand-in for github.com, and returns its directory.
     fn remote(&self, name: &str) -> PathBuf {
-        let path = self.directory.path().join("remotes/o").join(format!("{name}.git"));
+        self.bare(&format!("o/{name}"))
+    }
+
+    fn bare(&self, remote: &str) -> PathBuf {
+        let path = self.directory.path().join("remotes").join(format!("{remote}.git"));
         std::fs::create_dir_all(&path).unwrap();
         self.git_in(&path, &["init", "--quiet", "--bare"]);
         path
@@ -107,6 +146,7 @@ impl Demo {
             "GITHUB_OUTPUT",
             "GH_TOKEN",
             "SENDFORTH_TAP_TOKEN",
+            "CI",
             "SIGSTORE_ID_TOKEN",
             // PowerShell 7 sets it, and the older one then loads modules that it cannot use.
             "PSModulePath",
@@ -127,9 +167,9 @@ impl Demo {
         self.git_in(&self.path(), arguments)
     }
 
-    /// Runs git in the remote repository `o/demo`.
+    /// Runs git in the remote repository.
     fn there(&self, arguments: &[&str]) -> String {
-        self.git_in(&self.directory.path().join("remotes/o/demo.git"), arguments)
+        self.git_in(&self.directory.path().join("remotes").join(format!("{}.git", self.remote)), arguments)
     }
 
     fn commit(&self, message: &str, files: &[(&str, &str)]) {
@@ -236,7 +276,10 @@ fn a_release_goes_from_plan_to_tap_and_a_second_run_changes_nothing() {
     assert!(written.contains(digest) && written.contains(&format!("releases/download/v1.3.0/{archive}")), "{written}");
     {
         let state = demo.github.state();
-        assert_eq!((state.issues[0]["comments"].as_array().unwrap().len(), &state.issues[0]["labels"]), (1, &json!(["released"])));
+        assert_eq!(
+            (state.issues[0]["comments"].as_array().unwrap().len(), &state.issues[0]["labels"]),
+            (1, &json!([{"name": "released"}]))
+        );
         assert!(state.issues.iter().all(|issue| issue["state"] == "closed"), "the failure issue is closed by the release that works");
     }
 

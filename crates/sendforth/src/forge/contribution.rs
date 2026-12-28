@@ -1,6 +1,7 @@
 //! Pull requests that take files from a fork to somebody else's repository on GitHub, made through its API because a clone of a package index can be enormous.
 
 use super::github::GitHub;
+use super::place::Place;
 use crate::http::Http;
 use anyhow::{Context as _, Result};
 use reqwest::Method;
@@ -11,8 +12,8 @@ use serde_json::{Value, json};
 /// A change to propose.
 #[derive(Clone, Debug)]
 pub struct Contribution<'a> {
-    /// The address of GitHub, such as `https://github.com`.
-    pub host: &'a str,
+    /// Where a repository on the same server is.
+    pub home: &'a Place,
     /// The fork, as `owner/name`. It can be the repository itself.
     pub fork: &'a str,
     /// The branch to make there.
@@ -60,7 +61,7 @@ fn escaped(path: &str) -> String {
 
 impl Contribution<'_> {
     fn at(&self, repository: &str) -> Result<(Http, String)> {
-        let github = GitHub::open(&format!("{}/{repository}", self.host), self.token.clone())?;
+        let github = GitHub::open(&Place { path: repository.to_owned(), ..self.home.clone() }, self.token.clone())?;
         Ok(github.parts())
     }
 

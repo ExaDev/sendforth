@@ -3,7 +3,7 @@
 use crate::build::{self, BuildError, Job};
 use crate::channel::{ChannelError, DEFAULT, Place, Standing, Tip, Track, TrackKind};
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
-use crate::config::{CommitMode, Config, FirstRelease, Group, Relation};
+use crate::config::{CommitMode, Config, FirstRelease, ForgeKind, Group, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::packages::{Package, Packages, PackagesError};
 use crate::plugin::{AddedNotes, BumpRequest, Participant};
@@ -28,6 +28,9 @@ pub struct Repository {
     pub name: String,
     /// The web address of the repository on its forge, without a trailing slash.
     pub url: Option<String>,
+    /// The kind of service at that address.
+    #[serde(default)]
+    pub forge: ForgeKind,
     /// The branch being released.
     pub branch: Option<String>,
     /// The full object id of the commit being released.
@@ -76,6 +79,9 @@ pub struct Plan {
     pub repository: String,
     /// The web address of the repository on its forge.
     pub url: Option<String>,
+    /// The kind of service at that address.
+    #[serde(default)]
+    pub forge: ForgeKind,
     /// The branch being released.
     pub branch: Option<String>,
     /// What that branch releases, and for whom. Absent when the configuration names no branches.
@@ -472,6 +478,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         format: FORMAT,
         repository: repository.name.clone(),
         url: repository.url.clone(),
+        forge: repository.forge,
         branch: repository.branch.clone(),
         track: place.map(|place| place.track.clone()),
         head: repository.head.clone(),
@@ -529,7 +536,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         });
     }
     let ids: Vec<(&str, &str)> = packages.ordered.iter().map(|package| (package.id.as_str(), package.name.as_str())).collect();
-    plan.jobs = build::jobs(config, &ids, &plan.releases, &plan.unpublished)?;
+    plan.jobs = build::jobs(config, repository.forge, &ids, &plan.releases, &plan.unpublished)?;
     Ok(plan)
 }
 

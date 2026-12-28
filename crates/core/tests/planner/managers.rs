@@ -1,6 +1,7 @@
 //! The files of the package managers besides Homebrew and Scoop, over a plan.
 
 use crate::support::Fixture;
+use sendforth_core::config::ForgeKind;
 use sendforth_core::filter::globs;
 use sendforth_core::plan::Plan;
 use sendforth_core::tap::{Asset, Destination, File, MANAGERS, Proposal, assumed_assets, deliveries, own_files};
@@ -114,6 +115,16 @@ fn a_winget_package_has_the_windows_installer_before_the_archive() {
     // What a repository's own source calls the application is not known.
     let own = installers("source = 'demo.wxs'\n");
     assert_eq!(own[0]["AppsAndFeaturesEntries"], json!([{"UpgradeCode": "{6F1F3C3E-8D0A-4D2A-9D3B-5A9A1C4D7E2F}"}]));
+}
+
+#[test]
+fn only_a_repository_on_github_proposes_its_files() {
+    let taps = "[taps.krew.demo.listing]\nrepository = 'me/krew-index'\n[taps.krew.demo.listing.pull_request]\nrepository = 'kubernetes-sigs/krew-index'";
+    let mut plan = planned(taps);
+    let problem = |plan: &Plan| deliveries(plan, &|tag| assumed_assets(plan, tag).unwrap()).err().map(|error| error.to_string());
+    assert_eq!(problem(&plan), None);
+    plan.forge = ForgeKind::Gitlab;
+    assert!(problem(&plan).unwrap().contains("only a repository on GitHub can propose files"));
 }
 
 #[test]

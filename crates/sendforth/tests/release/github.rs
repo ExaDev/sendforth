@@ -5,6 +5,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tiny_http::{Method, Response, Server};
 
@@ -19,6 +21,9 @@ pub struct State {
     pub attestations: Vec<Value>,
     /// The repositories besides `o/demo`.
     pub forks: Forks,
+    pub milestones: Vec<Value>,
+    /// Where the repository itself is, in which GitHub makes and removes tags.
+    pub repository: Option<PathBuf>,
     /// The content of each asset, by id.
     files: Vec<(u64, Vec<u8>)>,
     /// Every request that changes something.
@@ -99,6 +104,11 @@ impl State {
         self.next
     }
 
+    /// Runs git in the repository, and returns whether it worked.
+    fn git(&self, arguments: &[&str]) -> bool {
+        Command::new("git").arg("-C").arg(self.repository.as_ref().unwrap()).args(arguments).status().unwrap().success()
+    }
+
     fn answer(&mut self, base: &str, method: &Method, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
         if *method != Method::Get {
             self.changes.push(format!("{method} {url}"));
@@ -155,7 +165,31 @@ impl State {
             (Method::Patch, ["releases", id]) => {
                 let release = self.releases.iter_mut().find(|release| is(release, "id", id)).unwrap();
                 merge(release, &sent);
-                ok(release.clone())
+                let release = release.clone();
+                if release["draft"] == false {
+                    let tag = format!("refs/tags/{}", release["tag_name"].as_str().unwrap());
+                    if !self.git(&["show-ref", "--quiet", "--verify", &tag]) {
+                        assert!(self.git(&["update-ref", &tag, release["target_commitish"].as_str().unwrap()]));
+                    }
+                }
+                ok(release)
+            }
+            (Method::Delete, ["releases", id]) => {
+                self.releases.retain(|release| !is(release, "id", id));
+                (204, Vec::new())
+            }
+            (Method::Delete, ["git", "refs", "tags", tag]) => {
+                assert!(self.git(&["update-ref", "-d", &format!("refs/tags/{tag}")]));
+                (204, Vec::new())
+            }
+            (Method::Get, ["milestones"]) => {
+                assert!(query.contains("state=all"));
+                ok(json!(self.milestones))
+            }
+            (Method::Patch, ["milestones", number]) => {
+                let milestone = self.milestones.iter_mut().find(|milestone| is(milestone, "number", number)).unwrap();
+                merge(milestone, &sent);
+                ok(milestone.clone())
             }
             (Method::Delete, ["releases", "assets", id]) => {
                 for release in &mut self.releases {
@@ -182,7 +216,11 @@ impl State {
                 let found: Vec<Value> = self.attestations.iter().filter(fits).map(|bundle| json!({"bundle": bundle})).collect();
                 ok(json!({"attestations": found}))
             }
-            (Method::Get, ["issues"]) => ok(json!(self.issues.iter().filter(|issue| issue["state"] == "open").collect::<Vec<_>>())),
+            (Method::Get, ["issues"]) => {
+                let label = query.split('&').find_map(|pair| pair.strip_prefix("labels=")).unwrap_or_default();
+                let has = |issue: &Value| label.is_empty() || issue["labels"].as_array().unwrap().iter().any(|own| own["name"] == label);
+                ok(json!(self.issues.iter().filter(|issue| issue["state"] == "open" && has(issue)).collect::<Vec<_>>()))
+            }
             (Method::Post, ["issues"]) => {
                 let number = 100 + self.id();
                 let mut issue = json!({"number": number, "html_url": format!("https://github.com/o/demo/issues/{number}"), "state": "open", "comments": [], "labels": []});
@@ -202,7 +240,12 @@ impl State {
                         ok(sent)
                     }
                     (Method::Post, ["labels"]) => {
-                        issue["labels"].as_array_mut().unwrap().extend(sent["labels"].as_array().unwrap().iter().cloned());
+                        let labels = sent["labels"].as_array().unwrap().iter().map(|name| json!({ "name": name }));
+                        issue["labels"].as_array_mut().unwrap().extend(labels);
+                        ok(json!([]))
+                    }
+                    (Method::Delete, ["labels", name]) => {
+                        issue["labels"].as_array_mut().unwrap().retain(|label| label["name"] != name.replace("%20", " "));
                         ok(json!([]))
                     }
                     (Method::Get, []) => ok(issue.clone()),

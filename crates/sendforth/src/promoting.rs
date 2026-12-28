@@ -22,18 +22,19 @@ pub(crate) fn on_forge(forge: &dyn Forge, git: &Git, plan: &Plan, report: &mut R
         let Some(published) = forge.find(&release.tag)? else { continue };
         let action = format!("give the release {} to the channel {}", release.tag, track.channel);
         let prerelease = is_for_some(plan, &release.version);
-        if published.prerelease == prerelease {
+        if published.prerelease.is_none_or(|is| is == prerelease) {
             report.already(action);
             continue;
         }
         let content = Content {
             tag: release.tag.clone(),
+            commit: plan.head.clone(),
             title: published.title.clone(),
             body: published.body.clone(),
             prerelease,
             latest: track.is_default() && is_newest(git, plan, &release.package, &release.version)?,
         };
-        report.act(action, || forge.update(published.id, &content, published.draft))?;
+        report.act(action, || forge.update(&published, &content, published.draft))?;
     }
     Ok(())
 }
@@ -51,9 +52,9 @@ pub(crate) fn outstanding(context: &Context, plan: &mut Plan) -> Result<Vec<Stri
     let mut report = Report { dry_run: true, ..Report::default() };
     let mut look = || -> Result<bool> {
         let mut is_behind = false;
-        if plan.config.release.enabled {
+        if plan.has_release_pages() {
             let url = plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
-            on_forge(open(url)?.as_ref(), &git, plan, &mut report)?;
+            on_forge(open(plan.forge, url, &plan.config.forge)?.as_ref(), &git, plan, &mut report)?;
             is_behind = tapping::is_behind(&git, &plan.brought())?;
         }
         registry::promote(plan, &KINDS, &mut report)?;

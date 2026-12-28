@@ -1,5 +1,7 @@
 //! What a Rust target triple says about the platform.
 
+use crate::config::ForgeKind;
+
 /// The operating system of a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Os {
@@ -85,6 +87,20 @@ impl Target {
         }
     }
 
+    /// The runner that compiles this target in the CI service of a forge, or `None` when its label is whatever the people who run the forge chose.
+    #[must_use]
+    pub const fn runner_on(&self, forge: ForgeKind) -> Option<&'static str> {
+        match (forge, self.os, self.arch) {
+            (ForgeKind::Github | ForgeKind::Git, ..) => Some(self.runner()),
+            (ForgeKind::Gitlab, Os::Linux, Arch::Arm64) => Some("saas-linux-small-arm64"),
+            (ForgeKind::Gitlab, Os::Linux, _) => Some("saas-linux-small-amd64"),
+            // GitLab's own macOS runners are Apple silicon, whose toolchain compiles for both.
+            (ForgeKind::Gitlab, Os::Macos, _) => Some("saas-macos-medium-m1"),
+            (ForgeKind::Gitlab, Os::Windows, Arch::X64) => Some("saas-windows-medium-amd64"),
+            _ => None,
+        }
+    }
+
     /// The operating system's name in file names and in Go.
     #[must_use]
     pub const fn os_name(&self) -> &'static str {
@@ -145,6 +161,8 @@ mod tests {
             let target = Target::parse(triple).unwrap();
             assert_eq!((target.runner(), target.os_name(), target.arch_name(), target.program("a").as_str()), (runner, os, arch, program));
         }
+        let mac = Target::parse("x86_64-apple-darwin").unwrap();
+        assert_eq!((mac.runner_on(ForgeKind::Gitlab), mac.runner_on(ForgeKind::Forgejo)), (Some("saas-macos-medium-m1"), None));
         assert!(Target::parse("wasm32-unknown-unknown").is_err());
         assert!(Target::parse("universal-pc-windows-msvc").is_err());
     }

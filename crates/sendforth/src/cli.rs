@@ -15,7 +15,7 @@ use std::process::ExitCode;
 pub fn command() -> Command {
     let root = Command::new("sendforth")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Releases a repository: versions from commits, tags, GitHub releases, registries, Homebrew and Scoop")
+        .about("Releases a repository: versions from commits, tags, releases on a forge, registries, Homebrew and Scoop")
         .arg(
             Arg::new("directory")
                 .long("directory")

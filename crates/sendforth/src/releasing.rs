@@ -223,7 +223,7 @@ impl Operation for MakeRelease {
             if session.plan.releases.is_empty() {
                 return Ok(());
             }
-            let forge = if session.plan.config.release.enabled || session.plan.config.commit.mode == CommitMode::PullRequest {
+            let forge = if session.plan.has_release_pages() || session.plan.config.commit.mode == CommitMode::PullRequest {
                 let forge = session.forge()?;
                 forge.check_access()?;
                 Some(forge)
@@ -234,7 +234,7 @@ impl Operation for MakeRelease {
                 return Ok(());
             }
             let plan = session.plan.clone();
-            for unit in plan.units().iter().filter(|_| plan.config.release.enabled) {
+            for unit in plan.units().iter().filter(|_| plan.has_release_pages()) {
                 let Some(forge) = &forge else { continue };
                 let content = content(&plan, unit, is_latest(&session.git, &plan, unit)?)?;
                 let there = if session.report.dry_run { None } else { forge.find(unit.tag)? };
@@ -269,7 +269,14 @@ pub(crate) fn is_for_some(plan: &Plan, version: &Version) -> bool {
 pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Content> {
     let version = unit.version.to_string();
     let title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
-    Ok(Content { tag: unit.tag.to_owned(), title, body: template::notes(plan, unit)?, prerelease: is_for_some(plan, unit.version), latest })
+    Ok(Content {
+        tag: unit.tag.to_owned(),
+        commit: plan.head.clone(),
+        title,
+        body: template::notes(plan, unit)?,
+        prerelease: is_for_some(plan, unit.version),
+        latest,
+    })
 }
 
 /// Whether `release` only opens a pull request for this plan, which is so in the `pull-request` mode until the versions and the changelogs are on the branch.
@@ -291,6 +298,7 @@ pub(crate) fn is_proposal(git: &Git, plan: &Plan) -> Result<bool> {
 fn tag(session: &mut Session) -> Result<bool> {
     let plan = session.plan.clone();
     let git = session.git.clone();
+    ensure!(git.text(["remote", "get-url", "origin"]).is_ok(), "the repository has no remote named `origin` to push to");
     let branch = session.branch()?.to_owned();
     let branch_reference = format!("refs/heads/{branch}");
     let tags = all_tags(&plan);

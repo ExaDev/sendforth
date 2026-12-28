@@ -105,7 +105,7 @@ fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &st
     }
     report.act(format!("attach {name}"), || {
         if let Some(there) = there {
-            forge.detach(there.id)?;
+            forge.detach(release, there)?;
         }
         forge.attach(release, file)
     })?;
@@ -152,6 +152,7 @@ impl Operation for Upload {
             if session.plan.proposed {
                 return Ok(());
             }
+            ensure!(session.plan.has_release_pages(), "this repository has no release on a forge that a file could be attached to");
             let forge = session.forge()?;
             forge.check_access()?;
             let mut expected = expected(&session.plan)?;
@@ -234,7 +235,7 @@ impl Operation for Finalise {
             if (plan.releases.is_empty() && plan.promotions.is_empty()) || plan.proposed {
                 return Ok(());
             }
-            if plan.config.release.enabled {
+            if plan.has_release_pages() {
                 let forge = session.forge()?;
                 forge.check_access()?;
                 let expected = expected(&plan)?;
@@ -315,7 +316,7 @@ fn recorded(forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published
             continue;
         }
         match has(record) {
-            Some(attached) => wanted.extend(with_signatures(plan, read_record(&forge.read(attached.id)?)?.files)),
+            Some(attached) => wanted.extend(with_signatures(plan, read_record(&forge.read(release, attached)?)?.files)),
             None => {
                 wanted.insert(record.clone());
             }
@@ -372,12 +373,12 @@ fn complete(
 fn make_public(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published) -> Result<()> {
     if release.draft {
         for record in release.assets.iter().filter(|attached| attached.asset.name.ends_with(RECORD)) {
-            session.report.act(format!("take away {}", record.asset.name), || forge.detach(record.id))?;
+            session.report.act(format!("take away {}", record.asset.name), || forge.detach(release, record))?;
         }
         let mut content = content(plan, unit, is_latest(&session.git, plan, unit)?)?;
         // A person may have edited the draft's notes, and those are the ones to publish.
         content.body.clone_from(&release.body);
-        session.report.act(format!("make the release {} public", unit.tag), || forge.update(release.id, &content, false))?;
+        session.report.act(format!("make the release {} public", unit.tag), || forge.update(release, &content, false))?;
     } else {
         session.report.already(format!("make the release {} public", unit.tag));
     }
@@ -454,7 +455,7 @@ fn move_tags(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<
         match forge.find(&tag)? {
             Some(page) if page.body == content.body => session.report.already(format!("describe {} on the page of {tag}", unit.tag)),
             Some(page) => {
-                session.report.act(format!("describe {} on the page of {tag}", unit.tag), || forge.update(page.id, &content, false))?;
+                session.report.act(format!("describe {} on the page of {tag}", unit.tag), || forge.update(&page, &content, false))?;
             }
             None => {
                 session.report.act(format!("make the page of {tag}"), || forge.create(&content, false))?;
@@ -471,7 +472,7 @@ fn announce(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'
         return Ok(());
     }
     let issues: BTreeSet<u64> = unit.commits().iter().flat_map(|entry| entry.references.iter().copied()).collect();
-    let page = plan.url.as_deref().map(|url| format!("{url}/releases/tag/{}", unit.tag)).unwrap_or_default();
+    let page = plan.links().map(|links| links.release(unit.tag)).unwrap_or_default();
     let text = format!("Released in [{}]({page}).", unit.tag);
     for issue in issues {
         if settings.comment {

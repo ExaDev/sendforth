@@ -2,6 +2,7 @@
 
 use crate::config::{Notes, Order, Section};
 use crate::filter;
+use crate::links::Links;
 use crate::plan::{Cause, Entry, Plan};
 use crate::unit::Unit;
 use schemars::JsonSchema;
@@ -78,7 +79,7 @@ pub fn document(plan: &Plan, unit: &Unit<'_>) -> Document {
 #[must_use]
 pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Document {
     let settings = &plan.config.notes;
-    let url = plan.url.as_deref();
+    let links = plan.links();
     let mut commits: Vec<&Entry> = unit.commits();
     match settings.order {
         Order::Newest => {}
@@ -87,7 +88,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
     }
     let mut sections = Vec::new();
     let breaking = commits.iter().filter_map(|entry| Some((*entry, entry.message.breaking.clone()?)));
-    sections.extend(part(settings, settings.breaking_title.clone(), breaking.collect(), url));
+    sections.extend(part(settings, settings.breaking_title.clone(), breaking.collect(), links));
     let mut left = commits;
     for section in layout {
         let (inside, rest) = left.into_iter().partition(|entry| holds(section, entry));
@@ -97,7 +98,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
             settings,
             section.title.clone(),
             inside.into_iter().map(|entry| (entry, entry.message.description.clone())).collect(),
-            url,
+            links,
         ));
     }
     let dependencies: BTreeSet<&String> = unit
@@ -115,7 +116,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
     if !updated.is_empty() {
         sections.push(Part { title: "Updated dependencies".to_owned(), groups: vec![ScopeLines { scope: None, lines: updated }] });
     }
-    let compare = url.zip(unit.previous()).map(|(url, previous)| format!("{url}/compare/{previous}...{}", unit.tag));
+    let compare = links.zip(unit.previous()).map(|(links, previous)| links.compare(previous, unit.tag));
     let added = unit.releases.iter().flat_map(|release| release.added.iter().cloned()).collect();
     Document { preamble: settings.preamble.clone(), sections, added, compare }
 }
@@ -132,7 +133,7 @@ fn holds(section: &Section, entry: &Entry) -> bool {
 }
 
 /// A section with these commits, or `None` when there are none.
-fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, url: Option<&str>) -> Option<Part> {
+fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, links: Option<Links<'_>>) -> Option<Part> {
     if entries.is_empty() {
         return None;
     }
@@ -143,9 +144,9 @@ fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String)>, url: Op
         let references = entry.references.iter().filter(|number| !text.contains(&format!("#{number}")));
         let line = Line {
             scope,
-            commit: Some(Link { text: entry.id.chars().take(7).collect(), url: url.map(|url| format!("{url}/commit/{}", entry.id)) }),
+            commit: Some(Link { text: entry.id.chars().take(7).collect(), url: links.map(|links| links.commit(&entry.id)) }),
             references: references
-                .map(|number| Link { text: format!("#{number}"), url: url.map(|url| format!("{url}/issues/{number}")) })
+                .map(|number| Link { text: format!("#{number}"), url: links.map(|links| links.issue(*number)) })
                 .collect(),
             text,
         };

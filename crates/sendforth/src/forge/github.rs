@@ -1,11 +1,13 @@
 //! GitHub, and GitHub Enterprise.
 
-use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Proposed, Published};
+use super::place::{self, Place};
+use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Proposal, Proposed, Published, Ticket, media_type, name_of};
 use crate::digest;
-use crate::http::{self, Http, check_private, is_refused, is_uncertain};
+use crate::http::{self, Http, check_private, encoded, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
 use reqwest::blocking::Response;
 use reqwest::{Method, StatusCode};
+use sendforth_core::config::ForgeKind;
 use sendforth_core::tap::Asset;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,9 +29,9 @@ pub struct GitHub {
 struct Release {
     id: u64,
     tag_name: String,
+    name: Option<String>,
     draft: bool,
     prerelease: bool,
-    name: Option<String>,
     html_url: String,
     body: Option<String>,
     upload_url: String,
@@ -50,6 +52,29 @@ struct Issue {
     number: u64,
     html_url: String,
     title: String,
+    #[serde(default)]
+    labels: Vec<Label>,
+    /// Present on a pull request, which the forge lists among the issues.
+    pull_request: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Label {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryMilestone {
+    number: u64,
+    title: String,
+    state: String,
+}
+
+impl From<Issue> for Ticket {
+    fn from(issue: Issue) -> Self {
+        let states = issue.labels.into_iter().map(|label| label.name).collect();
+        Self { key: issue.number.to_string(), title: issue.title, url: issue.html_url, states }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,32 +123,21 @@ struct PullRepository {
     url: String,
 }
 
-/// The credential in `GITHUB_TOKEN` or `GH_TOKEN`.
-pub(crate) fn token() -> Option<String> {
-    ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()))
-}
-
 impl GitHub {
-    /// The repository at `url`, with this credential, or the one in `GITHUB_TOKEN` or `GH_TOKEN`.
+    /// The repository at `place`, with this credential, or the one in the environment.
     ///
     /// # Errors
     ///
-    /// Fails when the address is not one of a repository.
-    pub fn open(url: &str, credential: Option<String>) -> Result<Self> {
-        let address = url.strip_prefix("https://").context("a GitHub address starts with https://")?;
-        let (host, repository) = address.split_once('/').with_context(|| format!("`{url}` names no repository"))?;
-        // The token goes only to a host that the environment vouches for. The remote's address is not enough: anyone can write one.
-        let server = std::env::var("GITHUB_SERVER_URL").unwrap_or_else(|_| "https://github.com".to_owned());
-        if host != "github.com" && server != format!("https://{host}") {
-            bail!("{host} is not a GitHub server this environment names; for GitHub Enterprise, set GITHUB_SERVER_URL to https://{host}");
-        }
-        let base = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| match host {
-            "github.com" => "https://api.github.com".to_owned(),
-            host => format!("https://{host}/api/v3"),
+    /// Fails when the HTTP client cannot start, or the environment names an address for the API that is not encrypted.
+    pub fn open(place: &Place, credential: Option<String>) -> Result<Self> {
+        // The runners of Gitea and Forgejo set this variable to their own API.
+        let given = std::env::var("GITHUB_API_URL").ok().filter(|_| matches!(place::service(), None | Some(ForgeKind::Github)));
+        let base = given.unwrap_or_else(|| match place.server.as_str() {
+            "https://github.com" => "https://api.github.com".to_owned(),
+            server => format!("{server}/api/v3"),
         });
         check_private(&base)?;
-        let token = credential.or_else(token);
-        Ok(Self { http: Http::new(token.map(|token| format!("Bearer {token}")))?, api: format!("{base}/repos/{repository}") })
+        Ok(Self { http: place::client(place, credential)?, api: format!("{base}/repos/{}", place.path) })
     }
 
     /// The client, and the address of the repository in the API.
@@ -150,6 +164,7 @@ impl GitHub {
     fn body(content: &Content, draft: bool) -> Value {
         json!({
             "tag_name": content.tag,
+            "target_commitish": content.commit,
             "name": content.title,
             "body": content.body,
             "draft": draft,
@@ -180,10 +195,11 @@ impl GitHub {
             .collect();
         Ok(Published {
             id: release.id,
-            draft: release.draft,
-            prerelease: release.prerelease,
-            url: release.html_url,
+            tag: release.tag_name,
             title: release.name.unwrap_or_default(),
+            draft: release.draft,
+            prerelease: Some(release.prerelease),
+            url: release.html_url,
             body: release.body.unwrap_or_default(),
             assets,
         })
@@ -200,6 +216,14 @@ impl GitHub {
     fn download(&self, asset: u64) -> Result<Response> {
         let url = format!("{}/releases/assets/{asset}", self.api);
         self.http.send(&Method::GET, &url, &|request| Ok(request.header("accept", "application/octet-stream")))
+    }
+
+    /// Deletes a release's file, or does nothing when it is gone.
+    fn delete(&self, asset: u64) -> Result<()> {
+        match self.http.tell(&Method::DELETE, &format!("{}/releases/assets/{asset}", self.api), None) {
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
+            result => result,
+        }
     }
 
     fn open_issues(&self, title: &str) -> Result<Vec<Issue>> {
@@ -246,13 +270,24 @@ impl Forge for GitHub {
         }
     }
 
-    fn update(&self, id: u64, content: &Content, draft: bool) -> Result<Published> {
-        let url = format!("{}/releases/{id}", self.api);
+    fn update(&self, release: &Published, content: &Content, draft: bool) -> Result<Published> {
+        let url = format!("{}/releases/{}", self.api, release.id);
         self.published(self.http.json(&Method::PATCH, &url, &Self::body(content, draft))?)
     }
 
+    fn remove(&self, release: &Published) -> Result<()> {
+        for address in [format!("releases/{}", release.id), format!("git/refs/tags/{}", encoded(&release.tag))] {
+            match self.http.tell(&Method::DELETE, &format!("{}/{address}", self.api), None) {
+                // GitHub refuses with the second when there is no such tag.
+                Err(error) if is_refused(&error, StatusCode::NOT_FOUND) || is_refused(&error, StatusCode::UNPROCESSABLE_ENTITY) => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
     fn attach(&self, release: &Published, file: &Path) -> Result<Attached> {
-        let name = file.file_name().and_then(|name| name.to_str()).with_context(|| format!("{} has no usable name", file.display()))?;
+        let name = name_of(file)?;
         let size = file.metadata().with_context(|| format!("{} cannot be read", file.display()))?.len();
         let details: Release = self.http.get(&format!("{}/releases/{}", self.api, release.id))?.context("the release is gone")?;
         let upload = details.upload_url.split('{').next().unwrap_or_default().to_owned();
@@ -266,14 +301,14 @@ impl Forge for GitHub {
         let asset: ReleaseAsset = http::read(response)?;
         // GitHub writes some characters of a name as dots, and every reference to the file would then be wrong.
         if asset.name != name {
-            self.detach(asset.id)?;
+            self.delete(asset.id)?;
             bail!("GitHub stores `{name}` as `{}`; give the file a name of letters, digits, `.`, `-` and `_`", asset.name);
         }
         let sha256 = digest::of(File::open(file)?)?;
         if let Some(stored) = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
             && stored != sha256
         {
-            self.detach(asset.id)?;
+            self.delete(asset.id)?;
             bail!("`{name}` arrived at GitHub changed; run the step again");
         }
         let url =
@@ -281,15 +316,12 @@ impl Forge for GitHub {
         Ok(Attached { id: asset.id, complete: true, asset: Asset { name: name.to_owned(), url, sha256, size } })
     }
 
-    fn read(&self, asset: u64) -> Result<Vec<u8>> {
-        Ok(self.download(asset)?.bytes()?.to_vec())
+    fn read(&self, _: &Published, asset: &Attached) -> Result<Vec<u8>> {
+        Ok(self.download(asset.id)?.bytes()?.to_vec())
     }
 
-    fn detach(&self, asset: u64) -> Result<()> {
-        match self.http.tell(&Method::DELETE, &format!("{}/releases/assets/{asset}", self.api), None) {
-            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
-            result => result,
-        }
+    fn detach(&self, _: &Published, asset: &Attached) -> Result<()> {
+        self.delete(asset.id)
     }
 
     fn propose(&self, proposal: &Proposal) -> Result<String> {
@@ -380,6 +412,33 @@ impl Forge for GitHub {
         Ok(())
     }
 
+    fn milestone(&self, title: &str) -> Result<Option<Milestone>> {
+        let milestones: Vec<RepositoryMilestone> = self.list("milestones?state=all")?;
+        let found = milestones.into_iter().find(|milestone| milestone.title == title);
+        Ok(found.map(|milestone| Milestone { id: milestone.number, open: milestone.state == "open" }))
+    }
+
+    fn close(&self, milestone: &Milestone) -> Result<()> {
+        self.http.tell(&Method::PATCH, &format!("{}/milestones/{}", self.api, milestone.id), Some(&json!({ "state": "closed" })))
+    }
+
+    fn issues(&self, labels: &[String]) -> Result<Vec<Ticket>> {
+        let issues: Vec<Issue> = self.list(&format!("issues?state=open&labels={}", encoded(&labels.join(","))))?;
+        Ok(issues.into_iter().filter(|issue| issue.pull_request.is_none()).map(Ticket::from).collect())
+    }
+
+    fn issue(&self, number: u64) -> Result<Option<Ticket>> {
+        let issue: Option<Issue> = self.http.get(&format!("{}/issues/{number}", self.api))?;
+        Ok(issue.map(Ticket::from))
+    }
+
+    fn unlabel(&self, issue: u64, label: &str) -> Result<()> {
+        match self.http.tell(&Method::DELETE, &format!("{}/issues/{issue}/labels/{}", self.api, encoded(label)), None) {
+            Err(error) if is_refused(&error, StatusCode::NOT_FOUND) => Ok(()),
+            result => result,
+        }
+    }
+
     fn attest(&self, bundle: &Value) -> Result<()> {
         match self.http.tell(&Method::POST, &format!("{}/attestations", self.api), Some(&json!({ "bundle": bundle }))) {
             Err(error) if is_refused(&error, StatusCode::FORBIDDEN) => {
@@ -420,16 +479,5 @@ impl Forge for GitHub {
             }));
         }
         Ok(found)
-    }
-}
-
-/// The media type of an asset, by its extension.
-fn media_type(name: &str) -> &'static str {
-    match name.rsplit('.').next() {
-        Some("gz" | "tgz") => "application/gzip",
-        Some("zip" | "whl") => "application/zip",
-        Some("json") => "application/json",
-        Some("sha256" | "txt" | "SHA256SUMS") => "text/plain",
-        _ => "application/octet-stream",
     }
 }
