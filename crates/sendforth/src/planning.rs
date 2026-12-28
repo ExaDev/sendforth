@@ -3,6 +3,7 @@
 use crate::assets::expected;
 use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
+use crate::releasing::is_proposal;
 use crate::tapping::is_behind;
 use crate::{forge, registry};
 use anyhow::{Context as _, Result, bail};
@@ -37,11 +38,12 @@ pub(crate) fn make(context: &Context) -> Result<Plan> {
 
 pub(crate) fn draft(context: &Context) -> Result<Draft> {
     let (mut repository, loaded) = context.read("HEAD")?;
+    let git = context.git()?;
     let mut notes = Vec::new();
     if let Some(before) = repository.before_release() {
         let made = plan::plan(&before, &loaded.config)?;
         let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
-        match is_unfinished(&context.git()?, &repository, &made) {
+        match is_unfinished(&git, &repository, &made) {
             Ok(true) => {
                 notes.push(format!("{tags} was tagged from this commit and its release is not finished, so this plan finishes it"));
                 repository = before;
@@ -50,8 +52,9 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
             Err(error) => notes.push(format!("could not see whether the release of {tags} is finished: {error:#}")),
         }
     }
-    notes.extend(registry::survey(&mut repository, &loaded.config)?);
+    notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
     let mut plan = plan::plan(&repository, &loaded.config)?;
+    plan.proposed = is_proposal(&git, &plan)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
@@ -192,6 +195,9 @@ impl Display for PlanReport {
         }
         if plan.releases.is_empty() {
             return writeln!(formatter, "Nothing {}to release.", if plan.unpublished.is_empty() { "" } else { "new " });
+        }
+        if plan.proposed {
+            writeln!(formatter, "\nThese are proposed in a pull request, and released once it has merged.")?;
         }
         for release in &plan.releases {
             let previous = release.previous.as_ref().map_or_else(|| "first release".to_owned(), |previous| previous.version.to_string());

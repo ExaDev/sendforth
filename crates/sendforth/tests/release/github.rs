@@ -96,6 +96,10 @@ impl State {
         match (method, parts.as_slice()) {
             (Method::Get, []) => ok(json!({"permissions": {"push": true}})),
             (Method::Get, ["releases"]) => ok(json!(self.releases)),
+            (Method::Get, ["releases", "assets", id]) => match self.files.iter().find(|(file, _)| file.to_string() == *id) {
+                Some((_, content)) => (200, content.clone()),
+                None => missing,
+            },
             (Method::Get, ["releases", id]) => match self.releases.iter().find(|release| is(release, "id", id)) {
                 Some(release) => ok(release.clone()),
                 None => missing,

@@ -1,6 +1,6 @@
 //! crates.io and other registries of crates.
 
-use super::{Presence, Registry, identity, only, token};
+use super::{Presence, Registry, Wanted, check_trusted, identity, only, token};
 use crate::http::{Http, Refused, check_private, read};
 use crate::steps::Report;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -50,6 +50,7 @@ impl Crates {
 
     /// Runs `work` with a client that may publish, and gives a short-lived credential back afterwards.
     fn authorised<T>(&self, api: &str, work: impl FnOnce(&Http) -> Result<T>) -> Result<T> {
+        self.check()?;
         #[derive(Deserialize)]
         struct Answer {
             token: String,
@@ -92,12 +93,17 @@ impl Registry for Crates {
         &self.name
     }
 
-    fn presence(&self, name: &str, version: &Version) -> Result<Presence> {
+    /// The index names the address that takes the uploads, so a trusted index is one whose choice of that is trusted too.
+    fn check(&self) -> Result<()> {
+        check_trusted(&self.index, &["index.crates.io"])
+    }
+
+    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
         #[derive(Deserialize)]
         struct Line {
             vers: String,
         }
-        let address = format!("{}/{}", self.index, index_path(name));
+        let address = format!("{}/{}", self.index, index_path(wanted.name));
         let response = match self.http.send(&Method::GET, &address, &Ok) {
             Ok(response) => response,
             Err(error) => {
@@ -113,26 +119,32 @@ impl Registry for Crates {
         for line in text.lines().filter(|line| !line.is_empty()) {
             let line: Line = serde_json::from_str(line).with_context(|| format!("{address} holds something unexpected"))?;
             // Two versions that differ only in their build metadata are one to a registry.
-            if Version::parse(&line.vers).is_ok_and(|other| other.cmp_precedence(version).is_eq()) {
+            if Version::parse(&line.vers).is_ok_and(|other| other.cmp_precedence(wanted.version).is_eq()) {
                 return Ok(Presence::Version);
             }
         }
         Ok(Presence::Package)
     }
 
-    fn files(&self, release: &Release, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        only(files, &format!("{}-{}.crate", release.package.published_name, release.version))
+    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        only(files, &format!("{}-{}.crate", wanted.name, wanted.version))
     }
 
     fn upload(&self, _: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
         let (name, version) = (&release.package.published_name, &release.version);
         let action = format!("publish {name} {version} to {}", self.name);
-        if self.presence(name, version)? == Presence::Version {
+        let wanted = Wanted { name, version, wheels: 0 };
+        if self.presence(&wanted)? == Presence::Version {
             report.already(action);
             return Ok(());
         }
         let bytes = std::fs::read(file)?;
-        let metadata = serde_json::to_vec(&metadata(&bytes).with_context(|| format!("{} is not a crate", file.display()))?)?;
+        let metadata = metadata(&bytes).with_context(|| format!("{} is not a crate", file.display()))?;
+        for (field, planned) in [("name", name.clone()), ("vers", version.to_string())] {
+            let found = metadata.get(field).and_then(Value::as_str).unwrap_or_default();
+            ensure!(found == planned, "{} holds `{found}`, and the plan has `{planned}`", file.display());
+        }
+        let metadata = serde_json::to_vec(&metadata)?;
         let mut body = Vec::with_capacity(metadata.len() + bytes.len() + 8);
         for part in [&metadata, &bytes] {
             body.extend(u32::try_from(part.len())?.to_le_bytes());
@@ -146,7 +158,7 @@ impl Registry for Crates {
             match sent {
                 Ok(answer) => Ok(answer),
                 // The index can lag behind the registry, and an answer can be lost after the upload arrived.
-                Err(_) if self.presence(name, version).is_ok_and(|presence| presence == Presence::Version) => Ok(Value::Null),
+                Err(_) if self.presence(&wanted).is_ok_and(|presence| presence == Presence::Version) => Ok(Value::Null),
                 Err(error) => Err(error),
             }
         })?;

@@ -7,6 +7,7 @@ files = ["action.yml"]
 
 [hooks]
 prepared = ["cargo run --quiet --package packaging"]
+before_public = ["cargo run --quiet --package packaging -- check"]
 
 [build.sendforth]
 targets = [

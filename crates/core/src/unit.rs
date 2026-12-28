@@ -33,14 +33,20 @@ impl Plan {
         units
     }
 
-    /// What still has to reach a registry: versions that were tagged before, and then the new ones, each after those it depends on.
+    /// What still has to reach a registry: versions that were tagged before, and then the new ones unless they are only proposed, each after those it depends on.
     pub fn pending(&self) -> impl Iterator<Item = &Release> {
+        let new: &[Release] = if self.proposed { &[] } else { &self.releases };
+        self.unpublished.iter().map(|entry| &entry.release).chain(new)
+    }
+
+    /// Every version in the plan: those that were tagged before and never published, and the new ones.
+    pub fn versions(&self) -> impl Iterator<Item = &Release> {
         self.unpublished.iter().map(|entry| &entry.release).chain(&self.releases)
     }
 
     /// The id and name of every package, releasing or not.
     pub fn packages(&self) -> impl Iterator<Item = (&str, &str)> {
-        let releasing = self.pending().map(|release| (release.package.id.as_str(), release.package.name.as_str()));
+        let releasing = self.versions().map(|release| (release.package.id.as_str(), release.package.name.as_str()));
         releasing.chain(self.unchanged.iter().map(|unchanged| (unchanged.package.id.as_str(), unchanged.package.name.as_str())))
     }
 }

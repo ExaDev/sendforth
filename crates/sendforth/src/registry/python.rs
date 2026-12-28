@@ -1,8 +1,8 @@
 //! PyPI and other indexes with its interface.
 
-use super::{Presence, Registry, attestation, identity, token};
+use super::{Presence, Registry, Wanted, attestation, check_trusted, identity, token};
 use crate::digest;
-use crate::http::{Http, check_private};
+use crate::http::Http;
 use crate::steps::Report;
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
@@ -10,7 +10,6 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use reqwest::blocking::multipart::{Form, Part};
 use reqwest::{Method, Url};
-use semver::Version;
 use sendforth_core::config::PythonIndex;
 use sendforth_core::manifest::normalise_python;
 use sendforth_core::plan::{Plan, Release};
@@ -19,6 +18,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
+
+/// The public indexes: the host of each, the host that takes its uploads, and the reader that it wants an identity to name.
+const PUBLIC: [(&str, &str, &str); 2] = [("pypi.org", "upload.pypi.org", "pypi"), ("test.pypi.org", "test.pypi.org", "testpypi")];
 
 /// An index of Python distributions.
 pub struct Index {
@@ -37,10 +39,17 @@ struct Hosted {
 
 impl Index {
     pub fn new(settings: &PythonIndex) -> Result<Self> {
-        check_private(&settings.upload)?;
         let index = settings.index.trim_end_matches('/').to_owned();
         let host = Url::parse(&index).with_context(|| format!("publish.python.index: `{index}` is not an address"))?;
         let host = host.host_str().unwrap_or_default().to_owned();
+        let upload =
+            Url::parse(&settings.upload).with_context(|| format!("publish.python.upload: `{}` is not an address", settings.upload))?;
+        let upload = upload.host_str().unwrap_or_default();
+        // The index says what exists already, which decides what is uploaded.
+        ensure!(
+            PUBLIC.iter().all(|(index, uploads, _)| (host == *index) == (upload == *uploads)),
+            "publish.python: {upload} does not take the uploads of {host}"
+        );
         Ok(Self { upload: settings.upload.clone(), index, host, attestations: settings.attestations, http: Http::new(None)? })
     }
 
@@ -57,6 +66,7 @@ impl Index {
 
     /// The value of the `authorization` header for an upload.
     fn credential(&self) -> Result<String> {
+        self.check()?;
         #[derive(Deserialize)]
         struct Audience {
             audience: String,
@@ -70,9 +80,15 @@ impl Index {
             None => {
                 let mut origin = Url::parse(&self.index)?;
                 origin.set_path("/_/oidc/");
-                check_private(origin.as_str())?;
                 let audience: Option<Audience> = self.http.get(origin.join("audience")?.as_str())?;
                 let audience = audience.with_context(|| format!("{} takes no trusted publishers, so it needs a PYPI_TOKEN", self.host))?;
+                // An identity for the reader `pypi` publishes to PyPI, whoever asked for it.
+                let taken = PUBLIC.iter().find(|(.., reader)| *reader == audience.audience);
+                ensure!(
+                    taken.is_none_or(|(index, ..)| *index == self.host),
+                    "{} asks for an identity that is meant for another index",
+                    self.host
+                );
                 let Some(identity) = identity::token(&audience.audience, "PYPI_ID_TOKEN")? else {
                     bail!("nothing says who publishes to {}: {} PYPI_TOKEN", self.host, identity::NO_CREDENTIAL);
                 };
@@ -108,18 +124,25 @@ impl Registry for Index {
         &self.host
     }
 
-    fn presence(&self, name: &str, version: &Version) -> Result<Presence> {
-        let Some(files) = self.hosted(name)? else { return Ok(Presence::Nothing) };
-        let wanted = version::python(version);
+    fn check(&self) -> Result<()> {
+        check_trusted(&self.index, &PUBLIC.map(|(index, ..)| index))?;
+        check_trusted(&self.upload, &PUBLIC.map(|(_, upload, _)| upload))
+    }
+
+    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
+        let Some(files) = self.hosted(wanted.name)? else { return Ok(Presence::Nothing) };
+        let version = version::python(wanted.version);
         let files: Vec<_> = files.iter().filter_map(|file| split(&file.filename)).collect();
         // The source comes last, so a version without it stopped half way, unless the project never has one.
-        let sources = files.iter().any(|(_, _, python)| python.is_none());
-        let complete = files.iter().any(|(_, version, python)| *version == wanted && (python.is_none() || !sources));
+        let has_sources = files.iter().any(|(_, _, python)| python.is_none());
+        let (wheels, sources): (Vec<_>, Vec<_>) =
+            files.iter().filter(|(_, other, _)| *other == version).partition(|(_, _, python)| python.is_some());
+        let complete = wheels.len() >= wanted.wheels && if has_sources { !sources.is_empty() } else { !wheels.is_empty() };
         Ok(if complete { Presence::Version } else { Presence::Package })
     }
 
-    fn files(&self, release: &Release, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let (name, version) = (normalise_python(&release.package.published_name), version::python(&release.version));
+    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let (name, version) = (normalise_python(wanted.name), version::python(wanted.version));
         let mut found: Vec<(bool, PathBuf)> = Vec::new();
         for path in files {
             let file = file_name(path);
@@ -133,6 +156,12 @@ impl Registry for Index {
         ensure!(
             !found.is_empty(),
             "no wheel or source of {name} {version} is among the packages; `sendforth build` and `sendforth pack` make them"
+        );
+        let wheels = found.iter().filter(|(is_source, _)| !is_source).count();
+        ensure!(
+            wheels >= wanted.wheels,
+            "{name} {version} has {wheels} of its {} wheels among the packages; every build of the plan makes one",
+            wanted.wheels
         );
         found.sort();
         Ok(found.into_iter().map(|(_, path)| path).collect())
@@ -151,6 +180,17 @@ impl Registry for Index {
         let bytes = std::fs::read(file)?;
         let python = split(&name).and_then(|(_, _, python)| python.map(str::to_owned));
         let metadata = core_metadata(&bytes, python.is_some()).with_context(|| format!("{name} is not a Python distribution"))?;
+        let headers = form_fields(&metadata);
+        let header = |name: &str| headers.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str()).unwrap_or_default();
+        let planned = (normalise_python(&release.package.published_name), version::python(&release.version));
+        ensure!(
+            (normalise_python(header("name")), header("version")) == (planned.0.clone(), planned.1.as_str()),
+            "{name} holds `{} {}`, and the plan has `{} {}`",
+            header("name"),
+            header("version"),
+            planned.0,
+            planned.1
+        );
         let sha256 = digest::of(bytes.as_slice())?;
         let mut fields = vec![
             (":action".to_owned(), "file_upload".to_owned()),
@@ -159,7 +199,7 @@ impl Registry for Index {
             ("pyversion".to_owned(), python.unwrap_or_else(|| "source".to_owned())),
             ("sha256_digest".to_owned(), sha256.clone()),
         ];
-        fields.extend(form_fields(&metadata));
+        fields.extend(headers);
         report.act(action, || {
             if self.attestations
                 && let Some(attestation) = attestation::publication(&name, &sha256)?
@@ -240,6 +280,19 @@ fn form_fields(metadata: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_that_does_not_go_with_the_upload_address_is_refused() {
+        let open = |index: &str, upload: &str| {
+            Index::new(&PythonIndex { index: index.to_owned(), upload: upload.to_owned(), attestations: true }).is_ok()
+        };
+        assert!(open("https://pypi.org/simple", "https://upload.pypi.org/legacy/"));
+        assert!(open("https://test.pypi.org/simple", "https://test.pypi.org/legacy/"));
+        assert!(open("https://a.example/simple", "https://b.example/legacy/"));
+        assert!(!open("https://test.pypi.org/simple", "https://upload.pypi.org/legacy/"));
+        assert!(!open("https://a.example/simple", "https://upload.pypi.org/legacy/"));
+        assert!(!open("https://pypi.org/simple", "https://b.example/legacy/"));
+    }
 
     #[test]
     fn a_file_name_says_which_package_and_version_it_is() {

@@ -20,12 +20,18 @@ pub struct State {
     pub published: Vec<String>,
     /// Names whose next upload is refused.
     pub refused: Vec<String>,
+    /// The npm packages that only those with a credential see.
+    pub hidden: Vec<String>,
+    /// Whether the credential of a trusted publisher can only write.
+    pub write_only: bool,
+    /// The reader that the Python index wants an identity to name.
+    pub audience: Option<String>,
     /// How many of the next uploads are told to come back in a second.
     pub busy: u32,
     /// The files, by their address.
     files: BTreeMap<String, Vec<u8>>,
     /// The credentials that were given out, each with the package it is for.
-    tokens: BTreeMap<String, String>,
+    pub tokens: BTreeMap<String, String>,
 }
 
 pub struct Registries {
@@ -105,9 +111,10 @@ impl Registries {
         )
     }
 
-    /// The variables that a GitHub job with `id-token: write` has.
-    pub fn identity(&self) -> [(&'static str, String); 2] {
+    /// The variables that a GitHub job with `id-token: write` has, and the one that lets it publish here.
+    pub fn identity(&self) -> [(&'static str, String); 3] {
         [
+            ("SENDFORTH_REGISTRIES", "localhost 127.0.0.1".to_owned()),
             ("ACTIONS_ID_TOKEN_REQUEST_URL", format!("{}/identity?version=2", self.url)),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request".to_owned()),
         ]
@@ -172,9 +179,9 @@ impl State {
                 Answer { status: 204, body: Vec::new(), ..ok(&Value::Null) }
             }
             (Method::Put, "/api/v1/crates/new") => self.crate_upload(bearer, &request.body),
-            (Method::Get, "/_/oidc/audience") => ok(&json!({"audience": "pypi"})),
+            (Method::Get, "/_/oidc/audience") => ok(&json!({"audience": self.audience.as_deref().unwrap_or("demo")})),
             (Method::Post, "/_/oidc/mint-token") => {
-                assert_eq!(audience(&sent["token"]), "pypi");
+                assert_eq!(audience(&sent["token"]), "demo");
                 self.grant("")
             }
             (Method::Post, "/legacy/") => self.python_upload(request),
@@ -191,7 +198,10 @@ impl State {
                 self.grant(path.trim_start_matches("/npm/-/npm/v1/oidc/token/exchange/package/"))
             }
             (Method::Get, path) if path.starts_with("/npm/") => match self.npm.get(path.trim_start_matches("/npm/")) {
-                Some(package) => ok(package),
+                Some(package) if !self.hidden.iter().any(|name| package["name"] == *name) || (bearer.is_some() && !self.write_only) => {
+                    ok(package)
+                }
+                Some(_) => refuse(404, "no such package"),
                 None => refuse(404, "no such package"),
             },
             (Method::Put, path) if path.starts_with("/npm/") => self.npm_upload(base, bearer, path.trim_start_matches("/npm/"), &sent),

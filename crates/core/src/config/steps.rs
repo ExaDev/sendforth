@@ -129,7 +129,7 @@ impl Default for Changelog {
     }
 }
 
-/// Commands to run at points of a release, each by the system's shell in the repository's root. They get the versions in the environment: `SENDFORTH_PLAN` is the plan file, and for a repository that releases one thing `SENDFORTH_VERSION` and `SENDFORTH_TAG` are its version and tag.
+/// Commands to run at points of a release, each by the system's shell in the repository's root. They get the versions in the environment: `SENDFORTH_PLAN` is the plan file, `SENDFORTH_STEP` the operation that runs the command, and for a repository that releases one thing `SENDFORTH_VERSION` and `SENDFORTH_TAG` are its version and tag.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -143,6 +143,9 @@ pub struct Hooks {
     /// Before anything is pushed. A failure stops the release.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub before_tag: Vec<String>,
+    /// Before the drafted releases are made public. A failure leaves them drafts. `SENDFORTH_CHECKSUMS` is a file that lists the checksum of every file in them, in the form that `sha256sum --check` reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before_public: Vec<String>,
     /// After the release is complete. These run again when a release is resumed, so they must be safe to repeat.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<String>,

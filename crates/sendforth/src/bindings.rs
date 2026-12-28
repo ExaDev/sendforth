@@ -3,6 +3,7 @@
 use crate::git::{Git, Surroundings};
 use crate::operation::Context;
 use crate::planning;
+use crate::releasing::is_proposal;
 use boltffi::{error, export};
 use sendforth_core::config::Config;
 use sendforth_core::plan::{self, Plan};
@@ -36,8 +37,10 @@ pub fn plan(directory: String) -> Result<Plan, Failure> {
 #[export]
 pub fn plan_with(directory: String, config: Config) -> Result<Plan, Failure> {
     let planned = || -> anyhow::Result<Plan> {
-        let repository = Git::open(Path::new(&directory))?.repository("HEAD", &config, &Surroundings::read()?)?;
-        Ok(plan::plan(&repository, &config)?)
+        let git = Git::open(Path::new(&directory))?;
+        let mut plan = plan::plan(&git.repository("HEAD", &config, &Surroundings::read()?)?, &config)?;
+        plan.proposed = is_proposal(&git, &plan)?;
+        Ok(plan)
     };
     Ok(planned()?)
 }

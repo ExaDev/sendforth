@@ -22,6 +22,19 @@ pub struct Job {
     pub commit: Option<String>,
 }
 
+/// What a job made, for a tool whose files only the tool itself names. `build` writes one beside the files, `upload` attaches it to the draft, and `finalise` checks the draft against it and takes it away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// The tag of the release that the files belong to.
+    pub tag: String,
+    /// The names of the files.
+    pub files: Vec<String>,
+}
+
+/// How the name of every [`Record`] ends.
+pub const RECORD: &str = ".files.json";
+
 /// Why a build cannot be planned.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -67,6 +80,21 @@ pub fn package_of(name: &str, build: &Build, ids: &[(&str, &str)]) -> Result<Str
         (None, [(id, _)]) if build.package.is_none() => Ok((*id).to_owned()),
         _ => Err(BuildError::Package { build: name.to_owned(), packages: ids.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ") }),
     }
+}
+
+/// How many wheels the builds of `config` make at least for the package `id`, which is one for each target.
+///
+/// # Errors
+///
+/// Fails when a build belongs to no package.
+pub fn wheels(config: &Config, ids: &[(&str, &str)], id: &str) -> Result<usize, BuildError> {
+    let mut wheels = 0;
+    for (name, build) in config.build.iter().filter(|(_, build)| build.kind == BuildKind::Maturin) {
+        if package_of(name, build, ids)? == id {
+            wheels += build.targets.len();
+        }
+    }
+    Ok(wheels)
 }
 
 /// The jobs that build what `releases` need.
@@ -127,7 +155,7 @@ impl<'a> Prepared<'a> {
         let (name, build) = plan.config.build.get_key_value(name).ok_or_else(unknown)?;
         let ids: Vec<(&str, &str)> = plan.packages().collect();
         let package = package_of(name, build, &ids)?;
-        let release = plan.pending().find(|release| release.package.id == package).ok_or_else(unknown)?;
+        let release = plan.versions().find(|release| release.package.id == package).ok_or_else(unknown)?;
         let target = Target::parse(triple).map_err(|source| BuildError::Target { build: name.clone(), source })?;
         let mut prepared = Self { name, build, release, target, stem: String::new(), checksums: plan.config.release.checksums };
         prepared.stem = prepared.render(&build.archive.name)?;
@@ -204,6 +232,12 @@ impl<'a> Prepared<'a> {
             LinuxFormat::Apk => format!("{name}_{version}_{machine}.apk"),
         };
         settings.formats.iter().map(|format| (*format, file(*format))).collect()
+    }
+
+    /// The file name of the [`Record`] of what the job made, or `None` when [`Self::assets`] knows that beforehand.
+    #[must_use]
+    pub fn record(&self) -> Option<String> {
+        matches!(self.build.kind, BuildKind::Maturin | BuildKind::Command).then(|| format!("{}-{}{RECORD}", self.name, self.target.triple))
     }
 
     /// The names of the files that the job makes for the release. Only the tool itself knows those of a wheel or of a build made by commands.

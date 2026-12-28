@@ -1,5 +1,6 @@
 //! Debian, RPM and Alpine packages, written without the distributions' own tools.
 
+use crate::building::made_at;
 use crate::digest;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use flate2::{Compression, GzBuilder};
@@ -87,7 +88,7 @@ impl Contents {
             members,
             post_install: script(&settings.post_install)?,
             pre_remove: script(&settings.pre_remove)?,
-            time: u64::try_from(plan.time)?,
+            time: made_at(root)?,
         })
     }
 

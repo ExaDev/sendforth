@@ -8,8 +8,8 @@ use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
-use sendforth_core::build::Prepared;
-use sendforth_core::config::MovingTag;
+use sendforth_core::build::{Prepared, RECORD, Record};
+use sendforth_core::config::{BuildKind, MovingTag};
 use sendforth_core::filter;
 use sendforth_core::plan::Plan;
 use sendforth_core::unit::Unit;
@@ -72,7 +72,7 @@ pub(crate) fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>
     Ok(names)
 }
 
-/// Attaches `file`, unless the same file is there. A draft's file is replaced; a public release's never is, since people may have it already. `rebuilt` files differ from one build to the next, so a public one that differs only means that this run repeats an earlier one.
+/// Attaches `file`, unless the same file is there. A draft's file is replaced; a public release's never is, since people may have it already. `rebuilt` files differ from one build to the next, so one that differs only means that this run repeats an earlier one. The one that is there stays, also in a draft, because the commit that was tagged can hold its checksum.
 fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &str, file: &Path, rebuilt: bool) -> Result<()> {
     let there = release.assets.iter().find(|attached| attached.asset.name == name);
     if let Some(there) = there {
@@ -80,9 +80,9 @@ fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &st
             report.already(format!("attach {name}"));
             return Ok(());
         }
-        if !release.draft && there.complete && rebuilt {
+        if there.complete && rebuilt {
             report.already(format!("attach {name}"));
-            report.notes.push(format!("the release {} is public and keeps the `{name}` it has, which another build made", release.url));
+            report.notes.push(format!("the release {} keeps the `{name}` it has, which another build made", release.url));
             return Ok(());
         }
         ensure!(
@@ -100,6 +100,20 @@ fn attach(report: &mut Report, forge: &dyn Forge, release: &Published, name: &st
     Ok(())
 }
 
+/// Reads the record of a build.
+fn read_record(bytes: &[u8]) -> Result<Record> {
+    serde_json::from_slice(bytes).context("the record of a build is not one that this version of sendforth wrote")
+}
+
+/// The checksum file `name` for the file that the release has, when that file is there already. The one that was built along with another file would not fit it.
+fn own_checksum(release: &Published, name: &str, scratch: &Path) -> Result<Option<PathBuf>> {
+    let Some(of) = name.strip_suffix(".sha256") else { return Ok(None) };
+    let Some(there) = release.assets.iter().find(|attached| attached.complete && attached.asset.name == of) else { return Ok(None) };
+    let file = scratch.join(name);
+    std::fs::write(&file, format!("{}  {of}\n", there.asset.sha256))?;
+    Ok(Some(file))
+}
+
 impl Operation for Upload {
     const NAME: &'static str = "upload";
     const ABOUT: &'static str = "Attach files to the drafted releases";
@@ -108,15 +122,29 @@ impl Operation for Upload {
     type Output = Report;
 
     fn run(input: UploadInput, context: &Context) -> Result<Report> {
-        Session::open(context, &input.plan)?.guard(Self::NAME, |session| {
+        Session::open(context, &input.plan, Self::NAME)?.guard(|session| {
+            if session.plan.proposed {
+                return Ok(());
+            }
             let forge = session.forge()?;
             forge.check_access()?;
-            let expected = expected(&session.plan)?;
+            let mut expected = expected(&session.plan)?;
+            let files = collect(&input.files)?;
+            let mut records = BTreeMap::new();
+            for (name, file) in files.iter().filter(|(name, _)| name.ends_with(RECORD)) {
+                let record = read_record(&std::fs::read(file)?).with_context(|| format!("{} cannot be read", file.display()))?;
+                records.insert(name.clone(), record.tag.clone());
+                expected.entry(record.tag).or_default().extend(record.files);
+            }
+            let scratch = tempfile::tempdir()?;
             let units: Vec<String> = session.plan.units().iter().map(|unit| unit.tag.to_owned()).collect();
             let mut releases: BTreeMap<String, Option<Published>> = BTreeMap::new();
-            for (name, file) in collect(&input.files)? {
+            for (name, file) in files {
                 let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
-                let by_name = made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256")?));
+                let by_name = match records.get(&name) {
+                    Some(tag) => Some(tag.clone()),
+                    None => made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256")?)),
+                };
                 let rebuilt = by_name.is_some();
                 let tag = match (by_name.or_else(|| input.tag.clone()), units.as_slice()) {
                     (Some(tag), _) => tag,
@@ -133,7 +161,12 @@ impl Operation for Upload {
                     }
                 };
                 match release {
-                    Some(release) => attach(&mut session.report, forge.as_ref(), &release, &name, &file, rebuilt)?,
+                    // Only a draft is checked against its records, and nobody else has a use for them.
+                    Some(release) if name.ends_with(RECORD) && !release.draft => {}
+                    Some(release) => {
+                        let file = own_checksum(&release, &name, scratch.path())?.unwrap_or(file);
+                        attach(&mut session.report, forge.as_ref(), &release, &name, &file, rebuilt)?;
+                    }
                     None if session.report.dry_run => {
                         session.report.act(format!("attach {name}"), || Ok(()))?;
                     }
@@ -157,17 +190,31 @@ impl Operation for Finalise {
     type Output = Report;
 
     fn run(input: StepInput, context: &Context) -> Result<Report> {
-        Session::open(context, input.plan())?.guard(Self::NAME, |session| {
+        Session::open(context, input.plan(), Self::NAME)?.guard(|session| {
             let plan = session.plan.clone();
-            if plan.releases.is_empty() {
+            if plan.releases.is_empty() || plan.proposed {
                 return Ok(());
             }
             if plan.config.release.enabled {
                 let forge = session.forge()?;
                 forge.check_access()?;
                 let expected = expected(&plan)?;
+                let mut listed = String::new();
+                let mut ready = Vec::new();
                 for unit in plan.units() {
-                    complete(session, forge.as_ref(), &plan, &unit, expected.get(unit.tag))?;
+                    if let Some(release) = complete(session, forge.as_ref(), &plan, &unit, expected.get(unit.tag))? {
+                        listed.push_str(&list(&release));
+                        ready.push((unit, release));
+                    }
+                }
+                if ready.iter().any(|(_, release)| release.draft) || session.report.dry_run {
+                    let file = tempfile::NamedTempFile::new()?;
+                    std::fs::write(file.path(), listed)?;
+                    let more = [("SENDFORTH_CHECKSUMS", file.path().as_os_str())];
+                    session.hooks("before_public", &plan.config.hooks.before_public, &more)?;
+                }
+                for (unit, release) in &ready {
+                    make_public(session, forge.as_ref(), &plan, unit, release)?;
                 }
                 for unit in plan.units() {
                     move_tags(session, forge.as_ref(), &plan, &unit)?;
@@ -184,18 +231,65 @@ impl Operation for Finalise {
                     push_moving_tags(session, &plan, &unit)?;
                 }
             }
-            session.hooks("released", &plan.config.hooks.released)
+            session.hooks("released", &plan.config.hooks.released, &[])
         })
     }
 }
 
-/// Checks a release's files, adds the rest, and makes it public.
-fn complete(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, expected: Option<&BTreeSet<String>>) -> Result<()> {
+/// The checksum of each file of a release, in the form that `sha256sum --check` reads.
+fn list(release: &Published) -> String {
+    let listed: BTreeMap<&str, &str> = release
+        .assets
+        .iter()
+        .map(|attached| &attached.asset)
+        .filter(|asset| asset.name != CHECKSUMS && !asset.name.ends_with(".sha256") && !asset.name.ends_with(RECORD))
+        .map(|asset| (asset.name.as_str(), asset.sha256.as_str()))
+        .collect();
+    listed.iter().map(|(name, sha256)| format!("{sha256}  {name}\n")).collect()
+}
+
+/// What the draft's records say it must have, and which builds have no record although they need one.
+fn recorded(forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published) -> Result<BTreeSet<String>> {
+    let has = |name: &str| release.assets.iter().find(|attached| attached.complete && attached.asset.name == name);
+    let mut jobs = Vec::new();
+    for job in plan.jobs.iter().filter(|job| job.commit.is_none()) {
+        let prepared = Prepared::new(plan, &job.build, &job.target)?;
+        if let Some(record) = prepared.record().filter(|_| prepared.release.tag == unit.tag) {
+            jobs.push((prepared, record));
+        }
+    }
+    let mut wanted = BTreeSet::new();
+    for (job, record) in &jobs {
+        // Wheels go to an index, and a release has them only when the workflow uploads them. Then it has those of every target.
+        let is_used =
+            job.build.kind == BuildKind::Command || jobs.iter().any(|(other, record)| other.name == job.name && has(record).is_some());
+        if !is_used {
+            continue;
+        }
+        match has(record) {
+            Some(attached) => wanted.extend(read_record(&forge.read(attached.id)?)?.files),
+            None => {
+                wanted.insert(record.clone());
+            }
+        }
+    }
+    Ok(wanted)
+}
+
+/// Checks a drafted release's files and adds the rest. Returns the release as it is then, or `None` when a dry run finds none.
+fn complete(
+    session: &mut Session,
+    forge: &dyn Forge,
+    plan: &Plan,
+    unit: &Unit<'_>,
+    expected: Option<&BTreeSet<String>>,
+) -> Result<Option<Published>> {
     let settings = &plan.config.release;
     let found = forge.find(unit.tag)?;
     let Some(release) = found else {
         ensure!(session.report.dry_run, "there is no release {}; `sendforth release` makes it", unit.tag);
-        return session.report.act(format!("make the release {} public", unit.tag), || Ok(())).map(|_| ());
+        session.report.act(format!("make the release {} public", unit.tag), || Ok(()))?;
+        return Ok(None);
     };
     let extra = filter::globs(settings.assets.iter().map(String::as_str))?;
     let files = if settings.assets.is_empty() { Vec::new() } else { walk::files(session.git.directory())? };
@@ -206,7 +300,9 @@ fn complete(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'
     let release = if session.report.dry_run { release } else { forge.find(unit.tag)?.context("the release is gone")? };
     let whole: BTreeSet<&str> =
         release.assets.iter().filter(|attached| attached.complete).map(|attached| attached.asset.name.as_str()).collect();
-    let missing: Vec<&str> = expected.into_iter().flatten().map(String::as_str).filter(|name| !whole.contains(name)).collect();
+    let recorded = if release.draft { recorded(forge, plan, unit, &release)? } else { BTreeSet::new() };
+    let missing: Vec<&str> =
+        expected.into_iter().flatten().chain(&recorded).map(String::as_str).filter(|name| !whole.contains(name)).collect();
     ensure!(
         missing.is_empty() || session.report.dry_run,
         "the release {} lacks {}; upload them and run this again",
@@ -214,21 +310,22 @@ fn complete(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'
         missing.join(", ")
     );
 
-    let listed: BTreeMap<&str, &str> = release
-        .assets
-        .iter()
-        .map(|attached| &attached.asset)
-        .filter(|asset| asset.name != CHECKSUMS && !asset.name.ends_with(".sha256"))
-        .map(|asset| (asset.name.as_str(), asset.sha256.as_str()))
-        .collect();
-    if has_list(settings.checksums) && !listed.is_empty() {
-        let list: String = listed.iter().map(|(name, sha256)| format!("{sha256}  {name}\n")).collect();
+    let list = list(&release);
+    if has_list(settings.checksums) && !list.is_empty() {
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(CHECKSUMS);
         std::fs::write(&file, list)?;
         attach(&mut session.report, forge, &release, CHECKSUMS, &file, false)?;
     }
+    Ok(Some(release))
+}
+
+/// Makes a complete release public, without the records of its builds.
+fn make_public(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Unit<'_>, release: &Published) -> Result<()> {
     if release.draft {
+        for record in release.assets.iter().filter(|attached| attached.asset.name.ends_with(RECORD)) {
+            session.report.act(format!("take away {}", record.asset.name), || forge.detach(record.id))?;
+        }
         let mut content = content(plan, unit, is_latest(&session.git, plan, unit)?)?;
         // A person may have edited the draft's notes, and those are the ones to publish.
         content.body.clone_from(&release.body);
