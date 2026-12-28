@@ -81,7 +81,9 @@ fn violations((name, text, workflow): &Workflow) -> Vec<String> {
             breaks(format!("job {id} has an id-token in a pull request's run"));
         }
         let matrix = job["strategy"]["matrix"].as_object();
-        let planned = job["strategy"]["matrix"] == "${{ fromJSON(needs.plan.outputs.matrix) }}";
+        let planned = ["${{ fromJSON(needs.plan.outputs.matrix) }}", "${{ fromJSON(inputs.matrix) }}"]
+            .iter()
+            .any(|plan| job["strategy"]["matrix"] == *plan);
         let runners: Vec<&str> = match job["runs-on"].as_str() {
             // The plan's matrix comes from the configuration, whose runners another test looks at.
             Some("${{ matrix.runner }}") if planned => Vec::new(),
@@ -136,14 +138,12 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("notes", "shows a person the notes that `release` writes"),
     ("identity", "is for a program that prints its own version, and Cargo gives this one that"),
     ("affected", "chooses the jobs of a repository that tests its packages apart, and one job tests all of this one"),
-    ("prepare", "is the first part of `build` and `release`, for a workflow that commits by itself"),
     ("status", "follows a workflow from outside it"),
     ("init", "ran once, before there was a configuration"),
     ("skill", "writes files for the agent of whoever runs it"),
     ("pack", "makes packages for a registry, and no package of this repository is on one yet"),
     ("publish", "uploads to a registry, and no package of this repository is on one yet"),
     ("image", "makes container images, and this repository's program is not a service that people run in one"),
-    ("config", "shows a person the configuration that `check` reads"),
 ];
 
 #[test]
