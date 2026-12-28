@@ -147,6 +147,7 @@ enum ManifestKind {
     Cargo,
     Python,
     Plugin,
+    Galaxy,
 }
 
 /// The `package.json` fields that change what a consumer installs, or how the package resolves and loads.
@@ -200,6 +201,7 @@ fn manifest_kind(path: &str) -> Option<ManifestKind> {
         "package.json" => Some(ManifestKind::Npm),
         "Cargo.toml" => Some(ManifestKind::Cargo),
         "pyproject.toml" => Some(ManifestKind::Python),
+        "galaxy.yml" => Some(ManifestKind::Galaxy),
         "plugin.json" | "marketplace.json" if path.contains(".claude-plugin/") => Some(ManifestKind::Plugin),
         _ => None,
     }
@@ -238,6 +240,11 @@ impl ManifestKind {
                         remove(&mut manifest, "/tool");
                     }
                 }
+                Some(manifest)
+            }
+            Self::Galaxy => {
+                let mut manifest: Value = serde_saphyr::from_str(text).ok()?;
+                remove(&mut manifest, "/version");
                 Some(manifest)
             }
             Self::Plugin => {
@@ -325,6 +332,8 @@ mod tests {
         assert!(!edit("pyproject.toml", "[project]\nversion='1'", "[project]\nversion='2'\n[tool.ruff]\nline-length=1"));
         assert!(edit("pyproject.toml", "[project]\nname='a'", "[project]\nname='a'\ndependencies=['b']"));
         assert!(!edit("p/.claude-plugin/plugin.json", r#"{"name":"a","version":"1"}"#, r#"{"name":"a","version":"2"}"#));
+        assert!(!edit("galaxy.yml", "name: a\nversion: 1.0.0", "name: a\nversion: 1.1.0"));
+        assert!(edit("galaxy.yml", "name: a", "name: a\ndependencies: {b.c: '*'}"));
         assert!(edit("package.json", "not json", "{}"));
         assert!(Filter::new(&UserFacing::default(), Ecosystem::Npm).unwrap().accepts(&change("package.json")));
     }

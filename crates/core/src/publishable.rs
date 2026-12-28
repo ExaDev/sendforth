@@ -28,6 +28,7 @@ pub fn obstacles(files: &Files, packages: &[&Package], publish: &Publish) -> Res
             Ecosystem::Cargo => "Cargo.toml",
             Ecosystem::Npm => "package.json",
             Ecosystem::Python => "pyproject.toml",
+            Ecosystem::Galaxy => "galaxy.yml",
             _ => continue,
         };
         let file = join(&package.directory, name).unwrap_or_default();
@@ -36,6 +37,7 @@ pub fn obstacles(files: &Files, packages: &[&Package], publish: &Publish) -> Res
         let problems = match package.ecosystem {
             Ecosystem::Cargo => checked.cargo()?,
             Ecosystem::Npm => checked.npm(publish)?,
+            Ecosystem::Galaxy => checked.collection()?,
             _ => checked.python()?,
         };
         found.extend(problems.into_iter().map(|problem| Obstacle { file: file.clone(), problem }));
@@ -156,6 +158,42 @@ impl Checked<'_> {
                     .to_owned(),
             );
         }
+        Ok(problems)
+    }
+
+    /// What Galaxy's importer refuses. See <https://github.com/ansible/galaxy-importer/blob/master/galaxy_importer/schema.py>.
+    fn collection(&self) -> Result<Vec<String>, ManifestError> {
+        let manifest = &self.manifest;
+        let mut problems = Vec::new();
+        for field in ["namespace", "name"] {
+            let name = text(manifest, &format!("/{field}")).unwrap_or_default();
+            let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            if !name.starts_with(|c: char| c.is_ascii_lowercase()) || !name.chars().all(allowed) || name.contains("__") {
+                problems.push(format!("the {field} `{name}` is not one that Galaxy takes; use lower-case letters, digits and single `_`"));
+            }
+        }
+        if manifest.get("version").is_none() {
+            problems.push("it has no `version`, which a release writes".to_owned());
+        }
+        if strings(manifest, "/authors").next().is_none() {
+            problems.push("it has no `authors`, which Galaxy requires".to_owned());
+        }
+        match text(manifest, "/readme") {
+            Some(readme) => problems.extend(self.missing("readme", Some(readme))),
+            None => problems.push("it has no `readme`, which Galaxy requires".to_owned()),
+        }
+        let license_file = text(manifest, "/license_file").filter(|file| !file.is_empty());
+        match (strings(manifest, "/license").next(), license_file) {
+            (None, None) => problems.push("it has neither `license` nor `license_file`, and Galaxy requires one".to_owned()),
+            (Some(_), Some(_)) => problems.push("it has both `license` and `license_file`, and Galaxy takes only one".to_owned()),
+            (_, file) => problems.extend(self.missing("license_file", file)),
+        }
+        let kept = self.kept()?;
+        problems.extend(
+            table(manifest, "/dependencies")
+                .filter(|(name, _)| kept.contains(*name))
+                .map(|(name, _)| format!("it depends on `{name}`, which is in this repository and is not published")),
+        );
         Ok(problems)
     }
 

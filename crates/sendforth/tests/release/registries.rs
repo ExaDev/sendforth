@@ -28,6 +28,14 @@ pub struct State {
     pub audience: Option<String>,
     /// How many of the next uploads are told to come back in a second.
     pub busy: u32,
+    /// How many more uploads are taken before each is told to come back after so many seconds.
+    pub limit: Option<(u32, u32)>,
+    /// Crates that do not trust the workflow whose identity a short-lived credential was given out for.
+    pub distrusting: Vec<String>,
+    /// Stored credentials that may do anything.
+    pub owners: Vec<String>,
+    /// Stored credentials that may only make new packages.
+    pub starters: Vec<String>,
     /// The files, by their address.
     files: BTreeMap<String, Vec<u8>>,
     /// The credentials that were given out, each with the package it is for.
@@ -103,6 +111,19 @@ impl Registries {
         self.state.lock().unwrap()
     }
 
+    /// Has a first version of a crate that a trusted publisher can add to.
+    pub fn know_crate(&self, name: &str) {
+        let line = json!({"name": name, "vers": "1.0.0", "deps": [], "cksum": "0".repeat(64), "features": {}, "yanked": false});
+        self.state().crates.insert(name.to_owned(), vec![line]);
+    }
+
+    /// Has a first version of an npm package that a trusted publisher can add to.
+    pub fn know_npm(&self, name: &str) {
+        let package =
+            json!({"name": name, "versions": {"1.0.0": {"name": name, "version": "1.0.0", "dist": {}}}, "dist-tags": {"latest": "1.0.0"}});
+        self.state().npm.insert(name.to_owned(), package);
+    }
+
     /// The configuration that publishes here.
     pub fn configuration(&self) -> String {
         let url = &self.url;
@@ -142,9 +163,25 @@ impl State {
             let again = httpdate::fmt_http_date(std::time::SystemTime::now());
             return Some(Answer { again: Some(again), ..refuse(429, "too many requests") });
         }
+        if let Some((left, pause)) = &mut self.limit {
+            if *left == 0 {
+                return Some(Answer { again: Some(pause.to_string()), ..refuse(429, "too many requests") });
+            }
+            *left -= 1;
+        }
         if let Some(at) = self.refused.iter().position(|name| name == package) {
             self.refused.remove(at);
             return Some(refuse(400, "refused for the test"));
+        }
+        if token.is_some_and(|token| self.starters.iter().any(|starter| starter == token)) {
+            let known = self.crates.contains_key(package) || self.npm.contains_key(package);
+            return known.then(|| refuse(403, "this token may only make new packages"));
+        }
+        if token.is_some_and(|token| self.owners.iter().any(|owner| owner == token)) {
+            return None;
+        }
+        if self.distrusting.iter().any(|name| name == package) {
+            return Some(refuse(403, "the credential is for other crates"));
         }
         let granted = token.and_then(|token| self.tokens.get(token));
         granted.is_none_or(|granted| !granted.is_empty() && granted != package).then(|| refuse(401, "no credential for this package"))
@@ -178,7 +215,7 @@ impl State {
                 self.tokens.remove(bearer.unwrap()).unwrap();
                 Answer { status: 204, body: Vec::new(), ..ok(&Value::Null) }
             }
-            (Method::Put, "/api/v1/crates/new") => self.crate_upload(bearer, &request.body),
+            (Method::Put, "/api/v1/crates/new") => self.crate_upload(bearer.or(Some(&request.authorization)), &request.body),
             (Method::Get, "/_/oidc/audience") => ok(&json!({"audience": self.audience.as_deref().unwrap_or("demo")})),
             (Method::Post, "/_/oidc/mint-token") => {
                 assert_eq!(audience(&sent["token"]), "demo");
@@ -246,7 +283,7 @@ impl State {
         for dependency in &dependencies {
             assert!(self.crates.contains_key(dependency["name"].as_str().unwrap()), "{name} came before what it needs");
         }
-        let line = json!({"name": name, "vers": version, "deps": dependencies, "cksum": hex(file), "features": metadata["features"], "yanked": false});
+        let line = json!({"name": name, "vers": version, "deps": dependencies, "cksum": sha256(file), "features": metadata["features"], "yanked": false});
         self.files.insert(format!("/files/{name}/{version}/download"), file.to_vec());
         self.published.push(format!("{name} {version}"));
         self.crates.entry(name).or_default().push(line);
@@ -275,27 +312,14 @@ impl State {
     }
 
     fn python_upload(&mut self, request: &Request) -> Answer {
-        let boundary = format!("--{}", request.kind.split("boundary=").nth(1).unwrap());
-        let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut content = (String::new(), Vec::new());
-        for part in split(&request.body, boundary.as_bytes()).into_iter().skip(1) {
-            let Some(at) = find(part, b"\r\n\r\n") else { continue };
-            let headers = String::from_utf8(part[..at].to_vec()).unwrap();
-            let value = &part[at + 4..part.len() - 2];
-            let quoted = |name: &str| headers.split(&format!("{name}=\"")).nth(1).map(|rest| rest.split('"').next().unwrap().to_owned());
-            match quoted("filename") {
-                Some(file) => content = (file, value.to_vec()),
-                None => fields.entry(quoted(" name").unwrap()).or_default().push(String::from_utf8(value.to_vec()).unwrap()),
-            }
-        }
+        let (fields, (file, bytes)) = multipart(&request.kind, &request.body);
         let credential =
             request.authorization.strip_prefix("Basic ").map(|text| String::from_utf8(STANDARD.decode(text).unwrap()).unwrap());
         let token = credential.as_deref().and_then(|credential| credential.strip_prefix("__token__:"));
-        let (file, bytes) = content;
         if let Some(answer) = self.stop(token, &file) {
             return answer;
         }
-        assert_eq!(fields["sha256_digest"], [hex(&bytes)]);
+        assert_eq!(fields["sha256_digest"], [sha256(&bytes)]);
         self.files.insert(format!("/files/{file}"), bytes);
         self.published.push(file.clone());
         self.python.push((fields, file));
@@ -314,7 +338,25 @@ impl State {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// The fields of a form, and the name and content of the file in it.
+pub fn multipart(kind: &str, body: &[u8]) -> (BTreeMap<String, Vec<String>>, (String, Vec<u8>)) {
+    let boundary = format!("--{}", kind.split("boundary=").nth(1).unwrap());
+    let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut content = (String::new(), Vec::new());
+    for part in split(body, boundary.as_bytes()).into_iter().skip(1) {
+        let Some(at) = find(part, b"\r\n\r\n") else { continue };
+        let headers = String::from_utf8(part[..at].to_vec()).unwrap();
+        let value = &part[at + 4..part.len() - 2];
+        let quoted = |name: &str| headers.split(&format!("{name}=\"")).nth(1).map(|rest| rest.split('"').next().unwrap().to_owned());
+        match quoted("filename") {
+            Some(file) => content = (file, value.to_vec()),
+            None => fields.entry(quoted(" name").unwrap()).or_default().push(String::from_utf8(value.to_vec()).unwrap()),
+        }
+    }
+    (fields, content)
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

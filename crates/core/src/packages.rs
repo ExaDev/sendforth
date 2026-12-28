@@ -552,8 +552,8 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
 
 /// Takes `cargo:name` apart. A name with no known ecosystem before a colon is all name.
 fn split_id(id: &str) -> (Option<Ecosystem>, &str) {
-    use Ecosystem::{Action, Cargo, ClaudeMarketplace, ClaudePlugin, Generic, Go, Npm, Python};
-    let known = [Cargo, Npm, Python, Go, ClaudePlugin, ClaudeMarketplace, Action, Generic];
+    use Ecosystem::{Action, Cargo, ClaudeMarketplace, ClaudePlugin, Galaxy, GalaxyRole, Generic, Go, Npm, Python};
+    let known = [Cargo, Npm, Python, Go, ClaudePlugin, ClaudeMarketplace, Galaxy, GalaxyRole, Action, Generic];
     let split =
         id.split_once(':').and_then(|(prefix, name)| Some((known.into_iter().find(|ecosystem| ecosystem.as_str() == prefix)?, name)));
     split.map_or((None, id), |(ecosystem, name)| (Some(ecosystem), name))

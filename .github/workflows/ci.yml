@@ -45,8 +45,8 @@ jobs:
         # Installs the Linux packages in containers of the distributions.
         run: cargo test --package sendforth --lib --locked -- --ignored
       - if: runner.os == 'Linux'
-        # Publishes a wheel that maturin made from a crate.
-        run: pipx install maturin==1.16.0 && cargo test --package sendforth --test release --locked -- --ignored publishing
+        # Publishes a wheel that maturin made from a crate, and installs an Ansible collection.
+        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy
 
   lint:
     runs-on: ubuntu-24.04

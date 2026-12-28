@@ -8,6 +8,21 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Whether [`token`] has anything to ask.
+pub fn is_available(variable: &str) -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    set(variable) || (set("ACTIONS_ID_TOKEN_REQUEST_URL") && set("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+}
+
+/// This repository and the file of the running workflow, as the forms of a trusted publisher ask for them.
+pub fn workflow() -> String {
+    let named = std::env::var("GITHUB_WORKFLOW_REF").ok().and_then(|reference| {
+        let (repository, path) = reference.split('@').next()?.split_once("/.github/workflows/")?;
+        Some(format!("the repository {repository} and its workflow {path}"))
+    });
+    named.unwrap_or_else(|| "this repository and the workflow that publishes".to_owned())
+}
+
 /// A signed statement by the CI service of which workflow this is, for one reader. `None` outside CI and in a job without the permission.
 ///
 /// `variable` is where a CI service that cannot make one on demand, such as GitLab's, puts it.

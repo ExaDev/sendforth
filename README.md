@@ -75,7 +75,7 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
 
 ### Versions
 
-sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
+sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Ansible collections and roles, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
@@ -95,6 +95,14 @@ branches = ["[0-9]*.x", "main", "next", { name = "beta", prerelease = "beta" }]
 | `1.x` or `1.2.x` | Only versions in that range, for the npm dist-tag `release-1.x` |
 
 A merge from `beta` into `main` makes the full release. A merge from `next` gives the version to everyone: `publish npm` moves the dist-tag, and `finalise` changes the release. A trusted publisher on npm may move one only when its setting `Allow npm dist-tag` is on.
+
+### Registries
+
+`publish.cargo`, `publish.npm`, `publish.python` and `publish.galaxy` name what goes where. `sendforth pack` makes the packages, and `sendforth publish <registry>` uploads those that are missing. It uses the identity of a GitHub workflow or a token from the environment.
+
+- **The first version** of a crate or an npm package needs a token, because only a package that exists can have a trusted publisher. `publish` checks this before it uploads anything, and says which token to make. PyPI can trust a workflow before the project exists.
+- **A registry that limits uploads** is waited for up to `--wait` minutes. Then the step fails and names what is left, which the same step or the next release publishes.
+- **Ansible Galaxy** gets a collection from its `galaxy.yml`, built with `ansible-galaxy`, or imports a role that is a repository of its own.
 
 ### Updates
 

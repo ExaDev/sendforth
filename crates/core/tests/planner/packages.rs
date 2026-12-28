@@ -1,6 +1,7 @@
 //! Repositories that release several packages.
 
 use crate::support::{Fixture, dependencies, release};
+use sendforth_core::config::Ecosystem;
 use sendforth_core::plan::Cause;
 
 /// Two npm packages, of which `app` depends on `lib`, and a third that stands alone.
@@ -302,4 +303,21 @@ fn a_package_ahead_of_its_leader_is_not_taken_back() {
     let refused = fixture.clone().tag(&["a-v1.0.0", "b-v3.0.0"]).touch("fix: x", "a/x.js").try_plan(group).unwrap_err().to_string();
     assert!(refused.contains("`b` was released at 3.0.0") && refused.contains("1.0.1"), "{refused}");
     assert_eq!(fixture.tag(&["a-v3.0.0", "b-v1.0.0"]).touch("fix: x", "a/x.js").tags(group), ["a-v3.0.1", "b-v3.0.1"]);
+}
+
+#[test]
+fn an_ansible_collection_or_role_is_a_package() {
+    let collection = |name: &str, more: &str| format!("namespace: demo\nname: {name}\nversion: 1.0.0\n{more}");
+    let files = [
+        ("a/galaxy.yml", collection("a", "")),
+        ("b/galaxy.yml", collection("b", "dependencies:\n  demo.a: '>=1.0.0'\n  other.c: '*'\n")),
+        ("b/roles/x/meta/main.yml", "galaxy_info: {role_name: x}\n".to_owned()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let plan = Fixture::new(&files).tag(&["demo.a-v1.0.0", "demo.b-v1.0.0"]).touch("feat: x", "a/plugins/modules/x.py").plan("");
+    assert_eq!(plan.releases.iter().map(|release| release.tag.as_str()).collect::<Vec<_>>(), ["demo.a-v1.1.0", "demo.b-v1.0.1"]);
+    let role = Fixture::new(&[("meta/main.yml", "galaxy_info:\n  description: Greets.\n"), ("tasks/main.yml", "[]")]);
+    let plan = role.tag(&["v1.0.0"]).touch("fix: x", "tasks/main.yml").plan("");
+    let package = &plan.releases[0].package;
+    assert_eq!((package.id.as_str(), package.ecosystem, plan.releases[0].tag.as_str()), ("demo", Ecosystem::GalaxyRole, "v1.0.1"));
 }

@@ -1,6 +1,7 @@
 //! The operation that makes the files that registries take.
 
 use crate::building::tool;
+use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::registry;
 use crate::releasing::write_manifests;
@@ -9,8 +10,9 @@ use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use schemars::JsonSchema;
 use sendforth_core::config::Ecosystem;
+use sendforth_core::filter;
 use sendforth_core::manifest::parse;
-use sendforth_core::plan::Release;
+use sendforth_core::plan::{Plan, Release};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -64,8 +66,8 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     let of = |ecosystem| -> Vec<&Release> {
         plan.releases.iter().filter(|release| release.package.published && release.package.ecosystem == ecosystem).collect()
     };
-    let (crates, npm, python) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python));
-    if crates.is_empty() && npm.is_empty() && python.is_empty() {
+    let (crates, npm, python, galaxy) = (of(Ecosystem::Cargo), of(Ecosystem::Npm), of(Ecosystem::Python), of(Ecosystem::Galaxy));
+    if [&crates, &npm, &python, &galaxy].iter().all(|releases| releases.is_empty()) {
         return Ok(());
     }
     write_manifests(session)?;
@@ -84,6 +86,53 @@ fn pack(session: &mut Session, output: &Path) -> Result<()> {
     for release in python {
         session.report.act(named(release), || pack_python(&root, release, output))?;
     }
+    for release in galaxy {
+        let git = session.git.clone();
+        session.report.act(named(release), || pack_collection(&git, &plan, release, output))?;
+    }
+    Ok(())
+}
+
+/// Packs an Ansible collection from a copy of what the repository holds of it. Ansible's own tool takes every file it finds, and the working tree has the plan and the packages in it.
+fn pack_collection(git: &Git, plan: &Plan, release: &Release, output: &Path) -> Result<()> {
+    let copy = tempfile::tempdir()?;
+    let extra = filter::globs(plan.config.commit.files.iter().map(String::as_str))?;
+    let listed = |arguments: &[&str]| -> Result<Vec<String>> {
+        let listing = git.run(arguments, &[])?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    };
+    let mut paths = listed(&["ls-files", "-z"])?;
+    paths.extend(listed(&["ls-files", "--others", "--exclude-standard", "-z"])?.into_iter().filter(|path| extra.is_match(path)));
+    let directory = &release.package.directory;
+    for path in paths {
+        let inside =
+            if directory.is_empty() { Some(path.as_str()) } else { path.strip_prefix(directory).and_then(|rest| rest.strip_prefix('/')) };
+        let (Some(inside), source) = (inside, git.directory().join(&path)) else { continue };
+        let target = copy.path().join(inside);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        copy_entry(&source, &target).with_context(|| format!("{path} cannot be copied"))?;
+    }
+    let mut command = Command::new("ansible-galaxy");
+    command.args(["collection", "build", "--force", "--output-path"]).arg(output).arg(copy.path()).current_dir(copy.path());
+    tool(&mut command)?;
+    let file = format!("{}-{}.tar.gz", release.package.published_name.replace('.', "-"), release.version);
+    ensure!(output.join(&file).is_file(), "`ansible-galaxy` did not make {file}");
+    Ok(())
+}
+
+/// Copies a file, or a symbolic link as one, which Ansible keeps when it leads to a file of the collection.
+fn copy_entry(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(source)?.is_symlink() {
+        return Ok(std::os::unix::fs::symlink(std::fs::read_link(source)?, target)?);
+    }
+    std::fs::copy(source, target)?;
     Ok(())
 }
 
