@@ -1,12 +1,14 @@
 //! The operations that find problems before a release does.
 
 use crate::configuration;
+use crate::credentials;
 use crate::git::Git;
 use crate::operation::{Context, Effect, Operation};
 use crate::planning::Draft;
 use anyhow::{Context as _, Result, ensure};
 use clap::{Args, ValueEnum};
 use schemars::JsonSchema;
+use sendforth_core::buildable;
 use sendforth_core::commit::Parser;
 use sendforth_core::config::Config;
 use sendforth_core::filter;
@@ -87,10 +89,12 @@ impl Operation for Check {
                 if let Err(error) = crate::releasing::check_writable(&context.git()?, &plan) {
                     findings.problems.push(Problem { subject: "the new versions".to_owned(), message: format!("{error:#}") });
                 }
-                let obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
+                let mut obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
+                obstacles.extend(buildable::obstacles(&repository.files, &plan));
                 findings.problems.extend(obstacles.into_iter().map(|found| Problem { subject: found.file, message: found.problem }));
                 findings.problems.extend(plan.warnings.into_iter().map(|message| Problem { subject: "plan".to_owned(), message }));
                 findings.notes = notes;
+                findings.notes.extend(credentials::absent(&plan.config));
             }
             Err(error) => findings.problems.push(Problem { subject: "plan".to_owned(), message: format!("{error:#}") }),
         }

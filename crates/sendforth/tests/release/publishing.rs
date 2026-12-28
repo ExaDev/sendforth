@@ -1,7 +1,7 @@
 //! Packages on their way to registries, and people installing them from there.
 
-use crate::Demo;
 use crate::registries::Registries;
+use crate::{Demo, run};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::Path;
@@ -37,12 +37,6 @@ pub fn mirror(demo: &Demo, registries: &Registries) {
 
 fn push(demo: &Demo) {
     demo.git(&["push", "--quiet", "origin", "main", "--tags"]);
-}
-
-fn run(command: &mut Command) -> String {
-    let output = command.output().unwrap();
-    assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn packages(directory: &Path) -> Vec<String> {

@@ -2,6 +2,7 @@
 
 mod kinds;
 
+use crate::credentials;
 use crate::digest;
 use crate::git::Git;
 use crate::hooks::shell;
@@ -9,16 +10,20 @@ use crate::linux::{self, Contents};
 use crate::operation::{Context, Effect, Operation};
 use crate::releasing::write_manifests;
 use crate::steps::{Report, Session};
+use crate::{macos, sbom, windows};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use flate2::{Compression, GzBuilder};
 use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, Record};
-use sendforth_core::config::{ArchiveFormat, BuildKind, Checksums, SelfExtracting, SelfExtractingCompression, Upx};
+use sendforth_core::buildable;
+use sendforth_core::config::{
+    ArchiveFormat, BuildKind, Checksums, MacPackages, SelfExtracting, SelfExtractingCompression, Upx, WindowsPackages,
+};
 use sendforth_core::pattern::Pattern;
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::{Call, PluginStep};
-use sendforth_core::target::{Arch, compiled_targets};
+use sendforth_core::target::{Arch, Os, compiled_targets};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -88,6 +93,10 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
     };
     let job = Prepared::new(&plan, &name, &input.target)?;
+    let problems = buildable::installers(&name, job.build);
+    ensure!(problems.is_empty(), "build.{name}: {}", problems.join("; "));
+    // A secret or a tool that is missing is found here, and not after an hour of compiling.
+    let platform = if session.report.dry_run { None } else { Platform::open(&job)? };
     write_manifests(session)?;
     let output = std::path::absolute(&input.output)?;
     let call = |plan| Call::Build { plan, build: name.clone(), target: input.target.clone(), output: output.display().to_string() };
@@ -103,11 +112,19 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
         return Ok(());
     };
+    // The programs as the compiler left them, which say what they are made of.
+    let linked = if let Made::Programs(programs) = &made { programs.clone() } else { Vec::new() };
     let mut made = match made {
         Made::Programs(mut programs) => {
             if let Some(settings) = job.build.upx.as_ref().filter(|_| job.is_compressed()) {
                 let place = compiled.path().join("upx");
                 programs = session.report.act("compress the programs with UPX", || upx(settings, &programs, &place))?.unwrap_or(programs);
+            }
+            // A signature is of the program as people get it.
+            if let Some(platform) = &platform {
+                let place = compiled.path().join("signed");
+                let signed = session.report.act("sign the programs", || platform.sign(&job, &root, &programs, &place))?;
+                programs = signed.unwrap_or(programs);
             }
             let members = of_programs(&job, &root, &programs)?;
             let mut made = archive(&job, &root, &members, &programs, &output)?;
@@ -117,6 +134,9 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
                     linux::write(format, &Contents::gather(&job, settings, &plan, &root, &programs)?, &path)?;
                     made.push(path);
                 }
+            }
+            if let Some(platform) = &platform {
+                made.extend(platform.package(&job, &root, &programs, &output)?);
             }
             made.extend(self_extracting(&job, &root, &members, compiled.path(), &output)?);
             made
@@ -131,6 +151,7 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
         }
         Made::Files(files) => files,
     };
+    made.extend(sbom::write(&job, &plan, &root, &linked, &output)?);
     for file in session.plugins(PluginStep::Build, call)? {
         let path = output.join(&file);
         ensure!(path.is_file(), "a plugin says that it wrote {}, which does not exist", path.display());
@@ -157,6 +178,61 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
             .act(format!("write {record}"), || Ok(std::fs::write(output.join(&record), serde_json::to_string_pretty(&made)?)?))?;
     }
     Ok(())
+}
+
+/// What only a target's own system can do with its programs, ready to be done.
+enum Platform<'a> {
+    Macos(&'a MacPackages, Box<macos::Signer>),
+    Windows(&'a WindowsPackages),
+}
+
+impl<'a> Platform<'a> {
+    /// What the job is to do, or `None` when nothing is configured for its system.
+    fn open(job: &Prepared<'a>) -> Result<Option<Self>> {
+        Ok(match (job.target.os, &job.build.macos, &job.build.windows) {
+            (Os::Macos, Some(settings), _) => Some(Self::Macos(settings, Box::new(macos::Signer::open(settings)?))),
+            (Os::Windows, _, Some(settings)) => {
+                windows::preflight(settings)?;
+                Some(Self::Windows(settings))
+            }
+            _ => None,
+        })
+    }
+
+    /// Signs copies of the programs, so that the compiler finds its own files as it left them, and returns the copies.
+    fn sign(&self, job: &Prepared<'_>, root: &Path, programs: &[PathBuf], directory: &Path) -> Result<Vec<PathBuf>> {
+        std::fs::create_dir(directory)?;
+        let mut signed = Vec::new();
+        for (program, name) in programs.iter().zip(job.programs()) {
+            let file = directory.join(job.target.program(name));
+            std::fs::copy(program, &file)?;
+            match self {
+                Self::Macos(settings, signer) => signer.sign(settings, root, name, &file)?,
+                Self::Windows(settings) => windows::sign(settings, root, &file)?,
+            }
+            signed.push(file);
+        }
+        Ok(signed)
+    }
+
+    /// Makes the installers.
+    fn package(&self, job: &Prepared<'_>, root: &Path, programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
+        match self {
+            Self::Macos(settings, signer) => macos::package(job, settings, signer, root, programs, output),
+            Self::Windows(settings) => {
+                let Some((msi, name)) = settings.msi.as_ref().zip(job.msi()) else { return Ok(Vec::new()) };
+                let path = output.join(name);
+                windows::msi(job, msi, root, programs, &path)?;
+                windows::sign(settings, root, &path)?;
+                Ok(vec![path])
+            }
+        }
+    }
+}
+
+/// The directory that a job is built in.
+pub(crate) fn directory(job: &Prepared<'_>, root: &Path) -> PathBuf {
+    root.join(job.build.directory.as_deref().unwrap_or(&job.release.package.directory))
 }
 
 /// Runs a tool that shows its progress on standard error, and returns what it prints on standard output.
@@ -195,11 +271,12 @@ fn compile(job: &Prepared<'_>, plan: &Plan, root: &Path, scratch: &Path, output:
         "build.{}: only the kinds `cargo`, `go`, `maturin` and `ko` have `features`",
         job.name
     );
-    let directory = root.join(build.directory.as_deref().unwrap_or(&job.release.package.directory));
+    let directory = directory(job, root);
     let fill = |pattern: &Pattern| job.render(pattern).map_err(anyhow::Error::from);
     let arguments = build.arguments.iter().map(fill).collect::<Result<Vec<_>>>()?;
     let environment = build.environment.iter().map(|(name, value)| Ok((name, fill(value)?))).collect::<Result<Vec<_>>>()?;
     let prepare = |command: &mut Command| {
+        credentials::withhold(command);
         command.current_dir(&directory).args(&arguments).envs(environment.iter().map(|(name, value)| (name, value)));
     };
     let work = kinds::Work { job, root, directory: &directory, scratch, output, prepare: &prepare };

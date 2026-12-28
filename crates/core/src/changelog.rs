@@ -31,6 +31,13 @@ pub(crate) fn is_heading(line: &str, version: &str) -> bool {
     line.starts_with("## ") && words(line)
 }
 
+/// A time in UTC, as `2026-01-31T12:30:00Z`.
+#[must_use]
+pub fn timestamp(seconds: i64) -> String {
+    let second = seconds.rem_euclid(86_400);
+    format!("{}T{:02}:{:02}:{:02}Z", date(seconds), second / 3_600, second / 60 % 60, second % 60)
+}
+
 /// The changelog `existing` with the section of `unit` above the older ones. A changelog that already has the version is returned as it is.
 ///
 /// # Errors

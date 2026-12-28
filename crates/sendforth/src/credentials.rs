@@ -1,0 +1,87 @@
+//! The secrets that steps take from the environment, which is the only place they are read from.
+
+use anyhow::{Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use sendforth_core::config::{Config, MacFormat, MacSignature};
+use std::process::Command;
+
+/// The certificate that signs macOS programs, and its password.
+pub(crate) const APPLE_CERTIFICATE: [&str; 2] = ["APPLE_CERTIFICATE_P12", "APPLE_CERTIFICATE_PASSWORD"];
+/// The certificate that signs macOS installer packages, when it is in a file of its own.
+pub(crate) const APPLE_INSTALLER: [&str; 2] = ["APPLE_INSTALLER_CERTIFICATE_P12", "APPLE_INSTALLER_CERTIFICATE_PASSWORD"];
+/// The key for Apple's notary service, its id and its issuer.
+pub(crate) const APPLE_NOTARY: [&str; 3] = ["APPLE_NOTARY_KEY", "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER_ID"];
+
+/// The value of a variable that is set and not empty, as a workflow sets one whose secret does not exist.
+pub(crate) fn variable(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Fails unless every one of these variables is set, and names all that are not.
+pub(crate) fn require(names: &[&str], purpose: &str) -> Result<()> {
+    let missing: Vec<&str> = names.iter().copied().filter(|name| variable(name).is_none()).collect();
+    if !missing.is_empty() {
+        bail!("{purpose} needs {}, which this job does not have; nothing was made", missing.join(", "));
+    }
+    Ok(())
+}
+
+/// The bytes of a secret that is a file: the text itself, or its Base64.
+pub(crate) fn file(value: &str) -> Vec<u8> {
+    let compact: String = value.split_whitespace().collect();
+    STANDARD.decode(compact).unwrap_or_else(|_| value.as_bytes().to_vec())
+}
+
+/// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
+pub(crate) fn withhold(command: &mut Command) {
+    for name in [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY].concat() {
+        command.env_remove(name);
+    }
+}
+
+/// The variables that each step needs and this process does not have, for a person to compare with the workflow.
+pub(crate) fn absent(config: &Config) -> Vec<String> {
+    let mut needed: Vec<(String, Vec<&str>)> = Vec::new();
+    for (name, build) in &config.build {
+        let Some(macos) = &build.macos else { continue };
+        let mut names = Vec::new();
+        if macos.signature == MacSignature::DeveloperId {
+            names.extend(APPLE_CERTIFICATE);
+        }
+        if macos.notarise {
+            names.extend(APPLE_NOTARY);
+        }
+        let step = format!("`build` of the macOS targets of {name}");
+        let installer = macos.signature == MacSignature::DeveloperId && macos.formats.contains(&MacFormat::Pkg);
+        needed.push((if installer { format!("{step}, with an installer certificate,") } else { step }, names));
+    }
+    let absent = needed.into_iter().filter_map(|(step, names)| {
+        let names: Vec<&str> = names.into_iter().filter(|name| variable(name).is_none()).collect();
+        (!names.is_empty()).then(|| format!("the job that runs {step} needs {}, which is not set here", names.join(", ")))
+    });
+    absent.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_file_is_text_or_base64() {
+        assert_eq!(file("aGVs\nbG8=\n"), b"hello");
+        assert_eq!(file("-----BEGIN KEY-----\nabc\n"), b"-----BEGIN KEY-----\nabc\n");
+    }
+
+    #[test]
+    fn a_missing_secret_is_named_with_the_step_that_needs_it() {
+        let config: Config =
+            toml::from_str("[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n").unwrap();
+        let notes = absent(&config).join("\n");
+        for name in ["APPLE_CERTIFICATE_P12", "APPLE_NOTARY_ISSUER_ID", "installer certificate"] {
+            assert!(notes.contains(name), "{notes}");
+        }
+        let error = require(&["SENDFORTH_TEST_NO_SUCH_KEY"], "signing").unwrap_err().to_string();
+        assert!(error.contains("SENDFORTH_TEST_NO_SUCH_KEY"), "{error}");
+    }
+}
