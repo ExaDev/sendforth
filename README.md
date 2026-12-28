@@ -62,6 +62,15 @@ A repository that builds binaries names its targets under `build` in the configu
 - `pull-request` proposes them in a pull request, for a branch that takes no pushes. The run after its merge makes the release. The job also needs `pull-requests: write`.
 - `detached` commits them where only the tag leads, such as for a GitHub action with a built bundle.
 
+### Only what a pull request affects
+
+`affected` lists the packages that a pull request changes and every package that needs one of them, in any language and published or not. A later job runs once for each with `matrix: ${{ fromJSON(needs.affected.outputs.matrix) }}`:
+
+```yaml
+      - id: affected
+        run: sendforth affected --base origin/${{ github.base_ref }} --github-output
+```
+
 ### Versions
 
 sendforth finds the packages of a repository from their manifests: Cargo, npm, Python, Go, Claude Code plugins and GitHub actions. It also reads from them which package depends on which, across languages. A wheel or an npm package that is built from a crate in the same repository gets a patch release when the crate changes.

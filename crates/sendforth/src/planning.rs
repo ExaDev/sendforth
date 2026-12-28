@@ -117,10 +117,16 @@ pub struct PlanInput {
     github_output: bool,
 }
 
-/// Sets the outputs of the running GitHub Actions step.
-fn write_outputs(plan: &Plan) -> Result<()> {
+/// Sets outputs of the running GitHub Actions step.
+pub(crate) fn set_outputs(outputs: &[(&str, String)]) -> Result<()> {
     let path =
         std::env::var_os("GITHUB_OUTPUT").context("`--github-output` works only in a step of GitHub Actions, which sets GITHUB_OUTPUT")?;
+    let text: String = outputs.iter().map(|(name, value)| format!("{name}={value}\n")).collect();
+    std::fs::OpenOptions::new().append(true).create(true).open(path)?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn write_outputs(plan: &Plan) -> Result<()> {
     let mut outputs = vec![
         ("release", (!plan.releases.is_empty()).to_string()),
         ("build", (!plan.jobs.is_empty()).to_string()),
@@ -130,9 +136,7 @@ fn write_outputs(plan: &Plan) -> Result<()> {
     if let [unit] = plan.units().as_slice() {
         outputs.extend([("tag", unit.tag.to_owned()), ("version", unit.version.to_string())]);
     }
-    let text: String = outputs.iter().map(|(name, value)| format!("{name}={value}\n")).collect();
-    std::fs::OpenOptions::new().append(true).create(true).open(path)?.write_all(text.as_bytes())?;
-    Ok(())
+    set_outputs(&outputs)
 }
 
 /// A plan, displayed for people.

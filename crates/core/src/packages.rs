@@ -11,6 +11,9 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod affected;
+pub use affected::{Affected, affected};
+
 /// A package that this repository releases.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -150,7 +153,7 @@ impl Packages {
     /// Fails when a manifest does not parse, the configuration names something that does not exist, packages depend on each other in a circle, or two packages would share a tag.
     pub fn find(config: &Config, repository: &str, files: &Files) -> Result<Self, PackagesError> {
         let manifests = manifest::read(files, repository, &config.ignore)?;
-        let selection = Selection::new(config, repository, manifests)?;
+        let selection = Selection::new(config, repository, manifests, Scope::Released)?;
         let mut packages = selection.packages(&config.publish);
         let names = Names::new(&packages);
         for (id, dependencies) in selection.dependencies(config, &names)? {
@@ -231,6 +234,15 @@ impl Sources {
     }
 }
 
+/// Which manifests a selection is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Those that are released.
+    Released,
+    /// Those that are never released too.
+    Every,
+}
+
 /// The manifests found, and which of them are released.
 struct Selection {
     manifests: Vec<Manifest>,
@@ -238,10 +250,11 @@ struct Selection {
     released: BTreeMap<usize, (String, String, PackageSettings)>,
     /// Whether one package stands for the whole repository, so that every file is its own.
     whole: bool,
+    scope: Scope,
 }
 
 impl Selection {
-    fn new(config: &Config, repository: &str, mut manifests: Vec<Manifest>) -> Result<Self, PackagesError> {
+    fn new(config: &Config, repository: &str, mut manifests: Vec<Manifest>, scope: Scope) -> Result<Self, PackagesError> {
         let discover = config.discover.unwrap_or(config.packages.is_empty());
         let mut settings: BTreeMap<usize, (String, PackageSettings)> = BTreeMap::new();
         for (key, entry) in &config.packages {
@@ -284,6 +297,7 @@ impl Selection {
         }
 
         let is_released = |index: usize, manifest: &Manifest| match settings.get(&index).map(|(_, settings)| settings.release) {
+            configured if scope == Scope::Every => discover || configured.is_some(),
             Some(Some(release)) => release,
             Some(None) => !discover || !manifest.private,
             None => discover && !manifest.private,
@@ -333,7 +347,7 @@ impl Selection {
                 (*index, (id, name.clone(), settings.clone()))
             })
             .collect();
-        Ok(Self { manifests, released, whole: whole_repository })
+        Ok(Self { manifests, released, whole: whole_repository, scope })
     }
 
     fn packages(&self, publish: &Publish) -> Vec<Package> {
@@ -364,31 +378,34 @@ impl Selection {
         self.released.iter().find(|(_, (released, ..))| released == id).map(|(index, _)| *index)
     }
 
-    /// The manifests that the one at `from` refers to, and how.
-    fn referenced(&self, from: usize) -> Vec<(usize, Relation)> {
-        let Some(manifest) = self.manifests.get(from) else { return Vec::new() };
+    /// The manifest that the one at `from` means by `reference`, and how it refers to it.
+    fn resolve(&self, from: usize, reference: &Reference) -> Option<(usize, Relation)> {
+        let ecosystem = self.manifests.get(from)?.ecosystem;
         let others = || self.manifests.iter().enumerate().filter(|(index, _)| *index != from);
         let named = |ecosystem: Ecosystem, name: &str| {
             let same = |other: &str| if ecosystem == Ecosystem::Python { manifest::normalise_python(other) == name } else { other == name };
             others().find(|(_, other)| other.ecosystem == ecosystem && same(&other.name)).map(|(index, _)| index)
         };
-        let find = |reference: &Reference| match reference {
+        match reference {
             Reference::Path(directory) => {
                 let at = || others().filter(|(_, other)| other.directory == *directory);
-                at().find(|(_, other)| other.ecosystem == manifest.ecosystem)
-                    .or_else(|| at().next())
-                    .map(|(index, _)| (index, Relation::Depends))
+                at().find(|(_, other)| other.ecosystem == ecosystem).or_else(|| at().next()).map(|(index, _)| (index, Relation::Depends))
             }
             Reference::Crate(directory) => others()
                 .find(|(_, other)| other.ecosystem == Ecosystem::Cargo && other.directory == *directory)
                 .map(|(index, _)| (index, Relation::Depends)),
             Reference::Name(ecosystem, name) => named(*ecosystem, name).map(|index| (index, Relation::Depends)),
             Reference::Bundled(ecosystem, name) => named(*ecosystem, name).map(|index| (index, Relation::Bundles)),
-            Reference::Development(ecosystem, name) => {
-                named(*ecosystem, name).filter(|index| !self.released.contains_key(index)).map(|index| (index, Relation::Depends))
-            }
-        };
-        manifest.references.iter().filter_map(find).collect()
+            Reference::Development(ecosystem, name) => named(*ecosystem, name)
+                .filter(|index| self.scope == Scope::Every || !self.released.contains_key(index))
+                .map(|index| (index, Relation::Depends)),
+        }
+    }
+
+    /// The manifests that the one at `from` refers to, and how.
+    fn referenced(&self, from: usize) -> Vec<(usize, Relation)> {
+        let references = self.manifests.get(from).into_iter().flat_map(|manifest| &manifest.references);
+        references.filter_map(|reference| self.resolve(from, reference)).collect()
     }
 
     /// The unreleased manifests whose code ships inside the released one at `from`, itself included, and the released ones it reaches directly or through them.
@@ -528,6 +545,7 @@ fn whole(ecosystem: Ecosystem, name: &str, directory: &str) -> Manifest {
         license: None,
         private: false,
         references: BTreeSet::new(),
+        development: BTreeSet::new(),
         inherited: BTreeSet::new(),
     }
 }

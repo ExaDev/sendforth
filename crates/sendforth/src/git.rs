@@ -148,10 +148,7 @@ impl Git {
     ///
     /// Fails when the clone is shallow, when git fails, or when the packages cannot be determined.
     pub fn repository(&self, revision: &str, config: &Config, surroundings: &Surroundings) -> Result<Repository> {
-        ensure!(
-            self.text(["rev-parse", "--is-shallow-repository"])? == "false",
-            "this clone is shallow, so its history and tags are incomplete; run `git fetch --unshallow --tags`, or set `fetch-depth: 0` for actions/checkout"
-        );
+        self.ensure_whole()?;
         let head = self.text(["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")])?;
         let url = self.address();
         let name = self.name(url.as_deref())?;
@@ -165,6 +162,19 @@ impl Git {
         let commits = self.commits(&needed)?;
         let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
         Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files, absent: Vec::new() })
+    }
+
+    /// Checks that the clone has the whole history.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the clone is shallow, or when git fails.
+    pub fn ensure_whole(&self) -> Result<()> {
+        ensure!(
+            self.text(["rev-parse", "--is-shallow-repository"])? == "false",
+            "this clone is shallow, so its history and tags are incomplete; run `git fetch --unshallow --tags`, or set `fetch-depth: 0` for actions/checkout"
+        );
+        Ok(())
     }
 
     /// The repository's name: the last part of its web address `url`, or else its directory's.
@@ -390,6 +400,20 @@ impl Git {
         Ok(found)
     }
 
+    /// The files that `revision` changed since it left `base`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when one of them names no commit, or the two have no commit in common.
+    pub fn changed_since(&self, base: &str, revision: &str) -> Result<BTreeSet<String>> {
+        let commit = |name: &str| self.commit_of(name).with_context(|| format!("`{name}` is no commit here; fetch it first"));
+        let (base, revision) = (commit(base)?, commit(revision)?);
+        let from = self.text(["merge-base", &base, &revision]).context("the two have no commit in common")?;
+        // Without renames, a file that moved from one package to another counts for both.
+        let listing = self.run(["diff", "--name-only", "--no-renames", "-z", &from, &revision], &[])?;
+        Ok(paths(&listing))
+    }
+
     /// The tracked files that differ from `HEAD`, staged or not.
     ///
     /// # Errors
@@ -397,11 +421,7 @@ impl Git {
     /// Fails when git fails.
     pub fn changed(&self) -> Result<BTreeSet<String>> {
         let listing = self.run(["diff", "--name-only", "-z", "HEAD"], &[])?;
-        Ok(listing
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect())
+        Ok(paths(&listing))
     }
 
     /// Makes a commit on `parent` with the files of the working tree at `paths`, without touching the index or any branch, and returns its id.
@@ -549,6 +569,11 @@ impl Git {
         ];
         self.run(arguments, missing.as_bytes()).map(|_| ())
     }
+}
+
+/// The paths in a listing that ends each with a zero byte.
+fn paths(listing: &[u8]) -> BTreeSet<String> {
+    listing.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| String::from_utf8_lossy(path).into_owned()).collect()
 }
 
 /// Runs a command with `input` and returns what it prints.

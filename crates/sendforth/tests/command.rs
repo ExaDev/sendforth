@@ -119,6 +119,41 @@ fn a_shallow_clone_is_refused() {
 }
 
 #[test]
+fn affected_lists_the_packages_of_a_pull_request_as_a_matrix() {
+    let repository = Repository::new();
+    let manifest = |name: &str, more: &str| format!("{{\"name\": \"{name}\", \"version\": \"1.0.0\"{more}}}");
+    let app = manifest("app", ", \"dependencies\": {\"lib\": \"^1.0.0\"}");
+    repository.commit(
+        "feat: start",
+        &[("lib/package.json", &manifest("lib", "")), ("app/package.json", &app), ("solo/package.json", &manifest("solo", ""))],
+    );
+    repository.git(&["switch", "--quiet", "--create", "side"]);
+    repository.commit("fix: a", &[("lib/a.js", "")]);
+    repository.git(&["switch", "--quiet", "main"]);
+    // What happened on the branch meanwhile is not the pull request's.
+    repository.commit("fix: b", &[("solo/b.js", "")]);
+    let outputs = repository.path().join("outputs");
+    let matrix = || {
+        std::fs::write(&outputs, "").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sendforth"));
+        command.args(["affected", "--base", "main", "--github-output"]).current_dir(repository.path()).env("GITHUB_OUTPUT", &outputs);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read_to_string(&outputs).unwrap()
+    };
+    let expected = "affected=true\nmatrix={\"include\":[{\"directory\":\"app\",\"ecosystem\":\"npm\",\"package\":\"app\"},{\"directory\":\"lib\",\"ecosystem\":\"npm\",\"package\":\"lib\"}]}\n";
+    repository.git(&["switch", "--quiet", "side"]);
+    assert_eq!(matrix(), expected);
+    assert_eq!(repository.text(&["affected", "--base", "main"]), "app  (app), because it needs lib\nlib  (lib)\n");
+    // A pull request's workflow checks out a merge of the two, and gets the same answer.
+    repository.git(&["merge", "--quiet", "--message=Merge", "main"]);
+    assert_eq!(matrix(), expected);
+    repository.git(&["switch", "--quiet", "main"]);
+    assert_eq!(matrix(), "affected=false\nmatrix={\"include\":[]}\n");
+    assert!(repository.error(&["affected", "--base", "nowhere"]).contains("`nowhere` is no commit here"));
+}
+
+#[test]
 fn a_manifest_is_compared_with_its_text_before_each_commit() {
     let repository = released();
     repository.git(&["tag", "v1.3.0"]);

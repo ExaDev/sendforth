@@ -144,6 +144,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::planning::Next>(),
     define::<crate::planning::Notes>(),
     define::<crate::planning::Identity>(),
+    define::<crate::affecting::FindAffected>(),
     define::<crate::releasing::Prepare>(),
     define::<crate::building::MakeBuild>(),
     define::<crate::packing::Pack>(),
