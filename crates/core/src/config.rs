@@ -22,6 +22,7 @@ mod managers;
 mod publish;
 mod signing;
 mod steps;
+mod stores;
 mod update;
 pub use affected::*;
 pub use branches::*;
@@ -34,6 +35,7 @@ pub use managers::*;
 pub use publish::*;
 pub use signing::*;
 pub use steps::*;
+pub use stores::*;
 pub use update::*;
 
 /// The file extensions of formats that hold data, in the order the search tries them.
@@ -135,6 +137,11 @@ pub struct Config {
     pub affected: AffectedSettings,
     /// The updates of what the repository depends on.
     pub update: Updates,
+    /// Servers to copy the files of each release to, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub uploads: BTreeMap<String, Store>,
+    /// Builds between releases.
+    pub unreleased: Unreleased,
 }
 
 impl Config {

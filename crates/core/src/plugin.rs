@@ -49,13 +49,13 @@ pub enum PluginStep {
     Prepare,
     /// One target is compiled.
     Build,
-    /// The tags are pushed and the releases drafted.
+    /// The tags are pushed and the releases drafted. A nightly has no such step for plugins.
     Release,
     /// Files are attached to the releases.
     Upload,
-    /// Packages go to a registry.
+    /// Packages go to a registry, which those of a nightly do not.
     Publish,
-    /// The releases are made public.
+    /// The releases are made public. A nightly has no such step for plugins.
     Finalise,
     /// A step failed.
     Failure,
@@ -91,7 +91,7 @@ pub struct Request {
 pub enum Call {
     /// Say who you are and which steps you take part in. The answer is a [`Description`].
     Describe,
-    /// Look at what is about to be released. The answer is a [`PlanAnswer`].
+    /// Look at what is about to be released, or built between releases when the plan's `purpose` says so. The answer is a [`PlanAnswer`].
     Plan {
         /// The plan as it is without what plugins ask for.
         plan: Box<Plan>,
@@ -138,7 +138,7 @@ pub enum Call {
         /// The plan.
         plan: Box<Plan>,
     },
-    /// `release`, `upload`, `image`, `finalise`, `tap` or `publish plugins` failed. A failed upload to one of sendforth's own registries is not reported, because no plugin starts in a job that may publish there, and nor is a failed `sign`, whose job holds the keys. The answer is a [`StepAnswer`].
+    /// `release`, `upload`, `image`, `finalise`, `deliver`, `tap` or `publish plugins` failed. A failed upload to one of sendforth's own registries is not reported, because no plugin starts in a job that may publish there, and nor is a failed `sign`, whose job holds the keys. The answer is a [`StepAnswer`].
     Failure {
         /// The plan.
         plan: Box<Plan>,

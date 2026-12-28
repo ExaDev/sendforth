@@ -80,7 +80,8 @@ fn write(session: &mut Session, managers: &[String]) -> Result<()> {
 
 fn write_files(session: &mut Session, managers: &[String]) -> Result<()> {
     let plan = session.plan.clone();
-    if plan.releases.is_empty() || plan.proposed || plan.config.taps == Default::default() {
+    let is_empty = plan.config.taps == Default::default();
+    if plan.releases.is_empty() || plan.proposed || is_empty || session.skips_unreleased("in any tap") {
         return Ok(());
     }
     let forge = session.forge()?;

@@ -14,5 +14,6 @@ mod publishable;
 mod rewrite;
 mod support;
 mod tap;
+mod unreleased;
 mod update;
 mod versions;

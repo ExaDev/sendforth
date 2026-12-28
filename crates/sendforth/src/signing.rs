@@ -18,6 +18,7 @@ use sendforth_core::build::{Prepared, RECORD};
 use sendforth_core::changelog::timestamp;
 use sendforth_core::config::{ForgeKind, Gpg, SbomFormat, Sigstore, SigstoreServices};
 use sendforth_core::plan::Plan;
+use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -69,6 +70,7 @@ impl Operation for Sign {
         // There is no checkout where the credentials are, so this reads the plan and the files and nothing else.
         let directory = context.directory.clone().unwrap_or_default();
         let plan = read_plan(&directory.join(&input.plan))?;
+        ensure!(plan.purpose != Purpose::Snapshot, "a snapshot is only built, and a signature of it could stay in a public log");
         let mut report = Report { dry_run: context.dry_run, ..Report::default() };
         let settings = &plan.config.sign;
         if plan.releases.is_empty() || plan.proposed {

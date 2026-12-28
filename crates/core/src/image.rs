@@ -7,6 +7,7 @@ use crate::config::{Build, BuildKind, Image, Makes};
 use crate::pattern::{Pattern, UnknownPlaceholder};
 use crate::plan::{Plan, Release};
 use crate::target::{Os, Target};
+use crate::unreleased::Purpose;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why an image cannot be made.
@@ -169,18 +170,28 @@ impl<'a> PreparedImage<'a> {
             })
     }
 
-    /// Its tags, those that never move first, without the moving ones that this version leaves alone.
+    /// Its tags, those that never move first, without the moving ones that this version leaves alone. A nightly has the tag that moves to each nightly in place of those.
     ///
     /// # Errors
     ///
     /// Fails when a tag holds an unknown placeholder.
     pub fn tags(&self) -> Result<Vec<ImageTag>, ImageError> {
-        let mut tags = Vec::new();
+        // A tag has no `+`, which starts the build metadata of a version, and no `/`, which a nightly's own tag can have.
+        let valid = |name: &str| name.replace(['+', '/'], "-");
+        let is_nightly = self.plan.purpose == Purpose::Nightly;
+        let mut tags: Vec<ImageTag> = Vec::new();
         for pattern in &self.image.tags {
-            let fixed = ["{version}", "{tag}", "{commit}"].iter().any(|word| pattern.as_str().contains(word));
-            if fixed || self.moves(pattern) {
-                // A tag has no `+`, which starts the build metadata of a version.
-                tags.push(ImageTag { name: self.render(pattern)?.replace('+', "-"), fixed });
+            let has = |word: &str| pattern.as_str().contains(word);
+            let fixed = has("{version}") || has("{commit}") || (has("{tag}") && !is_nightly);
+            let name = if is_nightly && !fixed {
+                valid(&self.release.tag)
+            } else if fixed || self.moves(pattern) {
+                valid(&self.render(pattern)?)
+            } else {
+                continue;
+            };
+            if tags.iter().all(|tag| tag.name != name) {
+                tags.push(ImageTag { name, fixed });
             }
         }
         tags.sort_by_key(|tag| !tag.fixed);

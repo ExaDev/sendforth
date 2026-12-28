@@ -5,17 +5,18 @@ use crate::forge::{Content, Forge, Published};
 use crate::images;
 use crate::operation::{Context, Effect, Operation};
 use crate::promoting;
-use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags};
+use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags, page_tag};
 use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, RECORD, Record};
-use sendforth_core::config::{BuildKind, MovingTag};
+use sendforth_core::config::{ArchiveFormat, BuildKind, MovingTag};
 use sendforth_core::filter;
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::unit::Unit;
+use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -82,6 +83,100 @@ pub(crate) fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>
         names.entry(prepared.release.tag.clone()).or_default().extend(with_signatures(plan, prepared.assets()));
     }
     Ok(names)
+}
+
+/// A file and the release that it belongs to.
+pub(crate) struct Assigned {
+    /// The tag of the release.
+    pub tag: String,
+    /// The file's name.
+    pub name: String,
+    /// Where it is.
+    pub path: PathBuf,
+    /// Whether another run would make it with other bytes.
+    pub rebuilt: bool,
+    /// The file that it is the signature of.
+    pub signs: Option<String>,
+}
+
+impl Assigned {
+    /// A file that sendforth made for the release of this tag.
+    pub fn generated(tag: &str, path: PathBuf) -> Result<Self> {
+        let name = path.file_name().and_then(|name| name.to_str()).context("a file has no usable name")?.to_owned();
+        Ok(Self { tag: tag.to_owned(), name, path, rebuilt: true, signs: None })
+    }
+
+    /// Whether it only says what a build made.
+    pub fn is_record(&self) -> bool {
+        self.name.ends_with(RECORD)
+    }
+}
+
+/// The files in `paths`, each with its release: the one whose build makes it, or else that of `tag`, or the only one.
+pub(crate) fn assign(plan: &Plan, paths: &[PathBuf], tag: Option<&str>) -> Result<Vec<Assigned>> {
+    let mut expected = expected(plan)?;
+    let files = collect(paths)?;
+    let mut records = BTreeMap::new();
+    for (name, file) in files.iter().filter(|(name, _)| name.ends_with(RECORD)) {
+        let record = read_record(&std::fs::read(file)?).with_context(|| format!("{} cannot be read", file.display()))?;
+        records.insert(name.clone(), record.tag.clone());
+        expected.entry(record.tag).or_default().extend(record.files);
+    }
+    let units: Vec<String> = plan.units().iter().map(|unit| unit.tag.to_owned()).collect();
+    let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
+    let mut assigned = Vec::new();
+    for (name, path) in files {
+        // Two signatures of one file differ, whoever made the file.
+        let signs = plan.config.sign.signed(&name).map(str::to_owned);
+        let by_name = match records.get(&name) {
+            Some(tag) => Some(tag.clone()),
+            None => made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256").or(signs.as_deref())?)),
+        };
+        let rebuilt = by_name.is_some();
+        let tag = match (by_name.or_else(|| tag.map(str::to_owned)), units.as_slice()) {
+            (Some(tag), _) => tag,
+            (None, [only]) => only.clone(),
+            _ => bail!("no build of the plan makes `{name}`; say with `--tag` which release it belongs to: {}", units.join(", ")),
+        };
+        ensure!(units.contains(&tag), "`{tag}` is not a tag of this plan; those are {}", units.join(", "));
+        assigned.push(Assigned { tag, name, path, rebuilt, signs });
+    }
+    Ok(assigned)
+}
+
+/// Makes the archive of a release's source in `directory`, when the configuration asks for one. `None` also in a dry run, which may come before there is a tag.
+pub(crate) fn source_archive(session: &Session, unit: &Unit<'_>, directory: &Path) -> Result<Option<PathBuf>> {
+    let Some(settings) = session.plan.config.release.source.as_ref().filter(|_| !session.report.dry_run) else { return Ok(None) };
+    let (git, plan) = (&session.git, &session.plan);
+    let version = unit.version.to_string();
+    let name = settings.name.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
+    let format = match settings.format {
+        ArchiveFormat::TarGz => "tar.gz",
+        ArchiveFormat::Zip => "zip",
+        ArchiveFormat::None => bail!("`release.source.format` is `none`, and the source is many files; write `tar.gz` or `zip`"),
+    };
+    let commit = if plan.purpose == Purpose::Release {
+        let reference = format!("refs/tags/{}", unit.tag);
+        let commit = git.remote("origin", std::slice::from_ref(&reference))?.remove(&reference);
+        commit.with_context(|| format!("the tag {} is not on the remote, so there is no source to pack", unit.tag))?
+    } else {
+        plan.head.clone()
+    };
+    if git.commit_of(&commit).is_none() {
+        git.run(["fetch", "--quiet", "--no-tags", "origin", &commit], &[])?;
+    }
+    let path = directory.join(format!("{name}.{format}"));
+    let archive = git.run(["archive", &format!("--format={format}"), &format!("--prefix={name}/"), &commit], &[])?;
+    std::fs::write(&path, archive)?;
+    Ok(Some(path))
+}
+
+/// The public nightly, when it is of this commit already.
+fn in_place(plan: &Plan, unit: &Unit<'_>, forge: &dyn Forge) -> Result<Option<Published>> {
+    if plan.purpose != Purpose::Nightly {
+        return Ok(None);
+    }
+    Ok(forge.find(unit.tag)?.filter(|release| !release.draft && release.body.contains(&plan.head)))
 }
 
 /// Attaches `file`, unless the same file is there. A draft's file is replaced; a public release's never is, since people may have it already. `rebuilt` files differ from one build to the next, so one that differs only means that this run repeats an earlier one. The one that is there stays, also in a draft, because the commit that was tagged can hold its checksum.
@@ -155,55 +250,42 @@ impl Operation for Upload {
             ensure!(session.plan.has_release_pages(), "this repository has no release on a forge that a file could be attached to");
             let forge = session.forge()?;
             forge.check_access()?;
-            let mut expected = expected(&session.plan)?;
-            let files = collect(&input.files)?;
-            let mut records = BTreeMap::new();
-            for (name, file) in files.iter().filter(|(name, _)| name.ends_with(RECORD)) {
-                let record = read_record(&std::fs::read(file)?).with_context(|| format!("{} cannot be read", file.display()))?;
-                records.insert(name.clone(), record.tag.clone());
-                expected.entry(record.tag).or_default().extend(record.files);
-            }
+            let plan = session.plan.clone();
             let scratch = tempfile::tempdir()?;
-            let units: Vec<String> = session.plan.units().iter().map(|unit| unit.tag.to_owned()).collect();
             let mut releases: BTreeMap<String, Option<Published>> = BTreeMap::new();
+            let files = assign(&plan, &input.files, input.tag.as_deref())?;
             // The record of a build is only for `finalise`.
-            let made = files.iter().filter(|(name, _)| !name.ends_with(RECORD));
-            let paths = made.map(|(_, file)| Ok(std::path::absolute(file)?.display().to_string())).collect::<Result<Vec<_>>>()?;
-            for (name, file) in files {
-                let made_for = |name: &str| expected.iter().find(|(_, names)| names.contains(name)).map(|(tag, _)| tag.clone());
-                // Two signatures of one file differ, whoever made the file.
-                let signed = session.plan.config.sign.signed(&name).map(str::to_owned);
-                let by_name = match records.get(&name) {
-                    Some(tag) => Some(tag.clone()),
-                    None => made_for(&name).or_else(|| made_for(name.strip_suffix(".sha256").or(signed.as_deref())?)),
-                };
-                let rebuilt = by_name.is_some();
-                let tag = match (by_name.or_else(|| input.tag.clone()), units.as_slice()) {
-                    (Some(tag), _) => tag,
-                    (None, [only]) => only.clone(),
-                    _ => bail!("no build of the plan makes `{name}`; say with `--tag` which release it belongs to: {}", units.join(", ")),
-                };
-                ensure!(units.contains(&tag), "`{tag}` is not a tag of this plan; those are {}", units.join(", "));
-                let release = match releases.get(&tag) {
+            let made = files.iter().filter(|file| !file.is_record());
+            let paths = made.map(|file| Ok(std::path::absolute(&file.path)?.display().to_string())).collect::<Result<Vec<_>>>()?;
+            for file in files {
+                let release = match releases.get(&file.tag) {
                     Some(release) => release.clone(),
                     None => {
-                        let release = if session.report.dry_run { forge.find(&tag)? } else { forge.expect(&tag)? };
-                        releases.insert(tag.clone(), release.clone());
+                        let unit = plan.units().into_iter().find(|unit| unit.tag == file.tag).context("the plan has no such release")?;
+                        let page = page_tag(&plan, &unit);
+                        let release = match in_place(&plan, &unit, forge.as_ref())? {
+                            None if session.report.dry_run => forge.find(&page)?,
+                            None => forge.expect(&page)?,
+                            placed => placed,
+                        };
+                        releases.insert(file.tag.clone(), release.clone());
                         release
                     }
                 };
+                let is_record = file.is_record();
+                let Assigned { tag, name, path: file, rebuilt, signs } = file;
                 match release {
                     // Only a draft is checked against its records, and nobody else has a use for them.
-                    Some(release) if name.ends_with(RECORD) && !release.draft => {}
+                    Some(release) if is_record && !release.draft => {}
                     Some(release) => {
-                        if let Some(of) = &signed
+                        if let Some(of) = &signs
                             && let Some(note) = unfit(&release, &name, of, &file, rebuilt)?
                         {
                             session.report.notes.push(note);
                             continue;
                         }
                         // A draft takes the newest of a file that no build makes, and so its newest signature.
-                        let rebuilt = rebuilt || (signed.is_some() && !release.draft);
+                        let rebuilt = rebuilt || (signs.is_some() && !release.draft);
                         let file = own_checksum(&release, &name, scratch.path())?.unwrap_or(file);
                         attach(&mut session.report, forge.as_ref(), &release, &name, &file, rebuilt)?;
                     }
@@ -235,6 +317,7 @@ impl Operation for Finalise {
             if (plan.releases.is_empty() && plan.promotions.is_empty()) || plan.proposed {
                 return Ok(());
             }
+            ensure!(plan.purpose != Purpose::Snapshot, "a snapshot is only built, and never released");
             if plan.has_release_pages() {
                 let forge = session.forge()?;
                 forge.check_access()?;
@@ -259,6 +342,9 @@ impl Operation for Finalise {
                 for (unit, release) in &ready {
                     make_public(session, forge.as_ref(), &plan, unit, release)?;
                 }
+                if plan.purpose == Purpose::Nightly {
+                    return Ok(());
+                }
                 for unit in plan.units() {
                     move_tags(session, forge.as_ref(), &plan, &unit)?;
                     announce(session, forge.as_ref(), &plan, &unit)?;
@@ -270,6 +356,11 @@ impl Operation for Finalise {
                         .report
                         .act("close the issue about a failing release, if one is open", || forge.resolve(FAILURE_TITLE, &text))?;
                 }
+            } else if plan.purpose == Purpose::Nightly {
+                for unit in plan.units() {
+                    move_nightly(session, &plan, &unit)?;
+                }
+                return Ok(());
             } else {
                 for unit in plan.units() {
                     push_moving_tags(session, &plan, &unit)?;
@@ -334,7 +425,12 @@ fn complete(
     expected: Option<&BTreeSet<String>>,
 ) -> Result<Option<Published>> {
     let settings = &plan.config.release;
-    let found = if session.report.dry_run { forge.find(unit.tag)? } else { forge.expect(unit.tag)? };
+    if in_place(plan, unit, forge)?.is_some() {
+        session.report.already(format!("make the release {} public", unit.tag));
+        return Ok(None);
+    }
+    let page = page_tag(plan, unit);
+    let found = if session.report.dry_run { forge.find(&page)? } else { forge.expect(&page)? };
     let Some(release) = found else {
         ensure!(session.report.dry_run, "there is no release {}; `sendforth release` makes it", unit.tag);
         session.report.act(format!("make the release {} public", unit.tag), || Ok(()))?;
@@ -346,7 +442,12 @@ fn complete(
         let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
         attach(&mut session.report, forge, &release, &name, &session.git.directory().join(&path), true)?;
     }
-    let release = if session.report.dry_run { release } else { forge.expect(unit.tag)?.context("the release is gone")? };
+    let scratch = tempfile::tempdir()?;
+    if let Some(path) = source_archive(session, unit, scratch.path())? {
+        let archive = Assigned::generated(unit.tag, path)?;
+        attach(&mut session.report, forge, &release, &archive.name, &archive.path, archive.rebuilt)?;
+    }
+    let release = if session.report.dry_run { release } else { forge.expect(&page)?.context("the release is gone")? };
     let whole: BTreeSet<&str> =
         release.assets.iter().filter(|attached| attached.complete).map(|attached| attached.asset.name.as_str()).collect();
     let recorded = if release.draft { recorded(forge, plan, unit, &release)? } else { BTreeSet::new() };
@@ -361,8 +462,7 @@ fn complete(
 
     let list = list(plan, &release);
     if has_list(settings.checksums) && !list.is_empty() {
-        let directory = tempfile::tempdir()?;
-        let file = directory.path().join(CHECKSUMS);
+        let file = scratch.path().join(CHECKSUMS);
         std::fs::write(&file, list)?;
         attach(&mut session.report, forge, &release, CHECKSUMS, &file, false)?;
     }
@@ -378,10 +478,45 @@ fn make_public(session: &mut Session, forge: &dyn Forge, plan: &Plan, unit: &Uni
         let mut content = content(plan, unit, is_latest(&session.git, plan, unit)?)?;
         // A person may have edited the draft's notes, and those are the ones to publish.
         content.body.clone_from(&release.body);
+        if plan.purpose == Purpose::Nightly {
+            replace(session, forge, unit, plan)?;
+        }
         session.report.act(format!("make the release {} public", unit.tag), || forge.update(release, &content, false))?;
     } else {
         session.report.already(format!("make the release {} public", unit.tag));
     }
+    Ok(())
+}
+
+/// Removes the nightly before this one with its tag, which the forge then makes afresh for the new one. A forge has room for one release of a tag, so there is none for a moment.
+fn replace(session: &mut Session, forge: &dyn Forge, unit: &Unit<'_>, plan: &Plan) -> Result<()> {
+    if let Some(old) = forge.find(unit.tag)? {
+        session.report.act(format!("remove the {} before this one, {}", unit.tag, old.title), || forge.remove(&old))?;
+    }
+    let git = session.git.clone();
+    let reference = format!("refs/tags/{}", unit.tag);
+    let left = git.remote("origin", std::slice::from_ref(&reference))?.remove(&reference);
+    // A tag without a release, or one that the forge does not let this credential remove.
+    if left.is_some_and(|left| left != plan.head) {
+        let removal = format!(":{reference}");
+        session.report.act(format!("remove the old tag {}", unit.tag), || git.run(["push", "--quiet", "origin", &removal], &[]))?;
+    }
+    Ok(())
+}
+
+/// Moves the tag of the nightly on a server that has no release pages.
+fn move_nightly(session: &mut Session, plan: &Plan, unit: &Unit<'_>) -> Result<()> {
+    let git = session.git.clone();
+    let reference = format!("refs/tags/{}", unit.tag);
+    let action = format!("move the tag {} to {}", unit.tag, plan.head);
+    let current = git.remote("origin", std::slice::from_ref(&reference))?.remove(&reference).unwrap_or_default();
+    if current == plan.head {
+        session.report.already(action);
+        return Ok(());
+    }
+    // The tag is one without a message, so what it leads to is what the lease compares.
+    let lease = format!("--force-with-lease={reference}:{current}");
+    session.report.act(action, || git.run(["push", "--quiet", &lease, "origin", &format!("{}:{reference}", plan.head)], &[]))?;
     Ok(())
 }
 

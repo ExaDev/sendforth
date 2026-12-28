@@ -1,7 +1,8 @@
 //! Real servers in containers, for the tests that only a Linux runner can do.
 
 use serde_json::{Value, json};
-use std::net::TcpListener;
+use std::io::Read as _;
+use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,11 @@ pub struct Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A server that stopped or refused something says so nowhere else.
+            Command::new("docker").args(["inspect", "--format", "{{json .State}}", &self.id]).status().ok();
+            Command::new("docker").args(["logs", "--tail", "50", &self.id]).status().ok();
+        }
         Command::new("docker").args(["rm", "--force", "--volumes", &self.id]).output().ok();
     }
 }
@@ -41,6 +47,17 @@ pub fn wait<T>(what: &str, mut ask: impl FnMut() -> Option<T>) -> T {
         assert!(start.elapsed() < START, "{what} did not start");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Waits until the server on a port of this machine says hello with these words. Docker itself takes connections before the server does.
+pub fn greeting(port: u16, words: &str) {
+    wait(&format!("the server on port {port}"), || {
+        let mut said = vec![0; words.len()];
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream.read_exact(&mut said).ok()?;
+        (said == words.as_bytes()).then_some(())
+    });
 }
 
 impl Container {

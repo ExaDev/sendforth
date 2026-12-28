@@ -15,6 +15,7 @@ use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
 use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::unit::Unit;
+use sendforth_core::unreleased::Purpose;
 use sendforth_core::{changelog, filter, manifest, rewrite, tap, template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -232,6 +233,7 @@ impl Operation for MakeRelease {
             if session.plan.releases.is_empty() {
                 return Ok(());
             }
+            ensure!(session.plan.purpose != Purpose::Snapshot, "a snapshot is only built, and never released");
             let forge = if session.plan.has_release_pages() || session.plan.config.commit.mode == CommitMode::PullRequest {
                 let forge = session.forge()?;
                 forge.check_access()?;
@@ -239,25 +241,41 @@ impl Operation for MakeRelease {
             } else {
                 None
             };
-            if !tag(session)? {
+            if session.plan.purpose == Purpose::Nightly {
+                // Its tag moves once its files are there, which `finalise` checks.
+                session.check_head()?;
+            } else if !tag(session)? {
                 return Ok(());
             }
             let plan = session.plan.clone();
             for unit in plan.units().iter().filter(|_| plan.has_release_pages()) {
                 let Some(forge) = &forge else { continue };
-                let content = content(&plan, unit, is_latest(&session.git, &plan, unit)?)?;
-                let there = if session.report.dry_run { None } else { forge.find(unit.tag)? };
+                let mut content = content(&plan, unit, is_latest(&session.git, &plan, unit)?)?;
+                let is_nightly = plan.purpose == Purpose::Nightly;
+                content.tag = page_tag(&plan, unit);
+                let there = if session.report.dry_run { None } else { forge.find(&content.tag)? };
                 match there {
                     Some(release) => session.report.already(format!("make the release {} ({})", unit.tag, release.url)),
                     None => {
-                        let draft = plan.config.release.draft;
+                        let draft = plan.config.release.draft || is_nightly;
                         let kind = if draft { "draft" } else { "publish" };
                         session.report.act(format!("{kind} the release {}", unit.tag), || forge.create(&content, draft))?;
                     }
                 }
             }
+            if plan.purpose == Purpose::Nightly {
+                return Ok(());
+            }
             session.plugins(PluginStep::Release, |plan| Call::Release { plan }).map(|_| ())
         })
+    }
+}
+
+/// The tag under which the release of `unit` is drafted. The page of a nightly's own tag shows the one before it until the new one is complete.
+pub(crate) fn page_tag(plan: &Plan, unit: &Unit<'_>) -> String {
+    match plan.purpose {
+        Purpose::Nightly => format!("{}-{}", unit.tag, unit.version),
+        Purpose::Release | Purpose::Snapshot => unit.tag.to_owned(),
     }
 }
 
@@ -277,15 +295,14 @@ pub(crate) fn is_for_some(plan: &Plan, version: &Version) -> bool {
 /// What the forge's release of `unit` says.
 pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Content> {
     let version = unit.version.to_string();
-    let title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
-    Ok(Content {
-        tag: unit.tag.to_owned(),
-        commit: plan.head.clone(),
-        title,
-        body: template::notes(plan, unit)?,
-        prerelease: is_for_some(plan, unit.version),
-        latest,
-    })
+    let mut title = plan.config.release.title.render(&[("name", unit.name), ("version", &version), ("tag", unit.tag)])?;
+    let mut body = template::notes(plan, unit)?;
+    if plan.purpose == Purpose::Nightly {
+        // The tag says nothing about what this is, and the next run finds the commit here.
+        title = format!("{} {version}", unit.name);
+        body.push_str(&format!("\nBuilt from {}.\n", plan.head));
+    }
+    Ok(Content { tag: unit.tag.to_owned(), commit: plan.head.clone(), title, body, prerelease: is_for_some(plan, unit.version), latest })
 }
 
 /// Whether `release` only opens a pull request for this plan, which is so in the `pull-request` mode until the versions and the changelogs are on the branch.

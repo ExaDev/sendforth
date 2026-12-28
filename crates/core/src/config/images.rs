@@ -18,7 +18,7 @@ pub struct Image {
     /// The build whose binaries it holds. The one with the image's name when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
-    /// The tags. One that holds `{version}` is never moved. Any other moves to the newest release, and a prerelease or a version for another channel leaves it alone. A maintenance branch moves only those that hold `{major}` or `{minor}`.
+    /// The tags. One that holds `{version}` is never moved. Any other moves to the newest release, and a prerelease or a version for another channel leaves it alone. A maintenance branch moves only those that hold `{major}` or `{minor}`. A nightly has the tag that moves to each nightly, `unreleased.nightly_tag`, in place of those.
     #[serde(default = "tags")]
     pub tags: Vec<Pattern>,
     /// The targets of the build to use. Every Linux target when left out.

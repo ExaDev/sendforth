@@ -36,6 +36,7 @@ use sendforth_core::manifest;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release, Repository, last_releases};
 use sendforth_core::plugin::{Call, PluginStep};
+use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -379,6 +380,10 @@ impl Operation for Publish {
 impl PublishInput {
     fn publish(&self, plan: &Plan, directory: &Path, dry_run: bool) -> Result<Report> {
         let mut report = Report { dry_run, ..Report::default() };
+        if plan.purpose != Purpose::Release {
+            report.notes.push("this plan is for a build between releases, which goes to no registry".to_owned());
+            return Ok(report);
+        }
         if self.registry == Kind::Plugins {
             return through_plugins(directory, plan, &self.files, report);
         }

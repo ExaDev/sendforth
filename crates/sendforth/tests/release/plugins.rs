@@ -282,3 +282,23 @@ fn a_file_that_a_plugin_adds_to_a_build_is_signed_and_the_release_waits_for_the_
     ];
     assert_eq!(demo.github.assets("v1.3.0"), expected);
 }
+
+#[test]
+fn a_plugin_takes_part_in_the_making_of_a_nightly() {
+    let target = crate::host();
+    let plugged = Plugged::new(&format!("[build.demo]\ntargets = ['{target}']\n"), "");
+    let demo = &plugged.demo;
+    demo.ok(&["plan", "--nightly", "--output", "plan.json"]);
+    let plan: Value = serde_json::from_str(&std::fs::read_to_string(demo.path().join("plan.json")).unwrap()).unwrap();
+    assert!(plan["releases"][0]["version"].as_str().unwrap().starts_with("2.0.0-nightly."), "{plan}");
+    plugged.calls();
+    demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.step("release");
+    demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+    demo.step("finalise");
+    assert!(demo.ok(&["publish", "plugins", "--plan", "plan.json"]).contains("goes to no registry"));
+    let calls: Vec<Value> = plugged.calls().iter().map(|call| call["call"].clone()).collect();
+    assert_eq!(calls, ["prepare", "build", "upload"]);
+    assert!(demo.github.assets("nightly").contains(&"schema.json".to_owned()));
+}

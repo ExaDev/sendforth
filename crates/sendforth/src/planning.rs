@@ -17,6 +17,7 @@ use sendforth_core::plan::{self, Cause, Plan, Release, Repository};
 use sendforth_core::plugin::PluginStep;
 use sendforth_core::template::{self, Template, Templates};
 use sendforth_core::unit::Unit;
+use sendforth_core::unreleased::Purpose;
 use sendforth_core::version::Bump;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -41,6 +42,39 @@ pub(crate) fn make(context: &Context) -> Result<Plan> {
     Ok(plan)
 }
 
+/// Makes the plan of a build of `HEAD` between releases.
+fn between(context: &Context, purpose: Purpose) -> Result<Plan> {
+    let (mut repository, loaded) = context.read("HEAD")?;
+    // A tag at this very commit is no reason to build nothing, and the packages count on from it.
+    let mut plan = complete(&context.git()?, &mut repository, &loaded.config, purpose)?;
+    plan.config_file = loaded.file;
+    if purpose == Purpose::Nightly && is_nightly(&repository, &plan)? {
+        plan.releases.clear();
+        plan.jobs.clear();
+        plan.warnings.push(format!("the nightly is of {} already", plan.head));
+    }
+    Ok(plan)
+}
+
+/// Whether the public nightly of every package is of this commit.
+fn is_nightly(repository: &Repository, plan: &Plan) -> Result<bool> {
+    let is_tagged = |tag: &str| repository.tags.iter().any(|made| made.name == tag && made.commit == repository.head);
+    if !plan.units().iter().all(|unit| is_tagged(unit.tag)) {
+        return Ok(false);
+    }
+    if !plan.has_release_pages() {
+        return Ok(true);
+    }
+    let url = plan.url.as_deref().context("the repository has no remote named `origin` on a forge")?;
+    let forge = forge::open(plan.forge, url, &plan.config.forge)?;
+    for unit in plan.units() {
+        if !forge.find(unit.tag)?.is_some_and(|release| !release.draft && release.body.contains(&plan.head)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn draft(context: &Context) -> Result<Draft> {
     let (mut repository, loaded) = context.read("HEAD")?;
     let git = context.git()?;
@@ -51,7 +85,7 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
         notes.push(format!("releases are made from the branches that `branches` names, and {branch}, so there is nothing to release"));
     }
     if let Some(mut before) = repository.before_release(&channel::channel(&repository, &loaded.config)?) {
-        let made = plugins::plan(git.directory(), &mut before, &loaded.config)?;
+        let made = plugins::plan(git.directory(), &mut before, &loaded.config, Purpose::Release)?;
         let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
         match is_unfinished(&git, &repository, &made) {
             Ok(true) => {
@@ -72,7 +106,7 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
         ));
     }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
-    let mut plan = complete(&git, &mut repository, &loaded.config)?;
+    let mut plan = complete(&git, &mut repository, &loaded.config, Purpose::Release)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
@@ -81,12 +115,12 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
     Ok(Draft { repository, plan, notes })
 }
 
-/// The plan of `repository`, which `git` has checked out, with what the plugins ask for and the templates that the configuration names.
-pub(crate) fn complete(git: &Git, repository: &mut Repository, config: &Config) -> Result<Plan> {
-    let mut plan = plugins::plan(git.directory(), repository, config)?;
+/// The plan of `repository`, which `git` has checked out, for `purpose`, with what the plugins ask for and the templates that the configuration names.
+pub(crate) fn complete(git: &Git, repository: &mut Repository, config: &Config, purpose: Purpose) -> Result<Plan> {
+    let mut plan = plugins::plan(git.directory(), repository, config, purpose)?;
     plan.templates = templates(git.directory(), config)?;
     plan.templates.check(&plan)?;
-    if is_proposal(git, &plan)? {
+    if purpose == Purpose::Release && is_proposal(git, &plan)? {
         plan.propose();
     }
     Ok(plan)
@@ -158,6 +192,12 @@ pub struct PlanInput {
     /// Also write the plan to this file, for the steps that carry it out.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Plan a build of every package at a version of its own, which is never tagged or released.
+    #[arg(long, conflicts_with = "nightly")]
+    snapshot: bool,
+    /// Plan the nightly: a prerelease of every package that takes the place of the one before it. There is nothing to do when that one is of the same commit.
+    #[arg(long)]
+    nightly: bool,
     /// Also set the outputs of this step of GitHub, Gitea or Forgejo Actions: `release`, `build` and `publish` say whether there is anything to do, `promote` whether a merge has brought versions from another channel, `matrix` lists the build jobs, and `tag` and `version` are those of a repository that releases one thing.
     #[arg(long)]
     github_output: bool,
@@ -232,7 +272,12 @@ impl Operation for MakePlan {
     type Output = PlanReport;
 
     fn run(input: PlanInput, context: &Context) -> Result<PlanReport> {
-        let plan = make(context)?;
+        let plan = match (input.snapshot, input.nightly) {
+            (false, false) => make(context)?,
+            (true, false) => between(context, Purpose::Snapshot)?,
+            (false, true) => between(context, Purpose::Nightly)?,
+            (true, true) => bail!("a plan is for a snapshot or for a nightly, and not for both"),
+        };
         if let Some(path) = input.output {
             let text = serde_json::to_string_pretty(&plan)?;
             std::fs::write(&path, text).with_context(|| format!("{} cannot be written", path.display()))?;
@@ -463,7 +508,7 @@ impl Operation for Identity {
 
     fn run(input: PackageInput, context: &Context) -> Result<BuildIdentity> {
         let (mut repository, loaded) = context.read("HEAD")?;
-        let plan = plugins::plan(context.git()?.directory(), &mut repository, &loaded.config)?;
+        let plan = plugins::plan(context.git()?.directory(), &mut repository, &loaded.config, Purpose::Release)?;
         select(&plan, input.package.as_deref())?;
         let next = |id: &str| plan.releases.iter().find(|release| release.package.id == id).map(|release| release.version.clone());
         let packages = plan::tagged_at_head(&repository, &loaded.config)?

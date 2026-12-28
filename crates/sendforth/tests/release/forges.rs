@@ -277,7 +277,34 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!output.status.success() && text.contains("failed   CI / lint (push)") && text.contains("waiting   / b"), "{text}");
 
+    goes_on(&forge, &demo);
     proposes(&forge, program);
+}
+
+/// Releases two nightlies on a real server.
+fn goes_on(forge: &Forge, demo: &Demo) {
+    let nightly = || forge.get("/repos/o/demo/releases/tags/nightly");
+    let target = host();
+    let mut names = Vec::new();
+    for number in 0..2 {
+        demo.commit("fix: more", &[("src/more.rs", &format!("// {number}\n"))]);
+        demo.git(&["push", "--quiet", "origin", "main"]);
+        demo.ok(&["plan", "--nightly", "--output", "plan.json"]);
+        std::fs::remove_dir_all(demo.path().join("dist")).ok();
+        demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+        demo.git(&["reset", "--quiet", "--hard"]);
+        demo.step("release");
+        demo.ok(&["upload", "--plan", "plan.json", "dist"]);
+        demo.step("finalise");
+        demo.step("finalise");
+        let head = demo.git(&["rev-parse", "HEAD"]);
+        assert!(demo.git(&["ls-remote", "origin", "refs/tags/nightly"]).starts_with(&head));
+        let release = nightly();
+        assert_eq!((&release["prerelease"], &release["draft"]), (&json!(true), &json!(false)));
+        assert_eq!(release["assets"].as_array().unwrap().len(), 2, "{release}");
+        names.push(release["name"].clone());
+    }
+    assert_ne!(names[0], names[1]);
 }
 
 /// Proposes a release on a real server, and brings the proposal up to date.

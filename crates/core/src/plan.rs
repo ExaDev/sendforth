@@ -10,6 +10,7 @@ use crate::packages::{Package, Packages, PackagesError};
 use crate::plugin::{AddedNotes, BumpRequest, Participant};
 use crate::tag::TagFormat;
 use crate::template::Templates;
+use crate::unreleased::{Purpose, UnreleasedError};
 use crate::version::{self, Bump};
 use schemars::JsonSchema;
 use semver::Version;
@@ -76,6 +77,9 @@ impl Repository {
 pub struct Plan {
     /// The version of this format.
     pub format: u32,
+    /// What the plan is for.
+    #[serde(default)]
+    pub purpose: Purpose,
     /// The repository's name, without its owner.
     pub repository: String,
     /// The web address of the repository on its forge.
@@ -360,6 +364,9 @@ pub enum PlanError {
         /// The version the leader comes to.
         version: Box<Version>,
     },
+    /// A build between releases has no version.
+    #[error(transparent)]
+    Unreleased(#[from] UnreleasedError),
     /// The channel of a prerelease is not usable.
     #[error(transparent)]
     Channel(#[from] semver::Error),
@@ -539,6 +546,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let versions = versions(config, place, &packages.groups, &states, &mut warnings)?;
     let mut plan = Plan {
         format: FORMAT,
+        purpose: Purpose::Release,
         repository: repository.name.clone(),
         url: repository.url.clone(),
         forge: repository.forge,

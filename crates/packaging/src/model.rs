@@ -3,7 +3,7 @@
 use crate::code::Type;
 use anyhow::{Context as _, Result, bail, ensure};
 use sendforth::operation::{ALL, COMMON};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// Everything that a package offers.
@@ -161,6 +161,23 @@ fn shape(root: &Value, schema: &Value) -> Result<Shape> {
     Ok(Shape { about: about(schema), kind: held })
 }
 
+/// The type that holds the values of both. Text of one kind or another is text.
+fn joined(root: &Value, one: &Type, other: &Type) -> Option<Type> {
+    let is_text = |kind: &Type| match kind {
+        Type::Text => true,
+        Type::Own(name) => is_text(root, &json!({ "$ref": format!("#/$defs/{name}") })),
+        _ => false,
+    };
+    match (one, other) {
+        _ if one == other => Some(one.clone()),
+        (Type::Maybe(one), Type::Maybe(other)) => joined(root, one, other).map(|kind| Type::Maybe(Box::new(kind))),
+        (Type::Maybe(one), other) | (other, Type::Maybe(one)) => joined(root, one, other).map(|kind| Type::Maybe(Box::new(kind))),
+        (Type::List(one), Type::List(other)) => joined(root, one, other).map(|kind| Type::List(Box::new(kind))),
+        (Type::Map(one), Type::Map(other)) => joined(root, one, other).map(|kind| Type::Map(Box::new(kind))),
+        _ => (is_text(one) && is_text(other)).then_some(Type::Text),
+    }
+}
+
 /// One record for the variants of an object, which a field tells apart. A field that not all of them have is not always there.
 fn variants(root: &Value, options: &[Value]) -> Result<Vec<Field>> {
     let mut all: Vec<(Field, usize)> = Vec::new();
@@ -173,8 +190,8 @@ fn variants(root: &Value, options: &[Value]) -> Result<Vec<Field>> {
             }
             match all.iter_mut().find(|(known, _)| known.key == field.key) {
                 Some((known, seen)) => {
-                    let plain = |kind: &Type| if let Type::Maybe(kind) = kind { (**kind).clone() } else { kind.clone() };
-                    ensure!(plain(&known.kind) == plain(&field.kind), "the variants of an object give `{}` different types", field.key);
+                    let kind = joined(root, &known.kind, &field.kind);
+                    known.kind = kind.with_context(|| format!("the variants of an object give `{}` different types", field.key))?;
                     if constant.is_some() {
                         known.about = format!("{}\n{}", known.about, field.about);
                     }
@@ -250,4 +267,20 @@ pub fn common() -> impl Iterator<Item = Field> {
         kind: if kind == "boolean" { Type::Flag } else { Type::Text },
         required: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_kinds_of_text_are_text_and_nothing_else_is_joined() {
+        let root = json!({ "$defs": { "Pattern": { "type": "string" }, "Size": { "type": "integer" } } });
+        let own = |name: &str| Type::Own(name.to_owned());
+        let map = |kind| Type::Map(Box::new(kind));
+        assert_eq!(joined(&root, &own("Pattern"), &Type::Text), Some(Type::Text));
+        assert_eq!(joined(&root, &map(Type::Text), &map(own("Pattern"))), Some(map(Type::Text)));
+        assert_eq!(joined(&root, &own("Pattern"), &Type::Maybe(Box::new(own("Pattern")))), Some(Type::Maybe(Box::new(own("Pattern")))));
+        assert_eq!(joined(&root, &own("Size"), &Type::Text), None);
+    }
 }

@@ -7,6 +7,7 @@ use sendforth_core::channel::{Track, TrackKind};
 use sendforth_core::config::ForgeKind;
 use sendforth_core::image::PreparedImage;
 use sendforth_core::plan::Plan;
+use sendforth_core::unreleased::Purpose;
 
 const GUID: &str = "6f1f3c3e-8d0a-4d2a-9d3b-5a9a1c4d7e2f";
 
@@ -119,6 +120,11 @@ fn an_image_has_the_versions_tags_and_a_prerelease_moves_none() {
         let found: Vec<&str> = found.iter().filter(|(_, fixed)| !fixed).map(|(name, _)| name.as_str()).collect();
         assert_eq!(found, moving, "{channel}");
     }
+    let nightly = plan.clone().between_releases(Purpose::Nightly).unwrap();
+    assert_eq!(
+        tags(&PreparedImage::all(&nightly).unwrap()[0]),
+        [("v1.1.0-nightly.19700101.g0000000".to_owned(), true), ("nightly".to_owned(), false)]
+    );
     let mut early = plan.clone();
     early.releases[0].version = "2.0.0-rc.1+b".parse().unwrap();
     assert_eq!(tags(&PreparedImage::all(&early).unwrap()[0]), [("v2.0.0-rc.1-b".to_owned(), true)]);

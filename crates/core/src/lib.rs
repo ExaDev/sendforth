@@ -32,6 +32,7 @@ pub mod tap;
 pub mod target;
 pub mod template;
 pub mod unit;
+pub mod unreleased;
 pub mod update;
 pub mod version;
 pub mod wix;
