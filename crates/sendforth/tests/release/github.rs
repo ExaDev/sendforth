@@ -1,5 +1,6 @@
 //! A server that answers as GitHub's API does, for one repository, and remembers what it was told.
 
+use crate::forks::Forks;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -16,6 +17,8 @@ pub struct State {
     pub published: BTreeMap<String, Value>,
     /// The signed statements that were stored.
     pub attestations: Vec<Value>,
+    /// The repositories besides `o/demo`.
+    pub forks: Forks,
     /// The content of each asset, by id.
     files: Vec<(u64, Vec<u8>)>,
     /// Every request that changes something.
@@ -44,7 +47,11 @@ impl GitHub {
                 request.as_reader().read_to_end(&mut body).unwrap();
                 let authorised =
                     request.headers().iter().any(|header| header.field.equiv("authorization") && header.value == "Bearer t0ken");
-                let (status, answer) = if authorised {
+                // A file of a release is for everybody.
+                let download = request.url().split_once("/releases/download/").map(|(_, file)| file.to_owned());
+                let (status, answer) = if let Some((tag, name)) = download.as_deref().and_then(|file| file.split_once('/')) {
+                    (200, shared.lock().unwrap().content(tag, name))
+                } else if authorised {
                     let mut state = shared.lock().unwrap();
                     let answer = state.answer(&base, request.method(), request.url(), &body);
                     if *request.method() != Method::Get && std::mem::take(&mut state.lose_next_answer) { (504, Vec::new()) } else { answer }
@@ -76,13 +83,17 @@ impl GitHub {
 
     /// The content of a release's file.
     pub fn file(&self, tag: &str, name: &str) -> Vec<u8> {
-        let release = self.release(tag);
-        let asset = release["assets"].as_array().unwrap().iter().find(|asset| asset["name"] == name).unwrap().clone();
-        self.state().files.iter().find(|(id, _)| asset["id"] == *id).unwrap().1.clone()
+        self.state().content(tag, name)
     }
 }
 
 impl State {
+    fn content(&self, tag: &str, name: &str) -> Vec<u8> {
+        let release = self.releases.iter().find(|release| release["tag_name"] == tag).unwrap();
+        let asset = release["assets"].as_array().unwrap().iter().find(|asset| asset["name"] == name).unwrap();
+        self.files.iter().find(|(id, _)| asset["id"] == *id).unwrap().1.clone()
+    }
+
     fn id(&mut self) -> u64 {
         self.next += 1;
         self.next
@@ -101,7 +112,11 @@ impl State {
         let missing = (404, json!({"message": "Not Found"}).to_string().into_bytes());
         let Some(path) = path.strip_prefix("/repos/o/demo") else {
             let release = path.strip_prefix("/repos/").unwrap().replace("/releases/tags/", " ");
-            return self.published.get(&release).map_or(missing, |release| ok(release.clone()));
+            if let Some(release) = self.published.get(&release) {
+                return ok(release.clone());
+            }
+            let (status, answer) = self.forks.answer(method, path.strip_prefix("/repos/").unwrap(), query, &sent);
+            return (status, answer.to_string().into_bytes());
         };
         let parts: Vec<&str> = path.split('/').skip(1).collect();
         match (method, parts.as_slice()) {
@@ -129,7 +144,7 @@ impl State {
                 let tag = sent["tag_name"].as_str().unwrap();
                 let mut release = json!({
                     "id": id,
-                    "html_url": format!("https://github.com/o/demo/releases/tag/{tag}"),
+                    "html_url": format!("{base}/o/demo/releases/tag/{tag}"),
                     "upload_url": format!("{base}/uploads/{id}{{?name,label}}"),
                     "assets": [],
                 });

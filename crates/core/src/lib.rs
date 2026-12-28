@@ -25,7 +25,6 @@ pub mod plan;
 pub mod plugin;
 pub mod publishable;
 pub mod rewrite;
-mod ruby;
 pub mod tag;
 pub mod tap;
 pub mod target;

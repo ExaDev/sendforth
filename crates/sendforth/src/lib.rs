@@ -9,6 +9,7 @@ mod bindings;
 pub mod affecting;
 pub mod assets;
 pub mod building;
+mod bundling;
 pub mod checking;
 pub mod cli;
 pub mod configuration;

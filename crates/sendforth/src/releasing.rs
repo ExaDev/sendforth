@@ -413,9 +413,10 @@ fn only_taps(git: &Git, plan: &Plan, tip: &str) -> Result<bool> {
     if git.run(["merge-base", "--is-ancestor", &plan.head, tip], &[]).is_err() {
         return Ok(false);
     }
-    let own = tap::own_paths(&plan.config.taps);
+    let own = tap::own_files(&plan.config.taps);
+    let own = filter::globs(own.iter().map(String::as_str))?;
     let changed = git.run(["diff", "--name-only", "-z", &plan.head, tip], &[])?;
-    Ok(changed.split(|byte| *byte == 0).filter(|path| !path.is_empty()).all(|path| own.contains(String::from_utf8_lossy(path).as_ref())))
+    Ok(changed.split(|byte| *byte == 0).filter(|path| !path.is_empty()).all(|path| own.is_match(String::from_utf8_lossy(path).as_ref())))
 }
 
 /// The commit message for the units with these tags.

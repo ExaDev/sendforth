@@ -16,9 +16,11 @@ use sendforth_core::packages::Package;
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::Protocol;
 use sendforth_core::publishable::obstacles;
+use sendforth_core::tap::{TapError, assumed_assets, deliveries};
 use sendforth_core::template::TemplateData;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
@@ -92,6 +94,7 @@ impl Operation for Check {
                 let mut obstacles = obstacles(&repository.files, &packages, &plan.config.publish)?;
                 obstacles.extend(buildable::obstacles(&repository.files, &plan));
                 findings.problems.extend(obstacles.into_iter().map(|found| Problem { subject: found.file, message: found.problem }));
+                findings.problems.extend(taps(&plan));
                 findings.problems.extend(plan.warnings.into_iter().map(|message| Problem { subject: "plan".to_owned(), message }));
                 findings.notes = notes;
                 findings.notes.extend(credentials::absent(&plan.config));
@@ -104,6 +107,18 @@ impl Operation for Check {
     fn passed(output: &Findings) -> bool {
         output.passed()
     }
+}
+
+/// What would keep the files for package managers from being written once the release is public.
+fn taps(plan: &Plan) -> Option<Problem> {
+    let written = || {
+        let units = plan.units();
+        let assets =
+            units.iter().map(|unit| Ok((unit.tag, assumed_assets(plan, unit.tag)?))).collect::<Result<BTreeMap<_, _>, TapError>>()?;
+        deliveries(plan, &|tag| assets.get(tag).cloned().unwrap_or_default())
+    };
+    let subject = plan.config_file.clone().unwrap_or_else(|| "taps".to_owned());
+    written().err().map(|error| Problem { subject, message: error.to_string() })
 }
 
 /// Validates commit messages.

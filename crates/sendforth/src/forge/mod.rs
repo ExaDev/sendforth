@@ -1,5 +1,6 @@
 //! Releases, issues and pull requests on the service that hosts the repository.
 
+pub mod contribution;
 pub mod github;
 
 use anyhow::Result;
@@ -36,11 +37,9 @@ pub struct Published {
 pub struct Attached {
     /// The forge's own id for it.
     pub id: u64,
-    /// Its size in bytes.
-    pub size: u64,
     /// Whether it arrived whole.
     pub complete: bool,
-    /// Its name, address and digest. The address is the one it has once the release is public.
+    /// Its name, address, digest and size. The address is the one it has once the release is public.
     pub asset: Asset,
 }
 

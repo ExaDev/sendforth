@@ -19,6 +19,15 @@ pub(crate) const MINISIGN: [&str; 2] = ["MINISIGN_PRIVATE_KEY", "MINISIGN_PASSWO
 /// A cosign private key and its password.
 pub(crate) const COSIGN: [&str; 2] = ["COSIGN_PRIVATE_KEY", "COSIGN_PASSWORD"];
 
+/// The SSH key of an account at the AUR.
+pub(crate) const AUR: [&str; 1] = ["AUR_SSH_PRIVATE_KEY"];
+/// The key for a Chocolatey feed.
+pub(crate) const CHOCOLATEY: [&str; 1] = ["CHOCOLATEY_API_KEY"];
+/// The account of an SDKMAN vendor.
+pub(crate) const SDKMAN: [&str; 2] = ["SDKMAN_VENDOR_EMAIL", "SDKMAN_VENDOR_PASSWORD"];
+/// What `snapcraft export-login` wrote.
+pub(crate) const SNAPCRAFT: [&str; 1] = ["SNAPCRAFT_STORE_CREDENTIALS"];
+
 /// The value of a variable that is set and not empty, as a workflow sets one whose secret does not exist.
 pub(crate) fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
@@ -41,7 +50,9 @@ pub(crate) fn file(value: &str) -> Vec<u8> {
 
 /// Keeps the secrets of this program's own steps from a tool that has no use for them, such as a compiler that runs the build scripts of every dependency.
 pub(crate) fn withhold(command: &mut Command) {
-    for name in [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY, &GPG, &MINISIGN, &COSIGN].concat() {
+    for name in
+        [&APPLE_CERTIFICATE[..], &APPLE_INSTALLER, &APPLE_NOTARY, &GPG, &MINISIGN, &COSIGN, &AUR, &CHOCOLATEY, &SDKMAN, &SNAPCRAFT].concat()
+    {
         command.env_remove(name);
     }
 }
@@ -61,6 +72,15 @@ pub(crate) fn absent(config: &Config) -> Vec<String> {
         let step = format!("`build` of the macOS targets of {name}");
         let installer = macos.signature == MacSignature::DeveloperId && macos.formats.contains(&MacFormat::Pkg);
         needed.push((if installer { format!("{step}, with an installer certificate,") } else { step }, names));
+    }
+    let taps = &config.taps;
+    for (step, used, names) in [
+        ("`tap aur`", !taps.aur.is_empty(), &AUR[..]),
+        ("`tap chocolatey`", !taps.chocolatey.is_empty(), &CHOCOLATEY),
+        ("`tap sdkman`", !taps.sdkman.is_empty(), &SDKMAN),
+        ("`tap snap`", !taps.snap.is_empty(), &SNAPCRAFT),
+    ] {
+        needed.push((step.to_owned(), if used { names.to_vec() } else { Vec::new() }));
     }
     let mut names = Vec::new();
     if config.sign.gpg.is_some() {
@@ -104,7 +124,7 @@ mod tests {
     #[test]
     fn a_missing_secret_is_named_with_the_step_that_needs_it() {
         let config: Config = toml::from_str(
-            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n",
+            "[build.demo.macos]\nsignature = 'developer-id'\nnotarise = true\nformats = ['pkg']\n[sign]\nattestations = true\n[sign.gpg]\n[sign.sigstore]\nkey = 'env://SENDFORTH_TEST_NO_SUCH_KEY'\n[images.demo]\nnames = ['example.com/demo']\n[taps.aur.demo-bin]\n[taps.sdkman.demo]\n",
         )
         .unwrap();
         let notes = absent(&config).join("\n");
@@ -113,6 +133,8 @@ mod tests {
             "APPLE_NOTARY_ISSUER_ID",
             "installer certificate",
             "GPG_PRIVATE_KEY",
+            "`tap aur` needs AUR_SSH_PRIVATE_KEY",
+            "SDKMAN_VENDOR_PASSWORD",
             "SENDFORTH_TEST_NO_SUCH_KEY",
             "id-token",
             "example.com/demo",

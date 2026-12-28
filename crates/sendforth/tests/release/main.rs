@@ -10,6 +10,7 @@
 
 mod building;
 mod channels;
+mod forks;
 mod galaxy;
 mod github;
 mod imaging;
@@ -19,6 +20,8 @@ mod plugins;
 mod publishing;
 mod registries;
 mod signing;
+mod stores;
+mod tapping;
 mod templates;
 mod updating;
 
@@ -162,6 +165,14 @@ impl Demo {
     fn plan(&self) -> Value {
         self.ok(&["plan", "--output", "plan.json"]);
         serde_json::from_str(&std::fs::read_to_string(self.path().join("plan.json")).unwrap()).unwrap()
+    }
+
+    /// Puts another text in the place of one in the plan file.
+    fn replace_in_plan(&self, old: &str, new: &str) {
+        let file = self.path().join("plan.json");
+        let plan = std::fs::read_to_string(&file).unwrap();
+        assert!(plan.contains(old));
+        std::fs::write(file, plan.replace(old, new)).unwrap();
     }
 
     /// A clean checkout of the remote's branch, as the next CI job has it. The plan stays.

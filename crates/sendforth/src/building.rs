@@ -2,6 +2,7 @@
 
 mod kinds;
 
+use crate::bundling;
 use crate::credentials;
 use crate::digest;
 use crate::git::Git;
@@ -137,6 +138,11 @@ fn make(session: &mut Session, input: &BuildInput) -> Result<()> {
             }
             if let Some(platform) = &platform {
                 made.extend(platform.package(&job, &root, &programs, &output)?);
+            }
+            for (bundle, name, file) in job.bundles() {
+                let path = output.join(file);
+                bundling::write(*bundle, name, &job, &plan, &root, &programs, &path)?;
+                made.push(path);
             }
             made.extend(self_extracting(&job, &root, &members, compiled.path(), &output)?);
             made
@@ -476,29 +482,29 @@ pub(crate) fn made_at(root: &Path) -> Result<u64> {
 }
 
 /// One thing in an archive.
-struct Member {
+pub(crate) struct Member {
     /// Its path in the archive's directory.
-    name: String,
-    content: Content,
+    pub name: String,
+    pub content: Content,
 }
 
-enum Content {
+pub(crate) enum Content {
     /// A file with these permissions.
     File(Vec<u8>, u32),
     /// A symbolic link to this path.
     Link(String),
 }
 
-fn name_of(path: &Path) -> Result<String> {
+pub(crate) fn name_of(path: &Path) -> Result<String> {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).context("a file has no name")
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()))
 }
 
 /// The files that the configuration adds to an archive.
-fn more_files(job: &Prepared<'_>, root: &Path) -> Result<Vec<Member>> {
+pub(crate) fn more_files(job: &Prepared<'_>, root: &Path) -> Result<Vec<Member>> {
     let member = |file: &String| Ok(Member { name: name_of(Path::new(file))?, content: Content::File(read(&root.join(file))?, 0o644) });
     job.build.archive.files.iter().map(member).collect()
 }
@@ -671,6 +677,24 @@ fn write_tar(file: File, members: &[Member], directory: &str, time: u64) -> Resu
     Ok(())
 }
 
+/// Writes a zip file.
+pub(crate) fn write_zip(file: File, members: &[Member], directory: &str) -> Result<()> {
+    let mut archive = zip::ZipWriter::new(file);
+    for Member { name, content } in members {
+        let options = zip::write::SimpleFileOptions::default().large_file(false);
+        let name = format!("{directory}{name}");
+        match content {
+            Content::File(content, mode) => {
+                archive.start_file(name, options.unix_permissions(*mode))?;
+                archive.write_all(content)?;
+            }
+            Content::Link(target) => archive.add_symlink(name, target, options)?,
+        }
+    }
+    archive.finish()?;
+    Ok(())
+}
+
 /// Packs the members, and returns what it wrote. Without an archive, the programs themselves are what is released.
 fn archive(job: &Prepared<'_>, root: &Path, members: &[Member], programs: &[PathBuf], output: &Path) -> Result<Vec<PathBuf>> {
     let directory = if job.build.archive.directory { format!("{}/", job.stem) } else { String::new() };
@@ -689,21 +713,7 @@ fn archive(job: &Prepared<'_>, root: &Path, members: &[Member], programs: &[Path
     let file = File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?;
     match job.format() {
         ArchiveFormat::TarGz => write_tar(file, members, &directory, made_at(root)?)?,
-        ArchiveFormat::Zip => {
-            let mut archive = zip::ZipWriter::new(file);
-            for Member { name, content } in members {
-                let options = zip::write::SimpleFileOptions::default().large_file(false);
-                let name = format!("{directory}{name}");
-                match content {
-                    Content::File(content, mode) => {
-                        archive.start_file(name, options.unix_permissions(*mode))?;
-                        archive.write_all(content)?;
-                    }
-                    Content::Link(target) => archive.add_symlink(name, target, options)?,
-                }
-            }
-            archive.finish()?;
-        }
+        ArchiveFormat::Zip => write_zip(file, members, &directory)?,
         ArchiveFormat::None => {}
     }
     Ok(vec![path])
