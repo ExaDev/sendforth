@@ -1,5 +1,7 @@
 #:schema https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json
 
+discover = true
+
 # The tag leads to a commit of its own, which holds the new versions, the action, the Go module and the Swift package. None of them is on `main`.
 [commit]
 mode = "detached"
@@ -10,7 +12,22 @@ files = ["action.yml", "go.mod", "go.sum", "*.go", "Package.swift", "Sources/**"
 before_commit = ["cargo run --quiet --package packaging -- tag"]
 before_public = ["cargo run --quiet --package packaging -- check"]
 
+# The crates and the Python package, which is made from one of them, are released together.
+[groups.sendforth]
+mode = "fixed"
+members = ["*"]
+tag = "v{version}"
+
+[packages."python:sendforth"]
+path = "crates/sendforth"
+wheels = "library"
+
+[publish.cargo]
+
+[publish.python]
+
 [build.sendforth]
+package = "cargo:sendforth"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -31,7 +48,7 @@ depends = ["git"]
 
 # The library for other languages, and the parts of their packages that only its platform can make.
 [build.library]
-package = "sendforth"
+package = "cargo:sendforth"
 kind = "command"
 directory = "."
 run = ["cargo run --quiet --package packaging -- library"]
