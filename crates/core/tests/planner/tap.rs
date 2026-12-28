@@ -108,6 +108,20 @@ end
 }
 
 #[test]
+fn a_program_of_one_system_is_installed_only_there() {
+    let config = r#"
+[build.demo]
+targets = ["aarch64-apple-darwin", {target = "x86_64-unknown-linux-gnu", binaries = ["demo", "demo-gui"]}]
+[taps.formula.demo]
+"#;
+    let manifest = "[package]\nname='demo'\nversion='1.0.0'\ndescription='Links machines.'\nlicense='MIT'";
+    let plan = Fixture::new(&[("Cargo.toml", manifest)]).tag(&["v1.0.0"]).touch("feat: x", "src/main.rs").plan(config);
+    let formula = &rendered(&plan)[0].text;
+    let install = "  def install\n    bin.install \"demo\"\n    bin.install \"demo-gui\" if OS.linux?\n  end\n";
+    assert!(formula.contains(install), "{formula}");
+}
+
+#[test]
 fn a_cask_and_a_scoop_manifest_install_theirs() {
     let files = rendered(&planned());
     let cask = &files[1];

@@ -158,7 +158,10 @@ impl<'a> Prepared<'a> {
     /// The programs it makes, without their extension.
     #[must_use]
     pub fn programs(&self) -> Vec<&str> {
-        if self.build.binaries.is_empty() { vec![self.name] } else { self.build.binaries.iter().map(String::as_str).collect() }
+        let target = self.build.targets.iter().find(|entry| entry.triple() == self.target.triple);
+        let own = target.map(crate::config::BuildTarget::binaries).filter(|binaries| !binaries.is_empty());
+        let names = own.unwrap_or(&self.build.binaries);
+        if names.is_empty() { vec![self.name] } else { names.iter().map(String::as_str).collect() }
     }
 
     /// The archive's format.

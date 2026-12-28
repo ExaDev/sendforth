@@ -188,6 +188,9 @@ pub struct DetailedTarget {
     /// The label of the CI runner that builds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
+    /// The binaries to make for it, when they are not those of the other targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<String>,
 }
 
 impl BuildTarget {
@@ -197,6 +200,15 @@ impl BuildTarget {
         match self {
             Self::Triple(triple) => triple,
             Self::Detailed(detailed) => &detailed.target,
+        }
+    }
+
+    /// The binaries it has instead of the build's.
+    #[must_use]
+    pub fn binaries(&self) -> &[String] {
+        match self {
+            Self::Triple(_) => &[],
+            Self::Detailed(detailed) => &detailed.binaries,
         }
     }
 }
@@ -288,7 +300,10 @@ pub struct LinuxPackages {
     /// Packages it needs, by format-independent name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
-    /// Files it installs besides the binaries, which go into `/usr/bin`.
+    /// The absolute paths of the binaries that do not go into `/usr/bin`, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub locations: BTreeMap<String, String>,
+    /// Files it installs besides the binaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<InstalledFile>,
     /// A shell script to run after installation, from the repository's root.

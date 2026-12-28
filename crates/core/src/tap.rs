@@ -175,12 +175,12 @@ impl<'a> Context<'a> {
             Statement::Call("version", vec![text(self.release.version.to_string())]),
         ];
         body.extend(self.license().map(|license| Statement::Call("license", vec![self::license(license)])));
-        let mut programs = Vec::new();
-        for (os, block) in [(Os::Macos, "on_macos"), (Os::Linux, "on_linux")] {
+        let mut systems: Vec<(&'static str, Vec<&str>)> = Vec::new();
+        for (os, block, condition) in [(Os::Macos, "on_macos", "OS.mac?"), (Os::Linux, "on_linux", "OS.linux?")] {
             let archives = self.archives(os)?;
             let mut inside = Vec::new();
+            systems.extend(archives.first().map(|(job, _)| (condition, job.programs())));
             for (job, asset) in &archives {
-                programs = job.programs().into_iter().map(text).collect();
                 let download = download(asset);
                 match job.target.arch {
                     Arch::Universal => inside.extend(download),
@@ -192,15 +192,27 @@ impl<'a> Context<'a> {
                 body.extend([Statement::Gap, Statement::Block(block, Vec::new(), inside)]);
             }
         }
-        if programs.is_empty() {
+        let Some((_, any)) = systems.first() else {
             return Err(self.missing(format!("build.{} has no macOS or Linux target", self.build)));
-        }
+        };
+        let (shared, others): (Vec<&str>, Vec<&str>) =
+            any.iter().copied().partition(|program| systems.iter().all(|(_, programs)| programs.contains(program)));
+        let first = shared.first().or(others.first()).copied();
         if !settings.depends_on.is_empty() {
             body.push(Statement::Gap);
             body.extend(settings.depends_on.iter().map(|name| Statement::Call("depends_on", vec![text(name)])));
         }
-        let first = programs.first().cloned();
-        body.extend([Statement::Gap, Statement::Method("install", vec![Statement::Call("bin.install", programs)])]);
+        let mut install = Vec::new();
+        if !shared.is_empty() {
+            install.push(Statement::Call("bin.install", shared.iter().copied().map(text).collect()));
+        }
+        for (condition, programs) in &systems {
+            let own: Vec<Expression> = programs.iter().filter(|program| !shared.contains(program)).copied().map(text).collect();
+            if !own.is_empty() {
+                install.push(Statement::CallIf("bin.install", own, condition));
+            }
+        }
+        body.extend([Statement::Gap, Statement::Method("install", install)]);
         if let Some(caveats) = &settings.caveats {
             body.extend([Statement::Gap, Statement::Method("caveats", vec![Statement::Call("return", vec![text(caveats)])])]);
         }
@@ -217,10 +229,11 @@ impl<'a> Context<'a> {
                 Statement::Call("assert_match", vec![text(&test.output), Expression::Call("shell_output", arguments)])
             }
             None => match first {
-                Some(Expression::Text(program)) => {
-                    Statement::Call("assert_predicate", vec![Expression::Path("bin", program), Expression::Symbol("exist?".to_owned())])
-                }
-                _ => Statement::Gap,
+                Some(program) => Statement::Call(
+                    "assert_predicate",
+                    vec![Expression::Path("bin", program.to_owned()), Expression::Symbol("exist?".to_owned())],
+                ),
+                None => Statement::Gap,
             },
         };
         body.extend([Statement::Gap, Statement::Block("test", Vec::new(), vec![test])]);
