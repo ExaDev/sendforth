@@ -1,0 +1,27 @@
+name: Set up sendforth
+description: Puts sendforth on the path, at the version of this action
+author: ExaDev
+branding:
+  icon: send
+  color: blue
+runs:
+  using: composite
+  steps:
+  - shell: bash
+    run: |
+      set -euo pipefail
+      case "$RUNNER_OS-$RUNNER_ARCH" in
+        macOS-ARM64) archive=sendforth-v0.1.0-aarch64-apple-darwin.tar.gz directory=sendforth-v0.1.0-aarch64-apple-darwin digest=0a008ab1207d5c78261264cbb0c4637bf08e8dfd2bd84c2c43ce7f82e2043ea1 ;;
+        macOS-X64) archive=sendforth-v0.1.0-x86_64-apple-darwin.tar.gz directory=sendforth-v0.1.0-x86_64-apple-darwin digest=ceae42e566a4f970df2d383786831c7ce58fc6b5aa616b88414f351d7e35690f ;;
+        Linux-ARM64) archive=sendforth-v0.1.0-aarch64-unknown-linux-musl.tar.gz directory=sendforth-v0.1.0-aarch64-unknown-linux-musl digest=215bd61c8b9e50edf5eff0fa54a4fb4dbe5945564cf35c6ec9a827c9b8dcb4bc ;;
+        Linux-X64) archive=sendforth-v0.1.0-x86_64-unknown-linux-musl.tar.gz directory=sendforth-v0.1.0-x86_64-unknown-linux-musl digest=4a95ad37dfa69cc6b7351bbe8960c843e15d35b9255dc65a0c77982de32f5a87 ;;
+        Windows-ARM64) archive=sendforth-v0.1.0-aarch64-pc-windows-msvc.zip directory=sendforth-v0.1.0-aarch64-pc-windows-msvc digest=dcb925595d50bbb08530f48b233047a2bfe68220009f8bf0ba005e5e89b37ec5 ;;
+        Windows-X64) archive=sendforth-v0.1.0-x86_64-pc-windows-msvc.zip directory=sendforth-v0.1.0-x86_64-pc-windows-msvc digest=9492cd2ff1479fa9e3d3a51e1ac918bf5433cafbf7787950406ca7c074da34ad ;;
+        *) echo "::error::sendforth has no program for $RUNNER_OS on $RUNNER_ARCH"; exit 1 ;;
+      esac
+      cd "$RUNNER_TEMP"
+      curl --fail --silent --show-error --location --retry 5 --output "$archive" "https://github.com/ExaDev/sendforth/releases/download/v0.1.0/$archive"
+      if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+      echo "$digest  $archive" | $sum --check -
+      case "$archive" in *.zip) unzip -q -o "$archive" ;; *) tar -xf "$archive" ;; esac
+      echo "$RUNNER_TEMP/$directory" >> "$GITHUB_PATH"
