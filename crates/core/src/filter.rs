@@ -2,7 +2,7 @@
 
 use crate::commit::Change;
 use crate::config::{self, Ecosystem, UserFacing};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
 /// Paths that reach no consumer in any ecosystem: tests, repository and editor metadata, lockfiles that a package manager does not ship, and the configuration of lint, format, commit, test and release tools. A path missing here counts as user-facing, because a missed release costs more than an extra patch, so build configuration is left out on purpose.
@@ -72,6 +72,19 @@ pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet,
         set.add(GlobBuilder::new(pattern).literal_separator(true).build().map_err(failed(pattern))?);
     }
     set.build().map_err(failed("the whole list"))
+}
+
+/// Compiles globs of names, in which `*` stands for any text, slashes included.
+///
+/// # Errors
+///
+/// Fails on the first pattern that is not a valid glob.
+pub(crate) fn names<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet, GlobError> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(Glob::new(pattern).map_err(|source| GlobError { pattern: pattern.to_owned(), source })?);
+    }
+    set.build().map_err(|source| GlobError { pattern: "the whole list".to_owned(), source })
 }
 
 /// Decides whether a change reaches a consumer of one ecosystem's package.

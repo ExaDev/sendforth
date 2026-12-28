@@ -1,6 +1,6 @@
 //! GitHub, and GitHub Enterprise.
 
-use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Published};
+use super::{Attached, CiJob, CiState, Content, Forge, Proposal, Proposed, Published};
 use crate::digest;
 use crate::http::{self, Http, check_private, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -74,13 +74,40 @@ struct RunJob {
     html_url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Pull {
+    number: u64,
+    html_url: String,
+    body: Option<String>,
+    merged_at: Option<String>,
+    head: PullHead,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullHead {
+    #[serde(rename = "ref")]
+    branch: String,
+    /// The repository of the branch, which is gone when its fork was deleted.
+    repo: Option<PullRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRepository {
+    url: String,
+}
+
+/// The credential in `GITHUB_TOKEN` or `GH_TOKEN`.
+pub(crate) fn token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()))
+}
+
 impl GitHub {
-    /// The repository at `url`, with the credential in `GITHUB_TOKEN` or `GH_TOKEN`.
+    /// The repository at `url`, with this credential, or the one in `GITHUB_TOKEN` or `GH_TOKEN`.
     ///
     /// # Errors
     ///
     /// Fails when the address is not one of a repository.
-    pub fn open(url: &str) -> Result<Self> {
+    pub fn open(url: &str, credential: Option<String>) -> Result<Self> {
         let address = url.strip_prefix("https://").context("a GitHub address starts with https://")?;
         let (host, repository) = address.split_once('/').with_context(|| format!("`{url}` names no repository"))?;
         // The token goes only to a host that the environment vouches for. The remote's address is not enough: anyone can write one.
@@ -93,7 +120,7 @@ impl GitHub {
             host => format!("https://{host}/api/v3"),
         });
         check_private(&base)?;
-        let token = ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()));
+        let token = credential.or_else(token);
         Ok(Self { http: Http::new(token.map(|token| format!("Bearer {token}")))?, api: format!("{base}/repos/{repository}") })
     }
 
@@ -263,6 +290,27 @@ impl Forge for GitHub {
         };
         self.label(pull.number, &proposal.labels)?;
         Ok(pull.html_url)
+    }
+
+    fn proposals(&self, prefix: &str) -> Result<Vec<Proposed>> {
+        let pulls: Vec<Pull> = self.list("pulls?state=open")?;
+        // Anyone can open one from a fork with a branch of any name.
+        let is_own = |pull: &Pull| pull.head.repo.as_ref().is_some_and(|repository| repository.url.eq_ignore_ascii_case(&self.api));
+        let own = pulls.into_iter().filter(|pull| pull.head.branch.starts_with(prefix) && is_own(pull));
+        Ok(own
+            .map(|pull| Proposed { number: pull.number, branch: pull.head.branch, url: pull.html_url, body: pull.body.unwrap_or_default() })
+            .collect())
+    }
+
+    fn declined(&self, branch: &str) -> Result<Vec<String>> {
+        let owner = self.api.rsplit('/').nth(1).unwrap_or_default();
+        let pulls: Vec<Pull> = self.list(&format!("pulls?state=closed&head={owner}:{branch}"))?;
+        Ok(pulls.into_iter().filter(|pull| pull.merged_at.is_none()).filter_map(|pull| pull.body).collect())
+    }
+
+    fn withdraw(&self, pull: u64, text: &str) -> Result<()> {
+        self.comment(pull, text)?;
+        self.http.tell(&Method::PATCH, &format!("{}/pulls/{pull}", self.api), Some(&json!({ "state": "closed" })))
     }
 
     fn comment(&self, issue: u64, text: &str) -> Result<()> {

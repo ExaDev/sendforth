@@ -76,7 +76,7 @@ impl Crates {
 }
 
 /// Where an index keeps the versions of a crate.
-fn index_path(name: &str) -> String {
+pub(crate) fn index_path(name: &str) -> String {
     let name = name.to_ascii_lowercase();
     match (name.len(), name.get(..2), name.get(2..4), name.get(..1)) {
         (1, ..) => format!("1/{name}"),

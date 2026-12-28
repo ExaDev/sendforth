@@ -95,7 +95,7 @@ impl Manifest {
 }
 
 /// The directories that hold code nobody installs, in which a manifest is not a package.
-pub(crate) const NOT_PACKAGES: &[&str] = &[
+pub const NOT_PACKAGES: &[&str] = &[
     "**/{test,tests,__tests__,testdata,test-data,fixtures,__fixtures__,example,examples,benches,benchmarks,node_modules,vendor,third_party,target,dist}/**",
     ".github/actions/**",
 ];

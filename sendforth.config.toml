@@ -32,6 +32,86 @@ moving_tags = ["major"]
 comment = true
 failure_issue = true
 
+[update.action]
+
+[update.cargo]
+refresh_lockfile = true
+
+[update.npm]
+
+[update.python]
+
+[update.groups.actions]
+ecosystems = ["action"]
+except = ["rust-lang/rust"]
+
+# The library and the program that generates its bindings have to have one version.
+[update.groups.boltffi]
+names = ["boltffi*"]
+
+# A new major version arrives alone, because one that needs changes here would hold up the others.
+[update.groups.crates]
+ecosystems = ["cargo"]
+bumps = ["patch", "minor"]
+
+[update.groups.tools]
+ecosystems = ["npm", "python"]
+
+# Tools that CI installs by their version alone. One whose download is compared with a digest is updated by hand.
+[[update.pins]]
+file = "rust-toolchain.toml"
+pattern = 'channel = "(?<version>[^"]+)"'
+ecosystem = "action"
+name = "rust-lang/rust"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = 'boltffi_cli --version =(?<version>\S+)'
+ecosystem = "cargo"
+name = "boltffi_cli"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' bun@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "bun"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' deno@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "deno"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' pnpm@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "pnpm"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' @yarnpkg/cli-dist@(?<version>[\d.]+)'
+ecosystem = "npm"
+name = "@yarnpkg/cli-dist"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' maturin==(?<version>[\d.]+)'
+ecosystem = "python"
+name = "maturin"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' poetry==(?<version>[\d.]+)'
+ecosystem = "python"
+name = "poetry"
+
+[[update.pins]]
+file = ".github/workflows/ci.yml"
+pattern = ' uv==(?<version>[\d.]+)'
+ecosystem = "python"
+name = "uv"
+
 [taps.formula.sendforth]
 depends_on = ["git"]
 

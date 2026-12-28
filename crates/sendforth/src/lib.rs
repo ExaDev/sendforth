@@ -31,3 +31,4 @@ pub mod skill;
 pub mod steps;
 pub mod tapping;
 pub mod tui;
+pub mod updating;

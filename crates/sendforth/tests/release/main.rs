@@ -12,6 +12,7 @@ mod building;
 mod github;
 mod publishing;
 mod registries;
+mod updating;
 
 use github::GitHub;
 use serde_json::{Value, json};

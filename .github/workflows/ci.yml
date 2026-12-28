@@ -68,7 +68,7 @@ jobs:
         env:
           RUSTDOCFLAGS: --deny warnings
 
-  # Builds, with the real tools that they run.
+  # Builds and updates, with the real tools that they run.
   tools:
     runs-on: ubuntu-24.04
     steps:
@@ -93,10 +93,10 @@ jobs:
           ln -s ~/tools/zig/zig bin/zig
           echo ~/tools/bin >> "$GITHUB_PATH"
           echo "GRAALVM_HOME=$HOME/tools/graalvm" >> "$GITHUB_ENV"
-          npm install --global --force --silent bun@1.5.0 deno@2.9.9
-          pipx install poetry==2.5.2
+          npm install --global --force --silent bun@1.5.0 deno@2.9.9 pnpm@12.30.1 @yarnpkg/cli-dist@4.19.0
+          pipx install poetry==2.5.2 && pipx install uv==0.13.15
           sudo apt-get update --quiet && sudo apt-get install --yes --quiet fakeroot makeself rpm upx-ucl zlib1g-dev
-      - run: cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored building
+      - run: cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored building updating
 
   # The packages for other languages, called from each of them.
   libraries:

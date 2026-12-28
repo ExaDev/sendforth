@@ -79,6 +79,25 @@ sendforth finds the packages of a repository from their manifests: Cargo, npm, P
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
+### Updates
+
+`sendforth update` takes new versions of the actions, crates, npm packages, Python distributions, Go modules and Claude Code plugins that a repository depends on, and opens a pull request for each update or group of them. It does nothing until the configuration names a kind:
+
+```toml
+[update.action]           # pins each action to a commit, with the version in a comment
+
+[update.cargo]
+ignore = [{ name = "serde*", bumps = ["major"] }]
+
+[update.groups.crates]
+ecosystems = ["cargo"]
+bumps = ["patch", "minor"]
+```
+
+A version must be seven days old, and so must everything new that it brings into a lockfile. The package manager of each lockfile updates it, gets no credential, and runs no script of a package. Poetry is the exception to the last: to read what a package without a wheel needs, it can have to build it.
+
+Run it from a scheduled workflow, as [this repository does](.github/workflows/update.yml). `SENDFORTH_UPDATE_TOKEN` holds a token that may write contents, pull requests and workflows. A workflow's own token may not change a workflow file, and the checks of a pull request that it opens wait for a person's approval.
+
 ### Configuration
 
 No file is needed. sendforth reads the first of these that it finds:

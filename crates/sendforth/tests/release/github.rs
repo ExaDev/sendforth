@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tiny_http::{Method, Response, Server};
 
@@ -10,6 +11,8 @@ pub struct State {
     pub releases: Vec<Value>,
     pub issues: Vec<Value>,
     pub pulls: Vec<Value>,
+    /// The releases of other repositories, by repository and tag.
+    pub published: BTreeMap<String, Value>,
     /// The content of each asset, by id.
     files: Vec<(u64, Vec<u8>)>,
     /// Every request that changes something.
@@ -91,10 +94,13 @@ impl State {
         if let Some(id) = path.strip_prefix("/uploads/") {
             return self.upload(id.parse().unwrap(), query.strip_prefix("name=").unwrap(), body);
         }
-        let path = path.strip_prefix("/repos/o/demo").unwrap();
-        let parts: Vec<&str> = path.split('/').skip(1).collect();
         let ok = |value: Value| (200, value.to_string().into_bytes());
         let missing = (404, json!({"message": "Not Found"}).to_string().into_bytes());
+        let Some(path) = path.strip_prefix("/repos/o/demo") else {
+            let release = path.strip_prefix("/repos/").unwrap().replace("/releases/tags/", " ");
+            return self.published.get(&release).map_or(missing, |release| ok(release.clone()));
+        };
+        let parts: Vec<&str> = path.split('/').skip(1).collect();
         match (method, parts.as_slice()) {
             (Method::Get, []) => ok(json!({"permissions": {"push": true}})),
             // A list is behind what each release says by itself.
@@ -170,10 +176,20 @@ impl State {
                     _ => panic!("{method} {url}"),
                 }
             }
-            (Method::Get, ["pulls"]) => ok(json!(self.pulls)),
+            (Method::Get, ["pulls"]) => {
+                let wanted = |name: &str| query.split('&').find_map(|field| field.strip_prefix(name)?.strip_prefix('='));
+                let head = wanted("head").map(|head| head.strip_prefix("o:").unwrap().to_owned());
+                let found = self.pulls.iter().filter(|pull| Some(pull["state"].as_str().unwrap()) == wanted("state"));
+                let found = found.filter(|pull| head.as_ref().is_none_or(|head| pull["head"] == head.as_str())).map(|pull| {
+                    let mut pull = pull.clone();
+                    pull["head"] = json!({"ref": pull["head"], "repo": {"url": format!("{base}/repos/o/demo")}});
+                    pull
+                });
+                ok(found.collect())
+            }
             (Method::Post, ["pulls"]) => {
                 let number = 200 + self.id();
-                let mut pull = json!({"number": number, "html_url": format!("https://github.com/o/demo/pull/{number}")});
+                let mut pull = json!({"number": number, "html_url": format!("https://github.com/o/demo/pull/{number}"), "state": "open", "merged_at": null});
                 merge(&mut pull, &sent);
                 self.pulls.push(pull.clone());
                 ok(pull)

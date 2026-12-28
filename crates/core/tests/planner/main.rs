@@ -9,4 +9,5 @@ mod publishable;
 mod rewrite;
 mod support;
 mod tap;
+mod update;
 mod versions;
