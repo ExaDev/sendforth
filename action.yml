@@ -1,0 +1,27 @@
+name: Set up sendforth
+description: Puts sendforth on the path, at the version of this action
+author: ExaDev
+branding:
+  icon: send
+  color: blue
+runs:
+  using: composite
+  steps:
+  - shell: bash
+    run: |
+      set -euo pipefail
+      case "$RUNNER_OS-$RUNNER_ARCH" in
+        macOS-ARM64) archive=sendforth-v0.2.0-aarch64-apple-darwin.tar.gz directory=sendforth-v0.2.0-aarch64-apple-darwin digest=f3aa884de43d6b2d52011904a196cc1e1b6a7fd5200c10138f6c9722c25fdb09 ;;
+        macOS-X64) archive=sendforth-v0.2.0-x86_64-apple-darwin.tar.gz directory=sendforth-v0.2.0-x86_64-apple-darwin digest=fa0b4e24fd4fa88c5e25d7819e994626904e5ecc0e49f94229ca193f113caebc ;;
+        Linux-ARM64) archive=sendforth-v0.2.0-aarch64-unknown-linux-musl.tar.gz directory=sendforth-v0.2.0-aarch64-unknown-linux-musl digest=c926fbc38359a1a70f200c2421e82ce877eeba32e71059e7cdd6192b8ddd87c2 ;;
+        Linux-X64) archive=sendforth-v0.2.0-x86_64-unknown-linux-musl.tar.gz directory=sendforth-v0.2.0-x86_64-unknown-linux-musl digest=1ce7718460076545d8f182c0b643f777286e96dcec0192dc4ef79940d09eeb88 ;;
+        Windows-ARM64) archive=sendforth-v0.2.0-aarch64-pc-windows-msvc.zip directory=sendforth-v0.2.0-aarch64-pc-windows-msvc digest=941090eb0895486427062fdba24420a206f23daa97873bd5e24350d306e4c1ce ;;
+        Windows-X64) archive=sendforth-v0.2.0-x86_64-pc-windows-msvc.zip directory=sendforth-v0.2.0-x86_64-pc-windows-msvc digest=f4f71336375fc715dddd7e17e03a8aecd93b0a4c4cbdc71df911a2ef8ed956d4 ;;
+        *) echo "::error::sendforth has no program for $RUNNER_OS on $RUNNER_ARCH"; exit 1 ;;
+      esac
+      cd "$RUNNER_TEMP"
+      curl --fail --silent --show-error --location --retry 5 --output "$archive" "https://github.com/ExaDev/sendforth/releases/download/v0.2.0/$archive"
+      if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+      echo "$digest  $archive" | $sum --check -
+      case "$archive" in *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$archive" ;; *) tar -xf "$archive" ;; esac
+      echo "$RUNNER_TEMP/$directory" >> "$GITHUB_PATH"
