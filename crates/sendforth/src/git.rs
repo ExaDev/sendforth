@@ -154,10 +154,7 @@ impl Git {
         );
         let head = self.text(["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")])?;
         let url = self.address();
-        let name = url.as_deref().and_then(|url| url.rsplit('/').next()).map(str::to_owned);
-        let name = name
-            .or_else(|| self.directory.file_stem().map(|name| name.to_string_lossy().into_owned()))
-            .context("the repository has no name")?;
+        let name = self.name(url.as_deref())?;
         let graph = self.graph(&head)?;
         let mut tags = self.tags()?;
         self.attach(&mut tags, &graph, config.commit.mode);
@@ -168,6 +165,26 @@ impl Git {
         let commits = self.commits(&needed)?;
         let branch = self.text(["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().or_else(|| surroundings.branch.clone());
         Ok(Repository { name, url, branch, head, time: surroundings.time, graph, tags, commits, files, absent: Vec::new() })
+    }
+
+    /// The repository's name: the last part of its web address `url`, or else its directory's.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it has neither.
+    pub fn name(&self, url: Option<&str>) -> Result<String> {
+        let name = url.and_then(|url| url.rsplit('/').next()).map(str::to_owned);
+        name.or_else(|| self.directory.file_stem().map(|name| name.to_string_lossy().into_owned())).context("the repository has no name")
+    }
+
+    /// The names of the tags, the one made last first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when git fails.
+    pub fn tag_names(&self) -> Result<Vec<String>> {
+        let listing = self.text(["for-each-ref", "refs/tags", "--sort=-creatordate", "--format=%(refname:strip=2)"])?;
+        Ok(listing.lines().map(str::to_owned).collect())
     }
 
     /// The web address of the remote `origin`, or `None` when it has none.

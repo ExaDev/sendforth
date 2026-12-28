@@ -174,6 +174,42 @@ fn init_writes_a_configuration_that_loads_and_converts_semantic_releases() {
     assert!(String::from_utf8_lossy(&run(&["init"]).stderr).contains("has a configuration already"));
 }
 
+#[test]
+fn init_keeps_the_one_version_that_semantic_release_gives_to_several_packages() {
+    let planned = |tag: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        git(directory.path(), &["init", "--quiet", "--initial-branch=main"]);
+        let write = |name: &str, text: &str| {
+            std::fs::create_dir_all(directory.path().join(name).parent().unwrap()).unwrap();
+            std::fs::write(directory.path().join(name), text).unwrap();
+        };
+        let commit = |message: &str| {
+            git(directory.path(), &["add", "package.json", "packages"]);
+            git(directory.path(), &["commit", "--quiet", "--message", message]);
+        };
+        write("package.json", r#"{ "name": "root", "private": true, "workspaces": ["packages/*"], "release": { "plugins": [] } }"#);
+        write("packages/hidden/package.json", r#"{ "name": "hidden", "version": "1.0.0", "private": true }"#);
+        write("packages/open/package.json", r#"{ "name": "open", "version": "1.0.0" }"#);
+        write("packages/other/package.json", r#"{ "name": "other", "version": "1.0.0" }"#);
+        commit("feat: start");
+        git(directory.path(), &["tag", tag]);
+        write("packages/hidden/index.js", "");
+        write("packages/open/index.js", "");
+        commit("fix: a thing");
+        let run = |arguments: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_sendforth")).current_dir(directory.path()).args(arguments).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        run(&["init"]);
+        let plan: Value = serde_json::from_slice(&run(&["plan", "--json"])).unwrap();
+        plan["releases"].as_array().unwrap().iter().map(|release| release["tag"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(planned("v1.0.0"), ["v1.0.1"]);
+    // The last tag is of one package, so a tool ran semantic-release for each.
+    assert_eq!(planned("open-v1.0.0"), ["open-v1.0.1", "other-v1.0.0"]);
+}
+
 /// Calls the C function as another language does.
 fn call(operation: &std::ffi::CStr, input: &std::ffi::CStr) -> Value {
     // SAFETY: both are texts that end in a zero byte, and the result is freed once, after it was copied.

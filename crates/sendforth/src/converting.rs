@@ -6,7 +6,10 @@ use crate::steps::Report;
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use schemars::JsonSchema;
-use sendforth_core::config::{Config, SCRIPT_EXTENSIONS, file_names};
+use semver::Version;
+use sendforth_core::config::{Config, Ecosystem, SCRIPT_EXTENSIONS, file_names};
+use sendforth_core::manifest::{self, Files};
+use sendforth_core::tag::TagFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -48,7 +51,10 @@ impl Operation for Init {
                 report
                     .notes
                     .push(format!("{name} is no longer used; remove it, and semantic-release and its plugins, once a release has worked"));
-                let converted = convert(&source, &mut report.notes);
+                let mut converted = convert(&source, &mut report.notes);
+                if git.commit_of("HEAD").is_some() {
+                    one_version(&mut converted, &git.name(git.address().as_deref())?, &git.files("HEAD")?, &git.tag_names()?)?;
+                }
                 // What the loader would refuse must not be written.
                 serde_path_to_error::deserialize::<_, Config>(&converted).with_context(|| format!("{name} cannot be converted"))?;
                 converted
@@ -179,6 +185,28 @@ pub fn convert(source: &Value, notes: &mut Vec<String>) -> Value {
         }
     }
     settings
+}
+
+/// Makes a repository of several packages release as one, as semantic-release does without a tool that runs it for each package. Such a tool is recognised by the last of `tags`, which come newest first: it is a version, but not in the format of the configuration.
+///
+/// # Errors
+///
+/// Fails when a manifest among `files` does not parse, or the configured tag format is not valid.
+pub fn one_version(settings: &mut Value, repository: &str, files: &Files, tags: &[String]) -> Result<()> {
+    let manifests = manifest::read(files, repository, &[])?;
+    let format = TagFormat::try_from(settings["tag"].as_str().unwrap_or("v{version}").to_owned())?;
+    let is_version = |tag: &str| {
+        tag.match_indices(['v', '@', '-', '/']).any(|(at, _)| tag.get(at + 1..).is_some_and(|rest| Version::parse(rest).is_ok()))
+    };
+    let whole =
+        tags.iter().find_map(|tag| if format.parse(repository, tag).is_some() { Some(true) } else { is_version(tag).then_some(false) });
+    if manifests.len() < 2 || whole == Some(false) || format.as_str().contains("{name}") {
+        return Ok(());
+    }
+    let npm = manifests.iter().find(|manifest| manifest.ecosystem == Ecosystem::Npm && manifest.directory.is_empty());
+    let (name, ecosystem) = npm.map_or((repository, Ecosystem::Generic), |manifest| (manifest.name.as_str(), Ecosystem::Npm));
+    set(settings, &["packages", name], json!({ "path": ".", "ecosystem": ecosystem, "sources": ["**"] }));
+    Ok(())
 }
 
 fn analyzer(settings: &mut Value, options: &Value, notes: &mut Vec<String>) {
