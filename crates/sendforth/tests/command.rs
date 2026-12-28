@@ -230,6 +230,16 @@ fn a_configuration_can_come_from_a_file_or_standard_input() {
         .unwrap();
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), br#"{"versioning": {"types": {"feat": "patch"}}}"#).unwrap();
     assert_eq!(child.wait_with_output().unwrap().stdout, b"1.2.1\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sendforth"))
+        .args(["config", "--config", "-"])
+        .current_dir(repository.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"{}").unwrap();
+    let shown = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(shown.contains("standard input") && !shown.contains("no configuration found"), "{shown}");
     assert!(repository.error(&["next", "--config", "absent.toml"]).contains("absent.toml cannot be read"));
 }
 

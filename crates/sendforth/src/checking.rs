@@ -212,7 +212,7 @@ pub struct Resolve;
 /// The configuration in force.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Resolved {
-    /// The file it was found in. Absent when there is none.
+    /// The file it was found in, or `standard input`. Absent when there is none.
     file: Option<String>,
     /// The files that also hold a configuration and were ignored.
     ignored: Vec<String>,
