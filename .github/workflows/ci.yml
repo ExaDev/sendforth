@@ -184,10 +184,17 @@ jobs:
           key: check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: check-
       - run: cargo build --locked --package sendforth --bin sendforth && mv target/debug/sendforth sendforth
-      # Every commit counts here, so that there is always something to release.
+      # Every commit counts here, so that there is always something to release. One target of each system stands for the others, because macOS runners are few; a release builds and calls all of them. The program itself needs no macOS runner here.
       - id: plan
         run: |
-          ./sendforth config --json | jq '.config | .versioning.types["*"] = "patch" | .user_facing.enabled = false' > every.json
+          ./sendforth config --json | jq '
+            def keep($names): map(select((.target? // .) as $target | any($names[]; . == $target)));
+            .config
+            | .versioning.types["*"] = "patch"
+            | .user_facing.enabled = false
+            | .build.sendforth.targets |= keep(["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            | .build.library.targets |= keep(["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+          ' > every.json
           ./sendforth --config - plan --output plan.json --github-output < every.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -205,6 +212,8 @@ jobs:
   languages:
     needs: packages
     uses: ./.github/workflows/languages.yml
+    with:
+      runners: '["ubuntu-24.04", "macos-15", "windows-2025"]'
 
   # The repository against its own rules.
   check:

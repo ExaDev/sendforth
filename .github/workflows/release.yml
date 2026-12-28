@@ -163,3 +163,4 @@ jobs:
     uses: ./.github/workflows/languages.yml
     with:
       tag: ${{ needs.plan.outputs.tag }}
+      runners: '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel", "windows-2025", "windows-11-arm"]'

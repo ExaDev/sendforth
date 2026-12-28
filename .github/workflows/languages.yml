@@ -4,6 +4,10 @@ name: Languages
 on:
   workflow_call:
     inputs:
+      runners:
+        description: The runners to call the packages on, as a JSON list. Each needs a library for its platform.
+        type: string
+        required: true
       tag:
         description: The release to fetch the packages from. The run's own artifacts when left out.
         type: string
@@ -17,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+        runner: ${{ fromJSON(inputs.runners) }}
     runs-on: ${{ matrix.runner }}
     env:
       TAG: ${{ inputs.tag }}
