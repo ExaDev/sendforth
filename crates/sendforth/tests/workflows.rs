@@ -139,6 +139,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("prepare", "is the first part of `build` and `release`, for a workflow that commits by itself"),
     ("status", "follows a workflow from outside it"),
     ("init", "ran once, before there was a configuration"),
+    ("skill", "writes files for the agent of whoever runs it"),
     ("pack", "makes packages for a registry, and no package of this repository is on one yet"),
     ("publish", "uploads to a registry, and no package of this repository is on one yet"),
     ("config", "shows a person the configuration that `check` reads"),
