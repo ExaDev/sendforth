@@ -7,6 +7,10 @@ use schemars::JsonSchema;
 use sendforth_core::tap::Asset;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
+
+/// The seconds between one look for a release that must be there and the next.
+const LISTED_AFTER: [u64; 5] = [1, 2, 4, 8, 16];
 
 /// A release on a forge.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +123,21 @@ pub trait Forge {
     ///
     /// Fails when the forge cannot be asked.
     fn find(&self, tag: &str) -> Result<Option<Published>>;
+
+    /// The release with this tag, which an earlier step made. A forge can take some seconds to list a new release, so this looks again for a while before it says that there is none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn expect(&self, tag: &str) -> Result<Option<Published>> {
+        for wait in LISTED_AFTER {
+            if let Some(found) = self.find(tag)? {
+                return Ok(Some(found));
+            }
+            std::thread::sleep(Duration::from_secs(wait));
+        }
+        self.find(tag)
+    }
 
     /// Makes a release for a tag that exists. A draft is not public.
     ///
