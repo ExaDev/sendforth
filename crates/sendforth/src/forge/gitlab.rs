@@ -492,7 +492,12 @@ impl Forge for GitLab {
         self.check_person("open merge requests")?;
         let (source, target) = (encoded(&proposal.head), encoded(&proposal.base));
         let open: Vec<MergeRequest> = self.list(&format!("merge_requests?state=opened&source_branch={source}&target_branch={target}"))?;
-        let mut text = json!({ "title": proposal.title, "description": proposal.body, "add_labels": proposal.labels.join(",") });
+        let title = if proposal.draft && !proposal.title.starts_with("Draft: ") && !proposal.title.starts_with("WIP: ") {
+            format!("Draft: {}", proposal.title)
+        } else {
+            proposal.title.clone()
+        };
+        let mut text = json!({ "title": title, "description": proposal.body, "add_labels": proposal.labels.join(",") });
         let request: MergeRequest = match open.iter().find(|request| request.is_own()) {
             Some(request) => self.http.json(&Method::PUT, &format!("{}/merge_requests/{}", self.api, request.iid), &text)?,
             None => {

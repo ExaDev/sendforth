@@ -22,13 +22,16 @@ pub struct Templates {
     /// The template of a section of the changelog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changelog: Option<Template>,
+    /// The template of the release pull request body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<Template>,
 }
 
 impl Templates {
     /// Whether there is none.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.notes.is_none() && self.changelog.is_none()
+        self.notes.is_none() && self.changelog.is_none() && self.pull_request.is_none()
     }
 
     /// Fails unless each template can be used for every release of `plan`, or at least parses when there is none.
@@ -37,14 +40,18 @@ impl Templates {
     ///
     /// Fails with what is wrong, and where.
     pub fn check(&self, plan: &Plan) -> Result<(), TemplateError> {
-        for template in self.notes.iter().chain(&self.changelog) {
+        for template in self.notes.iter().chain(&self.changelog).chain(&self.pull_request) {
             Template::environment()?.template_from_named_str(&template.file, &template.text)?;
         }
-        for unit in plan.units() {
-            notes(plan, &unit)?;
+        let units = plan.units();
+        for unit in &units {
+            notes(plan, unit)?;
             if let Some(settings) = &plan.config.changelog {
-                section(settings, plan, &unit)?;
+                section(settings, plan, unit)?;
             }
+        }
+        if !units.is_empty() {
+            pull_request(plan, &units, String::new())?;
         }
         Ok(())
     }
@@ -104,6 +111,46 @@ pub struct TemplatePackage {
     pub description: Option<String>,
 }
 
+/// What a pull request body template can use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestTemplateData {
+    /// The repository's name, without its owner.
+    pub repository: String,
+    /// The web address of the repository on its forge.
+    pub url: Option<String>,
+    /// The branch the pull request merges into.
+    pub base: String,
+    /// The title of the pull request.
+    pub title: String,
+    /// The releases proposed in this pull request.
+    pub releases: Vec<PullRequestRelease>,
+    /// Every package released in this pull request.
+    pub packages: Vec<TemplatePackage>,
+    /// The default pull request body, to put something around.
+    pub default: String,
+}
+
+/// One release in a pull request body template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestRelease {
+    /// The name of the package, or of the group that shares the tag.
+    pub name: String,
+    /// The version.
+    pub version: String,
+    /// The tag.
+    pub tag: String,
+    /// The version before this one, when one package releases under the tag.
+    pub previous: Option<String>,
+    /// The tag of the release before this one.
+    pub previous_tag: Option<String>,
+    /// Whether the version is a prerelease.
+    pub prerelease: bool,
+    /// The rendered release notes.
+    pub notes: String,
+    /// What is released under the tag.
+    pub packages: Vec<TemplatePackage>,
+}
+
 /// A template that cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateError {
@@ -158,13 +205,52 @@ pub fn section(settings: &Changelog, plan: &Plan, unit: &Unit<'_>) -> Result<Opt
     Ok(Some(text))
 }
 
-fn data(plan: &Plan, unit: &Unit<'_>, notes: Document, default: String) -> TemplateData {
-    let package = |release: &&crate::plan::Release| TemplatePackage {
+/// The body of a release pull request: what the plan's template makes of it, or else `default`.
+///
+/// # Errors
+///
+/// Fails when the template cannot be used.
+pub fn pull_request(plan: &Plan, units: &[Unit<'_>], default: String) -> Result<String, TemplateError> {
+    let Some(template) = &plan.templates.pull_request else { return Ok(default) };
+    let base = plan.config.commit.branch.as_deref().or(plan.branch.as_deref()).unwrap_or_default().to_owned();
+    let releases_text = if let [only] = units {
+        only.version.to_string()
+    } else {
+        units.iter().map(|unit| format!("{} {}", unit.name, unit.version)).collect::<Vec<_>>().join(", ")
+    };
+    let title = plan.config.commit.subject().render(&[("releases", &releases_text)]).unwrap_or_default();
+    let mut releases = Vec::with_capacity(units.len());
+    let mut packages = Vec::new();
+    for unit in units {
+        let unit_packages: Vec<TemplatePackage> = unit.releases.iter().map(template_package).collect();
+        let previous = unit.releases.first().and_then(|release| release.previous.as_ref()).map(|previous| previous.version.to_string());
+        packages.extend(unit_packages.iter().cloned());
+        releases.push(PullRequestRelease {
+            name: unit.name.to_owned(),
+            version: unit.version.to_string(),
+            tag: unit.tag.to_owned(),
+            previous,
+            previous_tag: unit.previous().map(str::to_owned),
+            prerelease: !unit.version.pre.is_empty(),
+            notes: notes(plan, unit)?,
+            packages: unit_packages,
+        });
+    }
+    let data =
+        PullRequestTemplateData { repository: plan.repository.clone(), url: plan.url.clone(), base, title, releases, packages, default };
+    template.render(&data)
+}
+
+fn template_package(release: &&crate::plan::Release) -> TemplatePackage {
+    TemplatePackage {
         name: release.package.name.clone(),
         ecosystem: release.package.ecosystem.as_str().to_owned(),
         previous: release.previous.as_ref().map(|previous| previous.version.to_string()),
         description: release.package.description.clone(),
-    };
+    }
+}
+
+fn data(plan: &Plan, unit: &Unit<'_>, notes: Document, default: String) -> TemplateData {
     TemplateData {
         repository: plan.repository.clone(),
         url: plan.url.clone(),
@@ -175,7 +261,7 @@ fn data(plan: &Plan, unit: &Unit<'_>, notes: Document, default: String) -> Templ
         prerelease: !unit.version.pre.is_empty(),
         channel: plan.track.as_ref().map_or_else(|| crate::channel::DEFAULT.to_owned(), |track| track.channel.clone()),
         date: date(plan.time),
-        packages: unit.releases.iter().map(package).collect(),
+        packages: unit.releases.iter().map(template_package).collect(),
         notes,
         commits: unit.commits().into_iter().cloned().collect(),
         default,
@@ -192,7 +278,7 @@ impl Template {
         Ok(environment)
     }
 
-    fn render(&self, data: &TemplateData) -> Result<String, TemplateError> {
+    fn render<T: Serialize>(&self, data: &T) -> Result<String, TemplateError> {
         Ok(Self::environment()?.render_named_str(&self.file, &self.text, Value::from(Serde(data)))?)
     }
 }

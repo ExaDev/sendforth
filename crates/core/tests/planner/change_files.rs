@@ -86,10 +86,49 @@ fn a_file_stays_for_as_long_as_the_commit_that_added_it_would_count_without_it()
     assert_eq!((plan.releases.len(), plan.change_files.as_slice()), (1, &[][..]));
     let both = two().commit("chore: x", &[(".changeset/one.md", "---\n'@s/a': minor\n---\n\nx\n")]);
     assert_eq!(both.plan("").change_files, [".changeset/one.md"]);
-    // The run after the merge works the same release out again, for which it needs the file.
-    assert_eq!(both.plan("commit = {mode = 'pull-request'}").change_files, [""; 0]);
+    // Release pull requests delete consumed change files too; post-merge plans reconstruct them from history.
+    assert_eq!(both.plan("commit = {mode = 'pull-request'}").change_files, [".changeset/one.md"]);
     let later = both.tag(&["@s/a-v1.1.0", "b-v1.0.1"]).touch("fix: y", "a/y.js");
     assert_eq!(later.plan("commit = {mode = 'pull-request'}").change_files, [".changeset/one.md"]);
+}
+
+#[test]
+fn a_deleted_change_file_is_reconstructed_within_its_packages_release_history() {
+    let file = "---\n'@s/a': minor\n---\n\nAdd thing\n";
+    let added = two().commit("chore: add change", &[(".changeset/one.md", file)]);
+    // Simulate a release pull request commit that deleted `.changeset/one.md` before the tag exists.
+    let mut repository = added.repository();
+    let release_id = "e".repeat(40);
+    let previous = repository.head.clone();
+    repository.files.remove(".changeset/one.md");
+    repository.graph.insert(0, sendforth_core::history::Node { id: release_id.clone(), parents: vec![previous.clone()] });
+    repository.commits.insert(
+        0,
+        sendforth_core::commit::Commit {
+            id: release_id.clone(),
+            parents: vec![previous],
+            message: "chore(release): @s/a 1.1.0".to_owned(),
+            author: "bot".to_owned(),
+            time: 0,
+            changes: vec![sendforth_core::commit::Change {
+                path: ".changeset/one.md".to_owned(),
+                before: Some(file.to_owned()),
+                after: None,
+            }],
+        },
+    );
+    repository.head = release_id.clone();
+    let plan = sendforth_core::plan::plan(&repository, &crate::support::configuration("commit = {mode = 'pull-request'}")).unwrap();
+    let a = release(&plan, "@s/a");
+    assert_eq!(a.version.to_string(), "1.1.0");
+    let notes = document(&plan, &plan.units()[0]).unwrap().to_string();
+    assert!(notes.contains("Add thing"), "{notes}");
+
+    // Once `@s/a` is tagged at that commit, an unreleased sibling package does not resurrect `@s/a`'s consumed file.
+    repository.tags.push(sendforth_core::history::Tag { name: "@s/a-v1.1.0".to_owned(), commit: release_id, planned: None, channel: None });
+    let after_tag = sendforth_core::plan::plan(&repository, &crate::support::configuration("commit = {mode = 'pull-request'}")).unwrap();
+    assert!(after_tag.releases.is_empty());
+    assert!(after_tag.change_files.is_empty(), "{:?}", after_tag.change_files);
 }
 
 #[test]

@@ -412,7 +412,7 @@ fn withdraws(kind: ForgeKind, server: &str, path: &str, token: &str) {
 
 #[test]
 fn a_release_is_proposed_on_gitlab() {
-    let (demo, gitlab) = on_gitlab("[commit]\nmode = 'pull-request'\nlabels = ['release']\n");
+    let (demo, gitlab) = on_gitlab("[commit]\nmode = 'pull-request'\ndraft = true\nlabels = ['release']\n");
     // Anyone can give a branch of their fork the name that the release's has.
     let stranger = json!({
         "iid": 9, "title": "Not yours", "web_url": "", "state": "opened", "source_branch": "sendforth/release", "target_branch": "main",
@@ -426,7 +426,7 @@ fn a_release_is_proposed_on_gitlab() {
         let state = gitlab.state();
         let [theirs, request] = state.requests.as_slice() else { panic!("{:?}", state.requests) };
         assert_eq!(*theirs, stranger);
-        assert_eq!((&request["title"], &request["labels"]), (&json!("chore(release): 1.3.0"), &json!(["release"])));
+        assert_eq!((&request["title"], &request["labels"]), (&json!("Draft: chore(release): 1.3.0"), &json!(["release"])));
         assert_eq!(state.releases, Vec::<Value>::new());
     }
     withdraws(ForgeKind::Gitlab, &gitlab.url, "g/s/demo", "person");

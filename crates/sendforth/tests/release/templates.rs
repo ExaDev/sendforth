@@ -45,4 +45,30 @@ fn a_template_that_cannot_be_used_stops_the_plan() {
     let demo = Demo::released("");
     demo.commit("chore: name a template", &[("sendforth.toml", "[notes]\ntemplate = 'absent.j2'\n")]);
     assert!(demo.error(&["plan"]).contains("notes.template: absent.j2 cannot be read"));
+    let broken_pr = Demo::released("");
+    broken_pr.commit(
+        "chore: add a broken pr template",
+        &[("pr.j2", "{% for %}"), ("sendforth.toml", "[commit]\nmode = 'pull-request'\npull_request_template = 'pr.j2'\n")],
+    );
+    assert!(broken_pr.error(&["plan"]).contains("pr.j2:1"));
+}
+
+#[test]
+fn a_pull_request_template_writes_the_release_pull_request_body() {
+    let demo = Demo::released("");
+    let template = "Repo: {{ repository }} -> {{ base }} ({{ title }})\n{% for release in releases %}- {{ release.tag }} from {{ release.previous_tag }}\n{% endfor %}Packages: {{ packages | length }}\n\n{{ default }}";
+    demo.commit(
+        "chore: add pr template",
+        &[("pr.md.j2", template), ("sendforth.toml", "[commit]\nmode = 'pull-request'\npull_request_template = 'pr.md.j2'\n")],
+    );
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    demo.plan();
+    std::fs::write(demo.path().join("pr.md.j2"), "changed").unwrap();
+    demo.step("release");
+    let body = demo.github.state().pulls[0]["body"].as_str().unwrap().to_owned();
+    assert!(
+        body.starts_with("Repo: demo -> main (chore(release): 1.3.0)\n- v1.3.0 from v1.2.0\nPackages: 1\n\nMerging this releases:\n"),
+        "{body}"
+    );
+    assert!(body.contains("add a thing"), "{body}");
 }

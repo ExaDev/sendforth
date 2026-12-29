@@ -148,6 +148,7 @@ pub(crate) fn templates(directory: &Path, config: &Config) -> Result<Templates> 
     Ok(Templates {
         notes: read("notes.template", config.notes.template.as_ref())?,
         changelog: read("changelog.template", config.changelog.as_ref().and_then(|settings| settings.template.as_ref()))?,
+        pull_request: read("commit.pull_request_template", config.commit.pull_request_template.as_ref())?,
     })
 }
 

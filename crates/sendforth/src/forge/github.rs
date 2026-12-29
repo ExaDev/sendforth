@@ -1,10 +1,13 @@
 //! GitHub, and GitHub Enterprise.
 
 use super::place::{self, Place};
-use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Page, Proposal, Proposed, Published, Ticket, media_type, name_of};
+use super::{
+    Attached, BranchCommit, CiJob, CiState, Content, Forge, Milestone, Page, Proposal, Proposed, Published, Ticket, media_type, name_of,
+};
 use crate::digest;
 use crate::http::{self, Http, check_private, encoded, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
+use base64::Engine as _;
 use reqwest::blocking::Response;
 use reqwest::{Method, StatusCode};
 use sendforth_core::config::ForgeKind;
@@ -23,6 +26,10 @@ pub struct GitHub {
     http: Http,
     /// The address of the repository in the API.
     api: String,
+    /// The address of the GraphQL API.
+    graphql: String,
+    /// The repository's `owner/name`.
+    repository: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,8 +148,18 @@ impl GitHub {
             "https://github.com" => "https://api.github.com".to_owned(),
             server => format!("{server}/api/v3"),
         });
+        let graphql = std::env::var("GITHUB_GRAPHQL_URL")
+            .ok()
+            .filter(|value| !value.is_empty() && matches!(place::service(), None | Some(ForgeKind::Github)))
+            .unwrap_or_else(|| derive_graphql(&base));
         check_private(&base)?;
-        Ok(Self { http: place::client(place, credential)?, api: format!("{base}/repos/{}", place.path) })
+        check_private(&graphql)?;
+        Ok(Self {
+            http: place::client(place, credential)?,
+            api: format!("{base}/repos/{}", place.path),
+            graphql,
+            repository: place.path.clone(),
+        })
     }
 
     /// The client, and the address of the repository in the API.
@@ -355,12 +372,91 @@ impl Forge for GitHub {
         let pull: Issue = match open.first() {
             Some(pull) => self.http.json(&Method::PATCH, &format!("{}/pulls/{}", self.api, pull.number), &text)?,
             None => {
-                let new = json!({ "title": proposal.title, "body": proposal.body, "head": proposal.head, "base": proposal.base });
+                let new = json!({
+                    "title": proposal.title,
+                    "body": proposal.body,
+                    "head": proposal.head,
+                    "base": proposal.base,
+                    "draft": proposal.draft,
+                });
                 self.http.json(&Method::POST, &format!("{}/pulls", self.api), &new)?
             }
         };
         self.label(pull.number, &proposal.labels)?;
         Ok(pull.html_url)
+    }
+
+    fn commit_branch(&self, commit: &BranchCommit) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct RefObject {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Reference {
+            object: RefObject,
+        }
+        // `createCommitOnBranch` requires the branch ref to exist at `expected_head`.
+        let existing: Option<Reference> = self.http.get(&format!("{}/git/ref/heads/{}", self.api, commit.branch))?;
+        match existing {
+            None => {
+                let new = json!({ "ref": format!("refs/heads/{}", commit.branch), "sha": commit.expected_head });
+                self.http.tell(&Method::POST, &format!("{}/git/refs", self.api), Some(&new))?;
+            }
+            Some(reference) if reference.object.sha != commit.expected_head => {
+                let update = json!({ "sha": commit.expected_head, "force": true });
+                self.http.tell(&Method::PATCH, &format!("{}/git/refs/heads/{}", self.api, commit.branch), Some(&update))?;
+            }
+            Some(_) => {}
+        }
+        let mut additions = Vec::new();
+        let mut deletions = Vec::new();
+        for file in &commit.files {
+            match &file.content {
+                Some(bytes) => {
+                    let contents = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    additions.push(json!({ "path": file.path, "contents": contents }));
+                }
+                None => deletions.push(json!({ "path": file.path })),
+            }
+        }
+        let (headline, body) = match commit.message.split_once('\n') {
+            Some((first, rest)) => (first, Some(rest.trim_start_matches(['\r', '\n']))),
+            None => (commit.message.as_str(), None),
+        };
+        let mut message = json!({ "headline": headline });
+        if let (Some(body), Some(fields)) = (body.filter(|body| !body.is_empty()), message.as_object_mut()) {
+            fields.insert("body".to_owned(), json!(body));
+        }
+        const MUTATION: &str =
+            "mutation CreateReleaseCommit($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }";
+        let payload = json!({
+            "query": MUTATION,
+            "variables": {
+                "input": {
+                    "branch": {
+                        "repositoryNameWithOwner": self.repository,
+                        "branchName": commit.branch,
+                    },
+                    "expectedHeadOid": commit.expected_head,
+                    "message": message,
+                    "fileChanges": {
+                        "additions": additions,
+                        "deletions": deletions,
+                    },
+                }
+            }
+        });
+        let answer: Value = self.http.json(&Method::POST, &self.graphql, &payload)?;
+        if let Some(errors) = answer.get("errors").and_then(Value::as_array).filter(|errors| !errors.is_empty()) {
+            let messages = errors.iter().filter_map(|error| error.get("message").and_then(Value::as_str)).collect::<Vec<_>>().join("; ");
+            let detail = if messages.is_empty() { Value::Array(errors.clone()).to_string() } else { messages };
+            bail!("GitHub GraphQL createCommitOnBranch failed: {detail}");
+        }
+        let oid = answer
+            .pointer("/data/createCommitOnBranch/commit/oid")
+            .and_then(Value::as_str)
+            .with_context(|| format!("GitHub GraphQL createCommitOnBranch returned no commit oid: {answer}"))?;
+        Ok(Some(oid.to_owned()))
     }
 
     fn proposals(&self, prefix: &str) -> Result<Vec<Proposed>> {
@@ -503,5 +599,107 @@ impl Forge for GitHub {
             }));
         }
         Ok(found)
+    }
+}
+
+/// Derives the GraphQL endpoint from a REST API base URL.
+fn derive_graphql(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base == "https://api.github.com" {
+        "https://api.github.com/graphql".to_owned()
+    } else if let Some(server) = base.strip_suffix("/api/v3") {
+        format!("{server}/api/graphql")
+    } else {
+        format!("{base}/graphql")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic, reason = "test assertions")]
+mod tests {
+    use super::*;
+    use crate::forge::BranchFile;
+    use tiny_http::{Response, Server};
+
+    fn test_github(url: &str) -> GitHub {
+        let http = Http::new(Some("Bearer t0ken".to_owned())).unwrap();
+        GitHub { http, api: format!("{url}/repos/o/r"), graphql: format!("{url}/graphql"), repository: "o/r".to_owned() }
+    }
+
+    #[test]
+    fn derives_graphql_endpoint_from_rest_base() {
+        assert_eq!(derive_graphql("https://api.github.com"), "https://api.github.com/graphql");
+        assert_eq!(derive_graphql("https://git.example.com/api/v3"), "https://git.example.com/api/graphql");
+        assert_eq!(derive_graphql("http://127.0.0.1:8080"), "http://127.0.0.1:8080/graphql");
+        assert_eq!(derive_graphql("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/graphql");
+    }
+
+    #[test]
+    fn commit_branch_creates_ref_sends_changes_and_reports_graphql_errors() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let expected_sha = "1".repeat(40);
+        let new_oid = "2".repeat(40);
+        let expected_sha_copy = expected_sha.clone();
+        let new_oid_copy = new_oid.clone();
+        let worker = std::thread::spawn(move || {
+            // 1: GET missing ref -> 404
+            let request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("GET", "/repos/o/r/git/ref/heads/sendforth/release"));
+            request.respond(Response::from_string(r#"{"message":"Not Found"}"#).with_status_code(404)).unwrap();
+
+            // 2: POST create ref
+            let mut request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("POST", "/repos/o/r/git/refs"));
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body, json!({"ref": "refs/heads/sendforth/release", "sha": expected_sha_copy}));
+            request.respond(Response::from_string("{}").with_status_code(201)).unwrap();
+
+            // 3: POST /graphql -> success
+            let mut request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("POST", "/graphql"));
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let input = &body["variables"]["input"];
+            assert_eq!(input["branch"], json!({"repositoryNameWithOwner": "o/r", "branchName": "sendforth/release"}));
+            assert_eq!(input["expectedHeadOid"], json!(expected_sha_copy));
+            assert_eq!(input["message"], json!({"headline": "chore(release): 1.0.0", "body": "Sendforth-Release: proposed"}));
+            assert_eq!(input["fileChanges"]["additions"], json!([{"path": "Cargo.toml", "contents": "dmVyc2lvbiA9ICIxLjAuMCI="}]));
+            assert_eq!(input["fileChanges"]["deletions"], json!([{"path": ".changeset/one.md"}]));
+            let answer = json!({"data": {"createCommitOnBranch": {"commit": {"oid": new_oid_copy}}}});
+            request.respond(Response::from_string(answer.to_string())).unwrap();
+
+            // 4: GET existing ref at different sha -> PATCH force update
+            let request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("GET", "/repos/o/r/git/ref/heads/sendforth/release"));
+            let old_ref = json!({"ref": "refs/heads/sendforth/release", "object": {"sha": "3".repeat(40)}});
+            request.respond(Response::from_string(old_ref.to_string())).unwrap();
+
+            let mut request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("PATCH", "/repos/o/r/git/refs/heads/sendforth/release"));
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body, json!({"sha": expected_sha_copy, "force": true}));
+            request.respond(Response::from_string("{}")).unwrap();
+
+            // 5: POST /graphql -> HTTP 200 with GraphQL errors
+            let request = server.recv().unwrap();
+            assert_eq!((request.method().as_str(), request.url()), ("POST", "/graphql"));
+            let answer = json!({"errors": [{"message": "Expected branch to point to another oid"}]});
+            request.respond(Response::from_string(answer.to_string())).unwrap();
+        });
+
+        let github = test_github(&url);
+        let commit = BranchCommit {
+            branch: "sendforth/release".to_owned(),
+            expected_head: expected_sha,
+            message: "chore(release): 1.0.0\n\nSendforth-Release: proposed".to_owned(),
+            files: vec![
+                BranchFile { path: "Cargo.toml".to_owned(), content: Some(b"version = \"1.0.0\"".to_vec()) },
+                BranchFile { path: ".changeset/one.md".to_owned(), content: None },
+            ],
+        };
+        assert_eq!(github.commit_branch(&commit).unwrap(), Some(new_oid));
+        let error = github.commit_branch(&commit).unwrap_err().to_string();
+        assert!(error.contains("Expected branch to point to another oid"), "{error}");
+        worker.join().unwrap();
     }
 }

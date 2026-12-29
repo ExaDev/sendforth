@@ -68,7 +68,7 @@ A build is made by `cargo`, `go`, `zig`, `bun`, `deno`, `maturin`, `poetry`, `ko
 
 - `tag-only`, the default, leaves your branch alone. Each build writes the version into its own checkout.
 - `commit` commits them to the branch, and tags that commit.
-- `pull-request` proposes them in a pull request, for a branch that takes no pushes. The run after its merge makes the release. The job also needs `pull-requests: write`.
+- `pull-request` proposes them in a pull request, for a branch that takes no pushes. Consumed `.changeset` files are removed in that pull request, and the run after its merge reconstructs them from history and makes the release. On GitHub, release pull request commits go through GraphQL `createCommitOnBranch`, and any commit pushed onto the release pull request branch by a person is preserved by closing the old pull request and opening a fresh one. `commit.draft` opens the pull request as a draft (prefixed with `Draft: ` on GitLab and `WIP: ` on Gitea or Forgejo), and `commit.pull_request_template` names a Jinja template for its body. The job also needs `pull-requests: write`.
 - `detached` commits them where only the tag leads, such as for a GitHub action with a built bundle.
 
 After that, `deliver` copies the files to the S3, Artifactory, HTTP, SSH and FTP servers under `uploads`, and `announce` tells the channels under `announce`. Each channel hears of a release once, however often the step runs.

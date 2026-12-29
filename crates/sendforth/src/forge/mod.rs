@@ -96,6 +96,30 @@ pub struct Proposal {
     pub body: String,
     /// The labels.
     pub labels: Vec<String>,
+    /// Whether the pull request is opened as a draft.
+    pub draft: bool,
+}
+
+/// A file change in a commit written through a forge's API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchFile {
+    /// The file's path, from the repository's root.
+    pub path: String,
+    /// The file's bytes, or `None` to remove it.
+    pub content: Option<Vec<u8>>,
+}
+
+/// A commit to write directly on a branch through a forge's API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchCommit {
+    /// The branch to commit on.
+    pub branch: String,
+    /// The commit that the branch is expected to start from.
+    pub expected_head: String,
+    /// The commit message.
+    pub message: String,
+    /// The files to add, update or delete.
+    pub files: Vec<BranchFile>,
 }
 
 /// A pull request that is open.
@@ -307,6 +331,15 @@ pub trait Forge {
     ///
     /// Fails when the forge refuses.
     fn propose(&self, proposal: &Proposal) -> Result<String>;
+
+    /// Commits files directly on a branch through the forge's API, creating or resetting the branch to `expected_head` first. Returns `Ok(None)` when this forge does not support committing through its API.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses or reports an error.
+    fn commit_branch(&self, _commit: &BranchCommit) -> Result<Option<String>> {
+        Ok(None)
+    }
 
     /// The open pull requests from branches of this repository whose names start with `prefix`.
     ///

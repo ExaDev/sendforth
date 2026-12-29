@@ -10,7 +10,7 @@ use crate::packages::{Package, Packages, PackagesError};
 use crate::version;
 use semver::Version;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Where to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +141,14 @@ impl<'a> Archive<'a> {
         if members.is_empty() {
             return Ok(None);
         }
-        let pending = Pending::read(files, self.config, &packages)?;
+        let mut relevant: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for member in &members {
+            for id in &member.range {
+                relevant.entry(*id).or_default().insert(member.package.id.as_str());
+            }
+        }
+        let order: Vec<&str> = self.repository.graph.iter().map(|node| node.id.as_str()).filter(|id| relevant.contains_key(id)).collect();
+        let pending = Pending::read(files, &self.repository.commits, &order, &relevant, self.config, &packages)?;
         Ok(Some(Past { tag, misfit, time: self.time(&tag.name), start, packages, pending, members }))
     }
 

@@ -127,7 +127,7 @@ pub struct Plan {
     pub unchanged: Vec<Unchanged>,
     /// What to compile, one entry for each CI job.
     pub jobs: Vec<Job>,
-    /// The change files that a release commit removes: those that wait for no package any more once this is released. A release that is proposed in a pull request is worked out again after the merge, so it keeps the files that it is made from until the next one.
+    /// The change files that a release commit removes: those that wait for no package any more once this is released. A release pull request removes them too, and the run after it merges reconstructs them from the commit history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub change_files: Vec<String>,
     /// What a person should know before going ahead.
@@ -544,15 +544,25 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let standing = Standing::find(config, repository)?;
     let place = standing.place();
     let listed = !matches!(standing, Standing::Unlisted);
-    let pending = Pending::read(&repository.files, config, &packages)?;
-
-    let mut warnings = Vec::new();
-    let mut states: BTreeMap<&str, State<'_>> = BTreeMap::new();
+    let mut prepared = Vec::with_capacity(packages.ordered.len());
+    let mut relevant: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for package in &packages.ordered {
         let last = standing.base(&history, package);
         let range = history.since(last.as_ref().map(|release| release.commit.as_str()));
         let range = range.into_iter().map(|id| commits.get(id)).collect::<Result<Vec<_>, _>>()?;
-        let found = analyse(&packages, package, config, &parser, &pending, &without_reverted(range));
+        let range = without_reverted(range);
+        for commit in &range {
+            relevant.entry(commit.id.as_str()).or_default().insert(package.id.as_str());
+        }
+        prepared.push((package, last, range));
+    }
+    let order = history.since(None);
+    let pending = Pending::read(&repository.files, &repository.commits, &order, &relevant, config, &packages)?;
+
+    let mut warnings = Vec::new();
+    let mut states: BTreeMap<&str, State<'_>> = BTreeMap::new();
+    for (package, last, range) in prepared {
+        let found = analyse(&packages, package, config, &parser, &pending, &range);
         let mut bump = found.commits.max(found.files).filter(|_| listed);
         let mut causes: BTreeSet<Cause> = found.commits.filter(|_| listed).map(|bump| Cause::Commits { bump }).into_iter().collect();
         let pinned = found.versions.iter().max().filter(|_| listed).cloned();
@@ -602,11 +612,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let mut plan = Plan {
         track: place.map(|place| place.track.clone()),
         // The full release that follows the prereleases needs their change files too.
-        change_files: if place.is_some_and(|place| place.track.kind == TrackKind::Prerelease) {
-            Vec::new()
-        } else {
-            pending.done(&states, config.commit.mode == CommitMode::PullRequest)
-        },
+        change_files: if place.is_some_and(|place| place.track.kind == TrackKind::Prerelease) { Vec::new() } else { pending.done(&states) },
         warnings,
         ..Plan::empty(repository, config)
     };
@@ -732,26 +738,39 @@ struct Pending {
 }
 
 impl Pending {
-    fn read(there: &Files, config: &Config, packages: &Packages) -> Result<Self, PlanError> {
+    fn read(
+        there: &Files,
+        commits: &[Commit],
+        order: &[&str],
+        relevant: &BTreeMap<&str, BTreeSet<&str>>,
+        config: &Config,
+        packages: &Packages,
+    ) -> Result<Self, PlanError> {
         let mut files = Vec::new();
         if !config.change_files.enabled {
             return Ok(Self { files });
         }
+        let mut seen: HashSet<&str> = HashSet::new();
         for (path, text) in there.iter().filter(|(path, _)| change_file::is_change_file(path)) {
-            let change = change_file::parse(path, text.as_deref().unwrap_or_default())?;
-            let mut effects: BTreeMap<String, Effect> = BTreeMap::new();
-            for (name, effect) in &change.targets {
-                for id in packages.named(name).ok_or_else(|| unknown(packages, path, name))? {
-                    let mut effect = effect.clone();
-                    let mut causes = Vec::new();
-                    for cause in &effect.caused_by {
-                        causes.extend(packages.named(cause).ok_or_else(|| unknown(packages, path, cause))?);
-                    }
-                    effect.caused_by = causes;
-                    effects.insert(id, effect);
+            seen.insert(path.as_str());
+            let (change, effects) = parse_change_file(packages, path, text.as_deref().unwrap_or_default())?;
+            files.push((path.clone(), change, effects));
+        }
+        let by_id = Commits::new(commits);
+        for id in order {
+            let Some(scoped) = relevant.get(id) else { continue };
+            let Ok(commit) = by_id.get(id) else { continue };
+            for change in &commit.changes {
+                let Some(text) = &change.after else { continue };
+                if change.before.is_some() || !change_file::is_change_file(&change.path) || !seen.insert(change.path.as_str()) {
+                    continue;
+                }
+                let (parsed, effects) = parse_change_file(packages, &change.path, text)?;
+                // Only reconstruct files that name a package whose release history still contains this commit.
+                if effects.keys().any(|package| scoped.contains(package.as_str())) {
+                    files.push((change.path.clone(), parsed, effects));
                 }
             }
-            files.push((path.clone(), change, effects));
         }
         Ok(Self { files })
     }
@@ -765,14 +784,30 @@ impl Pending {
             .filter_map(move |(path, change, effects)| Some((path.as_str(), change, effects.get(package)?)))
     }
 
-    /// The files that no package waits for once these states are released, or already when `is_proposed` says that the release is worked out again later.
-    fn done(&self, states: &BTreeMap<&str, State<'_>>, is_proposed: bool) -> Vec<String> {
-        let waits = |state: &State<'_>, path: &str| state.files.contains(path) && (is_proposed || state.bump.is_none());
+    /// The files that no package waits for once these states are released.
+    fn done(&self, states: &BTreeMap<&str, State<'_>>) -> Vec<String> {
+        let waits = |state: &State<'_>, path: &str| state.files.contains(path) && state.bump.is_none();
         let is_done = |path: &str| !states.values().any(|state| waits(state, path));
         self.files.iter().map(|(path, ..)| path).filter(|path| is_done(path)).cloned().collect()
     }
 }
 
+fn parse_change_file(packages: &Packages, path: &str, text: &str) -> Result<(ChangeFile, BTreeMap<String, Effect>), PlanError> {
+    let change = change_file::parse(path, text)?;
+    let mut effects: BTreeMap<String, Effect> = BTreeMap::new();
+    for (name, effect) in &change.targets {
+        for id in packages.named(name).ok_or_else(|| unknown(packages, path, name))? {
+            let mut effect = effect.clone();
+            let mut causes = Vec::new();
+            for cause in &effect.caused_by {
+                causes.extend(packages.named(cause).ok_or_else(|| unknown(packages, path, cause))?);
+            }
+            effect.caused_by = causes;
+            effects.insert(id, effect);
+        }
+    }
+    Ok((change, effects))
+}
 fn unknown(packages: &Packages, file: &str, name: &str) -> PlanError {
     let known: Vec<&str> =
         packages.ordered.iter().map(|package| package.id.as_str()).chain(packages.groups.keys().map(String::as_str)).collect();

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Method, Response, Server};
 
@@ -111,12 +111,113 @@ impl State {
         Command::new("git").arg("-C").arg(self.repository.as_ref().unwrap()).args(arguments).status().unwrap().success()
     }
 
+    fn git_output(&self, arguments: &[&str], input: &[u8]) -> Output {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(self.repository.as_ref().unwrap())
+            .args(arguments)
+            .env("GIT_AUTHOR_NAME", "github-actions[bot]")
+            .env("GIT_AUTHOR_EMAIL", "41898282+github-actions[bot]@users.noreply.github.com")
+            .env("GIT_COMMITTER_NAME", "github-actions[bot]")
+            .env("GIT_COMMITTER_EMAIL", "41898282+github-actions[bot]@users.noreply.github.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            stdin.write_all(input).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn graphql(&mut self, sent: &Value) -> (u16, Vec<u8>) {
+        let input = &sent["variables"]["input"];
+        let branch = input["branch"]["branchName"].as_str().unwrap();
+        let expected = input["expectedHeadOid"].as_str().unwrap();
+        let ref_name = format!("refs/heads/{branch}");
+        let current = self.git_output(&["rev-parse", "--verify", &ref_name], &[]);
+        let current_sha = String::from_utf8_lossy(&current.stdout).trim().to_owned();
+        if !current.status.success() || current_sha != expected {
+            let answer = json!({"errors": [{"message": format!("Expected branch to point to {expected} but was {current_sha}")}]});
+            return (200, answer.to_string().into_bytes());
+        }
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = index_dir.path().join("index");
+        let with_index = |state: &Self, args: &[&str]| -> Output {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(state.repository.as_ref().unwrap())
+                .env("GIT_INDEX_FILE", &index)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.output().unwrap()
+        };
+        assert!(with_index(self, &["read-tree", expected]).status.success());
+        if let Some(additions) = input["fileChanges"]["additions"].as_array() {
+            for addition in additions {
+                let path = addition["path"].as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(addition["contents"].as_str().unwrap()).unwrap();
+                let hashed = self.git_output(&["hash-object", "-w", "--stdin"], &bytes);
+                assert!(hashed.status.success());
+                let blob = String::from_utf8_lossy(&hashed.stdout).trim().to_owned();
+                assert!(with_index(self, &["update-index", "--add", "--cacheinfo", "100644", &blob, path]).status.success());
+            }
+        }
+        if let Some(deletions) = input["fileChanges"]["deletions"].as_array() {
+            for deletion in deletions {
+                let path = deletion["path"].as_str().unwrap();
+                let exists = self.git_output(&["cat-file", "-e", &format!("{expected}:{path}")], &[]);
+                if !exists.status.success() {
+                    let answer = json!({"errors": [{"message": format!("Cannot delete missing file {path}")}]});
+                    return (200, answer.to_string().into_bytes());
+                }
+                let line = format!("0 0000000000000000000000000000000000000000\t{path}\n");
+                let mut command = Command::new("git");
+                command
+                    .arg("-C")
+                    .arg(self.repository.as_ref().unwrap())
+                    .env("GIT_INDEX_FILE", &index)
+                    .args(["update-index", "--index-info"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = command.spawn().unwrap();
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    stdin.write_all(line.as_bytes()).unwrap();
+                }
+                assert!(child.wait_with_output().unwrap().status.success());
+            }
+        }
+        let tree_out = with_index(self, &["write-tree"]);
+        assert!(tree_out.status.success());
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+        let headline = input["message"]["headline"].as_str().unwrap();
+        let message = match input["message"]["body"].as_str() {
+            Some(body) if !body.is_empty() => format!("{headline}\n\n{body}"),
+            _ => headline.to_owned(),
+        };
+        let commit_out = self.git_output(&["commit-tree", &tree, "-p", expected, "-F", "-"], message.as_bytes());
+        assert!(commit_out.status.success());
+        let oid = String::from_utf8_lossy(&commit_out.stdout).trim().to_owned();
+        assert!(self.git(&["update-ref", &ref_name, &oid, expected]));
+        let answer = json!({"data": {"createCommitOnBranch": {"commit": {"oid": oid}}}});
+        (200, answer.to_string().into_bytes())
+    }
+
     fn answer(&mut self, base: &str, method: &Method, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
         if *method != Method::Get {
             self.changes.push(format!("{method} {url}"));
         }
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        if *method == Method::Post && path == "/graphql" {
+            return self.graphql(&sent);
+        }
         if let Some(id) = path.strip_prefix("/uploads/") {
             return self.upload(id.parse().unwrap(), query.strip_prefix("name=").unwrap(), body);
         }
@@ -186,6 +287,29 @@ impl State {
                 self.releases.retain(|release| !is(release, "id", id));
                 (204, Vec::new())
             }
+            (Method::Get, ["git", "ref", "heads", rest @ ..]) => {
+                let branch = rest.join("/");
+                let output = self.git_output(&["rev-parse", "--verify", &format!("refs/heads/{branch}")], &[]);
+                if output.status.success() {
+                    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    ok(json!({"ref": format!("refs/heads/{branch}"), "object": {"sha": sha}}))
+                } else {
+                    missing
+                }
+            }
+            (Method::Post, ["git", "refs"]) => {
+                let reference = sent["ref"].as_str().unwrap();
+                let sha = sent["sha"].as_str().unwrap();
+                assert!(self.git(&["update-ref", reference, sha]));
+                (201, json!({"ref": reference, "object": {"sha": sha}}).to_string().into_bytes())
+            }
+            (Method::Patch, ["git", "refs", "heads", rest @ ..]) => {
+                let branch = rest.join("/");
+                let reference = format!("refs/heads/{branch}");
+                let sha = sent["sha"].as_str().unwrap();
+                assert!(self.git(&["update-ref", &reference, sha]));
+                ok(json!({"ref": reference, "object": {"sha": sha}}))
+            }
             (Method::Delete, ["git", "refs", "tags", tag]) => {
                 assert!(self.git(&["update-ref", "-d", &format!("refs/tags/{tag}")]));
                 (204, Vec::new())
@@ -237,7 +361,12 @@ impl State {
                 ok(issue)
             }
             (_, ["issues", number, rest @ ..]) => {
-                let Some(issue) = self.issues.iter_mut().find(|issue| is(issue, "number", number)) else { return missing };
+                let item = self
+                    .issues
+                    .iter_mut()
+                    .find(|issue| is(issue, "number", number))
+                    .or_else(|| self.pulls.iter_mut().find(|pull| is(pull, "number", number)));
+                let Some(issue) = item else { return missing };
                 if issue["state"] == "gone" {
                     return (410, json!({"message": "This issue was deleted"}).to_string().into_bytes());
                 }
@@ -248,7 +377,10 @@ impl State {
                         ok(sent)
                     }
                     (Method::Post, ["labels"]) => {
-                        let labels = sent["labels"].as_array().unwrap().iter().map(|name| json!({ "name": name }));
+                        let labels = sent["labels"].as_array().unwrap().iter().map(|name| json!({ "name": name })).collect::<Vec<_>>();
+                        if issue.get("labels").is_none() {
+                            issue["labels"] = json!([]);
+                        }
                         issue["labels"].as_array_mut().unwrap().extend(labels);
                         ok(json!([]))
                     }
@@ -277,7 +409,7 @@ impl State {
             }
             (Method::Post, ["pulls"]) => {
                 let number = 200 + self.id();
-                let mut pull = json!({"number": number, "html_url": format!("https://github.com/o/demo/pull/{number}"), "state": "open", "merged_at": null});
+                let mut pull = json!({"number": number, "html_url": format!("https://github.com/o/demo/pull/{number}"), "state": "open", "merged_at": null, "comments": [], "labels": []});
                 merge(&mut pull, &sent);
                 self.pulls.push(pull.clone());
                 ok(pull)
