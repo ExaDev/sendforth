@@ -168,6 +168,40 @@ fn runs() -> Vec<String> {
         .collect()
 }
 
+/// The Rust files beneath a directory.
+fn sources(directory: &Path) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path());
+    let nested = entries.flat_map(|path| if path.is_dir() { sources(&path) } else { vec![path] });
+    nested.filter(|path| path.extension().is_some_and(|extension| extension == "rs")).collect()
+}
+
+/// `cargo test` passes over an ignored test and succeeds, so only this shows that one runs nowhere.
+#[test]
+fn ci_runs_every_ignored_test() {
+    let ci = workflows().into_iter().find(|(name, ..)| name == "ci.yml").unwrap().2;
+    let runs: Vec<String> = jobs(&ci).flat_map(|(_, job)| steps(job)).filter_map(|step| step["run"].as_str().map(str::to_owned)).collect();
+    // The words after `--ignored` choose tests by the modules they are in, and without any all of them run.
+    let is_run = |tests: &str, module: &str| {
+        runs.iter().flat_map(|run| run.lines()).filter(|line| line.contains(tests)).any(|line| {
+            line.split_once(" -- --ignored").is_some_and(|(_, words)| {
+                let mut modules = words.split_whitespace().filter(|word| !word.starts_with("--")).peekable();
+                modules.peek().is_none() || modules.any(|word| word == module)
+            })
+        })
+    };
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ignored = |path: &std::path::PathBuf| std::fs::read_to_string(path).unwrap().lines().any(|line| line.starts_with("#[ignore"));
+    let mut looked_at = 0;
+    for path in sources(&directory.join("tests")).into_iter().filter(ignored) {
+        let place: Vec<String> =
+            path.strip_prefix(directory.join("tests")).unwrap().iter().map(|part| part.to_string_lossy().replace(".rs", "")).collect();
+        let module = place.last().unwrap();
+        assert!(is_run(&format!("--test {} ", place[0]), module), "no step of ci.yml runs the ignored tests of {}", place.join("/"));
+        looked_at += 1;
+    }
+    assert!(looked_at > 1);
+}
+
 /// Registries that the repository's own workflows do not publish to, each with the reason.
 const NOT_PUBLISHED_TO: &[(&str, &str)] = &[
     ("npm", "takes npm packages, and none of this repository's libraries is one"),

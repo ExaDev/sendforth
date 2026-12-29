@@ -59,9 +59,9 @@ jobs:
           chmod +x cosign cyclonedx && echo "$PWD" >> "$GITHUB_PATH"
       - if: runner.os == 'Windows'
         run: dotnet tool install --global wix --version 5.0.2
-      # Publishes a wheel, installs an Ansible collection, checks signatures, runs container images, and releases to forges and other servers in containers.
+      # Publishes a wheel, installs an Ansible collection, checks signatures, runs container images, releases to forges and other servers in containers, and pushes over SSH.
       - if: runner.os == 'Linux'
-        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy signing listing imaging forges delivering announcing
+        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy signing listing imaging forges delivering announcing tapping
       # Installs the signed installers of the runner's own system.
       - if: runner.os != 'Linux'
         run: cargo test --package sendforth --test release --locked -- --ignored installing
