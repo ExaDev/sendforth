@@ -41,6 +41,8 @@ sbom = ["spdx", "cyclonedx"]
 [build.sendforth.archive]
 files = ["LICENSE", "README.md"]
 
+[build.sendforth.install_scripts]
+
 [build.sendforth.linux]
 formats = ["deb", "rpm", "apk"]
 maintainer = "ExaDev <noreply@github.com>"

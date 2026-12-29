@@ -26,6 +26,7 @@ mod listing;
 mod plugins;
 mod publishing;
 mod registries;
+mod scripting;
 mod signing;
 mod stores;
 mod tapping;

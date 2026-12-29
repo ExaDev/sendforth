@@ -200,19 +200,21 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     };
     let target = host();
     let demo = demo.start(&format!(
-        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\nmilestone = '{{version}}'\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n[announce.channels]\nhook = {{kind = 'webhook'}}\n"
+        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[build.demo.install_scripts]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\nmilestone = '{{version}}'\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n[announce.channels]\nhook = {{kind = 'webhook'}}\n"
     ));
     forge.notices("demo");
     for title in ["One", "Two", "A thing"] {
         forge.post("/repos/o/demo/issues", json!({"title": title}));
     }
-    // More releases than fit on a page of this server.
+    // More releases than fit on a page of this server. None is one that it could call the latest.
     for number in 0..4 {
-        forge.post("/repos/o/demo/releases", json!({"tag_name": format!("other-{number}"), "target_commitish": "main", "name": "x"}));
+        let other = json!({"tag_name": format!("other-{number}"), "target_commitish": "main", "name": "x", "prerelease": true});
+        forge.post("/repos/o/demo/releases", other);
     }
     let plan = demo.plan();
     assert_eq!((&plan["forge"], &plan["url"]), (&json!(program), &json!(format!("{}/o/demo", forge.url))));
     demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.step("install-scripts");
     demo.git(&["reset", "--quiet", "--hard"]);
     demo.step("release");
     demo.error(&["finalise", "--plan", "plan.json"]);
@@ -234,19 +236,27 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     assert_eq!((&release["draft"], &release["prerelease"]), (&json!(false), &json!(false)));
     let notes = release["body"].as_str().unwrap();
     assert!(notes.contains("add a thing") && notes.contains(&format!("{}/o/demo/compare/v1.2.0...v1.3.0", forge.url)), "{notes}");
-    let download = |name: &str| {
-        let url = format!("{}/o/demo/releases/download/v1.3.0/{name}", forge.url);
+    let fetch = |from: &str| {
+        let url = format!("{}/o/demo/releases/{from}", forge.url);
         let credential = base64::engine::general_purpose::STANDARD.encode(format!("o:{}", forge.token));
         let client = reqwest::blocking::Client::new();
         let answer = client.get(url).header("authorization", format!("basic {credential}")).send().unwrap();
         answer.error_for_status().unwrap().bytes().unwrap().to_vec()
     };
+    let download = |name: &str| fetch(&format!("download/v1.3.0/{name}"));
+    // The address that stays the same from one release to the next.
+    assert_eq!(forge.get("/repos/o/demo/releases/latest")["tag_name"], "v1.3.0");
+    let script = download("install.sh");
+    assert_eq!(fetch("download/latest/install.sh"), script);
+    let how = format!("#   curl -fsSL {}/o/demo/releases/download/latest/install.sh | sh\n", forge.url);
+    assert!(String::from_utf8(script).unwrap().contains(&how), "{how}");
     let archive = plan_archive(&target);
     let mut names: Vec<&str> = release["assets"].as_array().unwrap().iter().map(|asset| asset["name"].as_str().unwrap()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["SHA256SUMS", archive.as_str(), "notes.txt"]);
+    assert_eq!(names, ["SHA256SUMS", archive.as_str(), "install.sh", "notes.txt"]);
     let sums = String::from_utf8(download("SHA256SUMS")).unwrap();
-    assert_eq!(sums, format!("{}  {archive}\n{}  notes.txt\n", sha256(&download(&archive)), sha256(b"two")));
+    let script = sha256(&download("install.sh"));
+    assert_eq!(sums, format!("{}  {archive}\n{script}  install.sh\n{}  notes.txt\n", sha256(&download(&archive)), sha256(b"two")));
     let comments = forge.get("/repos/o/demo/issues/3/comments");
     assert!(comments[0]["body"].as_str().unwrap().contains("/o/demo/releases/tag/v1.3.0"), "{comments}");
     assert_eq!(forge.get("/repos/o/demo/issues/3/labels")[0]["name"], "released");
@@ -300,6 +310,7 @@ fn goes_on(forge: &Forge, demo: &Demo) {
         demo.ok(&["plan", "--nightly", "--output", "plan.json"]);
         std::fs::remove_dir_all(demo.path().join("dist")).ok();
         demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+        demo.step("install-scripts");
         demo.git(&["reset", "--quiet", "--hard"]);
         demo.step("release");
         demo.ok(&["upload", "--plan", "plan.json", "dist"]);
@@ -309,7 +320,7 @@ fn goes_on(forge: &Forge, demo: &Demo) {
         assert!(demo.git(&["ls-remote", "origin", "refs/tags/nightly"]).starts_with(&head));
         let release = nightly();
         assert_eq!((&release["prerelease"], &release["draft"]), (&json!(true), &json!(false)));
-        assert_eq!(release["assets"].as_array().unwrap().len(), 2, "{release}");
+        assert_eq!(release["assets"].as_array().unwrap().len(), 3, "{release}");
         names.push(release["name"].clone());
     }
     assert_ne!(names[0], names[1]);
@@ -320,6 +331,7 @@ fn goes_on(forge: &Forge, demo: &Demo) {
     demo.sync();
     assert_eq!(demo.plan()["releases"][0]["version"], "1.3.1");
     demo.ok(&["build", "--plan", "plan.json", "--target", &target]);
+    demo.step("install-scripts");
     demo.git(&["reset", "--quiet", "--hard"]);
     demo.step("release");
     demo.ok(&["upload", "--plan", "plan.json", "dist"]);

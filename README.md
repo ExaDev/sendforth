@@ -86,17 +86,21 @@ After that, `deliver` copies the files to the S3, Artifactory, HTTP, SSH and FTP
 |---|---|---|
 | A `.pkg` or `.dmg`, and programs signed and notarised by Apple | `build.<name>.macos` | a macOS runner, and your certificate and key in the `APPLE_` variables that the schema names |
 | An `.msi`, and programs signed by a command of yours | `build.<name>.windows` | a Windows runner with [WiX](https://wixtoolset.org) 5 |
+| An `install.sh` and an `install.ps1`, for people without a package manager | `build.<name>.install_scripts` | a step that runs once every archive is built |
 | SPDX or CycloneDX lists of what a program is made of | `build.<name>.sbom` | |
 | Sigstore, OpenPGP or minisign signatures | `sign` | `id-token: write`, or a key |
 | Attestations that `gh attestation verify` checks | `sign.attestations` | GitHub, with `id-token: write` and `attestations: write` |
 | Container images for several platforms | `images.<name>` | `packages: write` for `ghcr.io`, a job on GitLab for its own registry, or `docker login`; in the job that signs them too |
 
-Two more steps, which come before `finalise`, make the signatures, attestations and images. `finalise` keeps the release a draft until all of them are there. Give the job that signs no source and no compiler, as [this repository](.github/workflows/release.yml) does.
+Three more steps, which come before `finalise`, make the install scripts, the images, and the signatures and attestations. `finalise` keeps the release a draft until all of them are there. Give the job that signs no source and no compiler, as [this repository](.github/workflows/release.yml) does.
 
 ```sh
+sendforth install-scripts --plan plan.json dist               # write the scripts, which hold the digest of each archive
 sendforth image --plan plan.json --output images.json dist   # push the images, made from the compiled programs
 sendforth sign --plan plan.json --images images.json dist    # sign and attest the files and the images
 ```
+
+The forge has the scripts of its latest release at an address that stays the same. On GitHub that is `<repository>/releases/latest/download/install.sh`, on Gitea and Forgejo `<repository>/releases/download/latest/install.sh`, and on GitLab `<project>/-/releases/permalink/latest/downloads/install.sh`. The first lines of each script say how to run it. Another version comes from the script of its own release.
 
 Secrets come only from environment variables. A step looks for all of them before it makes anything, and `sendforth check` lists those it will need.
 

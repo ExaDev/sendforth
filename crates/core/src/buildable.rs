@@ -1,12 +1,14 @@
 //! What would stop the installers, the lists of components, the signatures and the images of a release, found before anything is made.
 
-use crate::config::{Build, BuildTarget, ForgeKind, MacFormat, MacSignature, Makes};
+use crate::config::{ArchiveFormat, Build, BuildTarget, ForgeKind, MacFormat, MacSignature, Makes};
 use crate::image::{PreparedImage, targets};
+use crate::install::{self, InstallScript};
 use crate::manifest::Files;
 use crate::plan::Plan;
 use crate::publishable::Obstacle;
 use crate::target::{Os, Target};
 use crate::wix;
+use std::collections::BTreeMap;
 
 /// Why the files and images of `plan` could not be made, each with the setting that has the problem.
 #[must_use]
@@ -23,10 +25,24 @@ pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
             let problem = format!("Windows Installer cannot hold the version {}: its numbers end at 255.255.65535", release.version);
             found.push(Obstacle { file: place.clone(), problem });
         }
+        if build.install_scripts.is_some() && !plan.has_release_pages() {
+            let problem = "`install_scripts` are files of a release page, and this repository has none".to_owned();
+            found.push(Obstacle { file: place.clone(), problem });
+        }
         // A hook can make files that are not in the repository.
         if plan.config.hooks.prepared.is_empty() {
             let missing = named(build).into_iter().filter(|path| !files.contains_key(*path));
             found.extend(missing.map(|path| Obstacle { file: place.clone(), problem: format!("{path} is not in the repository") }));
+        }
+    }
+    let mut scripts: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    // One that has no name is found with its build.
+    let written = InstallScript::all(plan).unwrap_or_default();
+    for script in &written {
+        if let Some(other) = scripts.insert((script.tag, script.file.as_str()), script.build) {
+            let problem =
+                format!("the build `{other}` has an install script called `{}` too; set `install_scripts.name` of one", script.file);
+            found.push(Obstacle { file: format!("build.{}", script.build), problem });
         }
     }
     for (name, image) in &plan.config.images {
@@ -126,6 +142,21 @@ pub fn installers(name: &str, build: &Build) -> Vec<String> {
         }
         if let Some(runner) = on(Os::Macos).into_iter().find_map(|entry| elsewhere(entry, Os::Macos)) {
             problems.push(format!("Apple's tools make and sign the macOS files, and {runner} does not have them; use a macOS runner"));
+        }
+    }
+    if let Some(scripts) = &build.install_scripts {
+        if !compiled || build.archive.format == Some(ArchiveFormat::None) {
+            problems.push("`install_scripts` unpack an archive of programs, and this build makes none".to_owned());
+        }
+        if let Err(error) = install::names(name, scripts) {
+            problems.push(error.to_string());
+        }
+        let variable = install::variable(name, scripts);
+        if variable.starts_with(|first: char| first.is_ascii_digit())
+            || variable.is_empty()
+            || variable.contains(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        {
+            problems.push(format!("`install_scripts.variable` is `{variable}`, which is not the name of a variable"));
         }
     }
     if build.windows.as_ref().is_some_and(|windows| windows.msi.is_some())

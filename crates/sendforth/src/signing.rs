@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, RECORD};
 use sendforth_core::changelog::timestamp;
 use sendforth_core::config::{ForgeKind, Gpg, SbomFormat, Sigstore, SigstoreServices};
+use sendforth_core::install::InstallScript;
 use sendforth_core::plan::Plan;
 use sendforth_core::unreleased::Purpose;
 use serde::{Deserialize, Serialize};
@@ -121,7 +122,7 @@ impl Operation for Sign {
     }
 }
 
-/// Fails unless every file that the plan's builds make is there, since `finalise` waits for the signature of each.
+/// Fails unless every file that the plan's builds make is there with the install scripts, since `finalise` waits for the signature of each.
 fn check_complete(plan: &Plan, files: &BTreeMap<String, PathBuf>) -> Result<()> {
     let mut missing = Vec::new();
     for job in plan.jobs.iter().filter(|job| job.commit.is_none()) {
@@ -136,6 +137,9 @@ fn check_complete(plan: &Plan, files: &BTreeMap<String, PathBuf>) -> Result<()> 
     missing.sort();
     missing.dedup();
     ensure!(missing.is_empty(), "{} is not among the files; `sendforth build` makes it", missing.join(", "));
+    let scripts: Vec<String> =
+        InstallScript::all(plan)?.into_iter().map(|script| script.file).filter(|name| !files.contains_key(name)).collect();
+    ensure!(scripts.is_empty(), "{} is not among the files; `sendforth install-scripts` makes it", scripts.join(", "));
     Ok(())
 }
 

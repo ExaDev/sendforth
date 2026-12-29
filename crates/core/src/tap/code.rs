@@ -3,7 +3,7 @@
 /// A language to write in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
-    /// Bash.
+    /// Bash, and what is written without a list or a table is for any POSIX shell.
     Shell,
     /// PowerShell.
     PowerShell,
@@ -39,6 +39,8 @@ pub enum Statement {
     Call(String, Vec<Value>),
     /// Statements between an opening and a closing line.
     Block(String, Vec<Statement>, &'static str),
+    /// Several such blocks after one another, each with its opening line, and one line that closes the last.
+    Chain(Vec<(String, Vec<Statement>)>, &'static str),
     /// A comment.
     Comment(String),
     /// An empty line.
@@ -88,7 +90,11 @@ impl Language {
     fn quote(self, value: &str) -> String {
         match self {
             Self::Shell => format!("'{}'", value.replace('\'', "'\\''")),
-            Self::PowerShell => format!("'{}'", value.replace('\'', "''")),
+            // PowerShell ends a text at a curly quote too.
+            Self::PowerShell => {
+                let doubled = |sign: char| ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'].contains(&sign).then_some(sign);
+                format!("'{}'", value.chars().flat_map(|sign| doubled(sign).into_iter().chain([sign])).collect::<String>())
+            }
             Self::Tcl => format!("\"{}\"", escaped(value, &['\\', '"', '$', '[', ']', '{', '}'])),
             Self::Lua => format!("\"{}\"", escaped(value, &['\\', '"'])),
             Self::Nix => format!("\"{}\"", escaped(value, &['\\', '"']).replace("${", "\\${")),
@@ -172,6 +178,13 @@ impl Language {
                 statements.iter().for_each(|statement| self.statement(statement, depth + 1, into));
                 format!("{indent}{close}")
             }
+            Statement::Chain(blocks, close) => {
+                for (open, statements) in blocks {
+                    into.push_str(&format!("{indent}{open}\n"));
+                    statements.iter().for_each(|statement| self.statement(statement, depth + 1, into));
+                }
+                format!("{indent}{close}")
+            }
         };
         into.push_str(&line);
         into.push('\n');
@@ -232,7 +245,11 @@ mod tests {
         assert_eq!(write(Language::Nix), "t = {\n  k = \"v\";\n  l = [ \"w\" ];\n};\n");
         assert_eq!(write(Language::PowerShell), "$t = @{\n    k = 'v'\n    l = @('w')\n}\n");
         assert_eq!(write(Language::Tcl), "t                   k \"v\" \\\n    l \"w\"\n");
-        let block = Statement::Block("f() {".to_owned(), vec![Statement::Call("true".to_owned(), Vec::new())], "}");
+        let call = |name: &str| vec![Statement::Call(name.to_owned(), Vec::new())];
+        let block = Statement::Block("f() {".to_owned(), call("true"), "}");
         assert_eq!(Language::Shell.write(&[block]), "f() {\n    true\n}\n");
+        let chain = Statement::Chain(vec![("if a; then".to_owned(), call("b")), ("else".to_owned(), call("c"))], "fi");
+        assert_eq!(Language::Shell.write(&[chain]), "if a; then\n    b\nelse\n    c\nfi\n");
+        assert_eq!(Language::PowerShell.expression(&text("a\u{2019}b")), "'a\u{2019}\u{2019}b'");
     }
 }
