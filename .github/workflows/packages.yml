@@ -17,7 +17,7 @@ env:
   # The commit to release. A pull request's own run is for its merge with the base, which nobody plans.
   COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
   # Version 0.33.2, whose C# does not compile when a field has the name of its type, which makes no Java library or wheel on Windows on Arm and which has no target for Node.js, with all three put right. It has the same library as the version in `Cargo.lock`.
-  BOLTFFI: f56894501dc9335570d8a12869ac9e3c9d577edd
+  BOLTFFI: 0c285896b81839eb774ad289b9e571183034cefd
 
 jobs:
   build:
