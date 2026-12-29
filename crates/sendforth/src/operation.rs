@@ -159,6 +159,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::releasing::Prepare>(),
     define::<crate::building::MakeBuild>(),
     define::<crate::packing::Pack>(),
+    define::<crate::scripting::WriteInstallScripts>(),
     define::<crate::signing::Sign>(),
     define::<crate::releasing::MakeRelease>(),
     define::<crate::assets::Upload>(),

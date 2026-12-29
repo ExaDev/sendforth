@@ -1,6 +1,7 @@
 //! The settings of the installers that a build makes for macOS and Windows, of the signatures inside them, and of the list of what a build is made of.
 
 use super::InstalledFile;
+use crate::pattern::Pattern;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -119,6 +120,27 @@ pub struct Msi {
 
 const fn yes() -> bool {
     true
+}
+
+/// Scripts that install the programs of a build for one user, from the archives of the release: one for the shells of Linux and macOS and one for PowerShell, for those of the systems that the build has targets for. `sendforth install-scripts` writes them once every archive is there, because they hold its digest. Each installs the version that it belongs to.
+///
+/// They are files of the release, so the forge has them at an address that stays the same, such as `https://github.com/example/demo/releases/latest/download/install.sh`. In a repository that releases several things, that leads to the script of whichever release the forge calls the latest.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstallScripts {
+    /// The name of both files, which end in `.sh` and `.ps1`. The placeholder is `{name}`, for the build.
+    pub name: Pattern,
+    /// The environment variable that names another directory to install into. That of a build called `demo` is `DEMO_INSTALL_DIR` when left out. Without it the programs go into `~/.local/bin`, and on Windows into a directory with the build's name in `%LOCALAPPDATA%\Programs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[A-Za-z_][A-Za-z0-9_]*$"))]
+    pub variable: Option<String>,
+}
+
+impl Default for InstallScripts {
+    fn default() -> Self {
+        Self { name: Pattern::known("install"), variable: None }
+    }
 }
 
 /// A format for the list of the components in a build.

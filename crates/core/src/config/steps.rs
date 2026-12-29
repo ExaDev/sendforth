@@ -1,8 +1,8 @@
 //! The settings of the steps that carry a plan out: version files, the release commit, the changelog, hooks, builds, the forge release and taps.
 
 use super::{
-    AppImage, Asdf, Aur, BuildKind, Chocolatey, Flatpak, GoFish, JBang, Jvm, Krew, MacPackages, MacPorts, Nix, PullRequest, SbomFormat,
-    Sdkman, SelfExtracting, Snap, Upx, WindowsPackages, Winget,
+    AppImage, Asdf, Aur, BuildKind, Chocolatey, Flatpak, GoFish, InstallScripts, JBang, Jvm, Krew, MacPackages, MacPorts, Nix, PullRequest,
+    SbomFormat, Sdkman, SelfExtracting, Snap, Upx, WindowsPackages, Winget,
 };
 use crate::pattern::Pattern;
 use crate::plugin::PluginOptions;
@@ -374,6 +374,9 @@ pub struct Build {
     /// The installer to make from the Windows targets, and how their binaries are signed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<WindowsPackages>,
+    /// Scripts that install the programs from the archives of the release, for people whose package manager does not have them. None when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_scripts: Option<InstallScripts>,
     /// Formats of the list of components to attach for each target. Only `cargo`, `go` and `maturin` builds have one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sbom: Vec<SbomFormat>,

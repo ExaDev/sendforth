@@ -6,6 +6,7 @@ use crate::images;
 use crate::operation::{Context, Effect, Operation};
 use crate::promoting;
 use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags, page_tag};
+use crate::scripting;
 use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
@@ -13,6 +14,7 @@ use schemars::JsonSchema;
 use sendforth_core::build::{Prepared, RECORD, Record};
 use sendforth_core::config::{ArchiveFormat, BuildKind, MovingTag};
 use sendforth_core::filter;
+use sendforth_core::install::InstallScript;
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::{Call, PluginStep};
 use sendforth_core::unit::Unit;
@@ -75,12 +77,15 @@ fn with_signatures(plan: &Plan, mut files: Vec<String>) -> Vec<String> {
     files
 }
 
-/// The files that the builds of each tag make and their signatures, by tag.
+/// The files that the builds of each tag make, its install scripts, and their signatures, by tag.
 pub(crate) fn expected(plan: &Plan) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for job in &plan.jobs {
         let prepared = Prepared::new(plan, &job.build, &job.target)?;
         names.entry(prepared.release.tag.clone()).or_default().extend(with_signatures(plan, prepared.assets()));
+    }
+    for script in InstallScript::all(plan)? {
+        names.entry(script.tag.to_owned()).or_default().extend(with_signatures(plan, script.assets()));
     }
     Ok(names)
 }
@@ -460,6 +465,9 @@ fn complete(
         unit.tag,
         missing.join(", ")
     );
+    if release.draft {
+        scripting::check(plan, &release, unit.tag)?;
+    }
 
     let list = list(plan, &release);
     if has_list(settings.checksums) && !list.is_empty() {

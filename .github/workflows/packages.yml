@@ -159,6 +159,7 @@ jobs:
       - run: |
           mkdir packed && touch before
           cargo run --package packaging -- packages
+          sendforth install-scripts --plan "$SENDFORTH_PLAN" dist
           find dist -type f -newer before -exec mv {} packed/ ';'
           mkdir tag && cp --recursive go.mod go.sum ./*.go Package.swift Sources FFI action.yml tag/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

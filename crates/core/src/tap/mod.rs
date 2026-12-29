@@ -1,6 +1,6 @@
 //! The files that package managers install a release from, each made from the build's archives and one description of the application.
 
-mod code;
+pub(crate) mod code;
 mod homebrew;
 mod manifests;
 mod nix;

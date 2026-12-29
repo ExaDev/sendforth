@@ -50,6 +50,26 @@ impl Links<'_> {
         self.page(&format!("compare/{from}...{to}"))
     }
 
+    /// The file `name` of the release of a tag.
+    #[must_use]
+    pub fn download(&self, tag: &str, name: &str) -> String {
+        match self.kind {
+            ForgeKind::Gitlab => self.page(&format!("releases/{}/downloads/{name}", tag.replace('/', "%2F"))),
+            _ => self.page(&format!("releases/download/{tag}/{name}")),
+        }
+    }
+
+    /// The file `name` of whichever release the forge calls the latest one.
+    #[must_use]
+    pub fn latest_download(&self, name: &str) -> String {
+        match self.kind {
+            ForgeKind::Gitlab => self.page(&format!("releases/permalink/latest/downloads/{name}")),
+            // These take the word in the place of a tag.
+            ForgeKind::Gitea | ForgeKind::Forgejo => self.page(&format!("releases/download/latest/{name}")),
+            _ => self.page(&format!("releases/latest/download/{name}")),
+        }
+    }
+
     /// The release of a tag.
     #[must_use]
     pub fn release(&self, tag: &str) -> String {
@@ -70,9 +90,14 @@ mod tests {
         for kind in [ForgeKind::Github, ForgeKind::Gitea, ForgeKind::Forgejo] {
             assert_eq!(links(kind).release("a/v1"), "https://example.com/g/r/releases/tag/a/v1");
             assert_eq!(links(kind).compare("v1", "v2"), "https://example.com/g/r/compare/v1...v2");
+            assert_eq!(links(kind).download("a/v1", "x.sh"), "https://example.com/g/r/releases/download/a/v1/x.sh");
+            let latest = if kind == ForgeKind::Github { "latest/download" } else { "download/latest" };
+            assert_eq!(links(kind).latest_download("x.sh"), format!("https://example.com/g/r/releases/{latest}/x.sh"));
         }
         let gitlab = links(ForgeKind::Gitlab);
         assert_eq!(gitlab.release("a/v1"), "https://example.com/g/r/-/releases/a%2Fv1");
+        assert_eq!(gitlab.download("a/v1", "x.sh"), "https://example.com/g/r/-/releases/a%2Fv1/downloads/x.sh");
+        assert_eq!(gitlab.latest_download("x.sh"), "https://example.com/g/r/-/releases/permalink/latest/downloads/x.sh");
         assert_eq!(gitlab.commit("1f"), "https://example.com/g/r/-/commit/1f");
         assert_eq!(gitlab.issue(4), "https://example.com/g/r/-/issues/4");
     }
