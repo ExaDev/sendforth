@@ -9,7 +9,7 @@ use crate::steps::{Report, Session};
 use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use schemars::JsonSchema;
-use sendforth_core::config::Ecosystem;
+use sendforth_core::config::{Config, Ecosystem};
 use sendforth_core::filter;
 use sendforth_core::manifest::parse;
 use sendforth_core::packages::Package;
@@ -89,7 +89,7 @@ fn pack(session: &mut Session, only: &[Kind], output: &Path) -> Result<()> {
     }
     if !crates.is_empty() {
         let names: Vec<&str> = crates.iter().map(|release| release.package.published_name.as_str()).collect();
-        session.report.act(format!("pack the crates {}", names.join(", ")), || pack_crates(&root, &crates, output))?;
+        session.report.act(format!("pack the crates {}", names.join(", ")), || pack_crates(&root, &plan.config, &crates, output))?;
     }
     for release in npm {
         session.report.act(named(release), || pack_npm(&root, release, output))?;
@@ -165,11 +165,76 @@ fn copy_entry(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Packs crates in one run, because one that needs another of them compiles against that one's new version, which no registry has yet.
-fn pack_crates(root: &Path, releases: &[&Release], output: &Path) -> Result<()> {
+/// The resolved `cargo package` flags for one crate release.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CargoPackFlags {
+    features: Vec<String>,
+    all_features: bool,
+    no_verify: bool,
+}
+
+/// Resolves effective `cargo package` flags for `release`, letting `packages.<id|name>.cargo` override `publish.cargo`.
+fn resolve_cargo_flags(config: &Config, release: &Release) -> CargoPackFlags {
+    let base = config.publish.cargo.as_ref();
+    let overridden = config
+        .packages
+        .get(&release.package.id)
+        .or_else(|| config.packages.get(&release.package.name))
+        .and_then(|settings| settings.cargo.as_ref());
+    let features =
+        overridden.and_then(|pack| pack.features.clone()).or_else(|| base.map(|cargo| cargo.features.clone())).unwrap_or_default();
+    let all_features = overridden.and_then(|pack| pack.all_features).or_else(|| base.map(|cargo| cargo.all_features)).unwrap_or(false);
+    let no_verify = overridden.and_then(|pack| pack.no_verify).or_else(|| base.map(|cargo| cargo.no_verify)).unwrap_or(false);
+    CargoPackFlags { features, all_features, no_verify }
+}
+
+/// Groups crate releases sharing the same workspace root, target directory and effective pack flags, preserving first-seen order.
+fn group_cargo_batches<'a>(
+    entries: impl IntoIterator<Item = (PathBuf, PathBuf, CargoPackFlags, &'a Release)>,
+) -> Vec<(PathBuf, PathBuf, CargoPackFlags, Vec<&'a Release>)> {
+    let mut batches: Vec<(PathBuf, PathBuf, CargoPackFlags, Vec<&'a Release>)> = Vec::new();
+    for (workspace, target, flags, release) in entries {
+        match batches.iter_mut().find(|(known_workspace, known_target, known_flags, _)| {
+            *known_workspace == workspace && *known_target == target && *known_flags == flags
+        }) {
+            Some((.., members)) => members.push(release),
+            None => batches.push((workspace, target, flags, vec![release])),
+        }
+    }
+    batches
+}
+
+/// Builds the argument list passed to `cargo` when packing a batch of crates that share a workspace and pack flags.
+fn cargo_package_args(workspace: &Path, elsewhere: bool, flags: &CargoPackFlags, packages: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["package".into(), "--allow-dirty".into(), "--manifest-path".into(), workspace.join("Cargo.toml").into_os_string()];
+    if !elsewhere {
+        // Cargo works this out by itself, except on a machine whose configuration puts a mirror in the place of crates.io.
+        args.push("--registry".into());
+        args.push("crates-io".into());
+    }
+    if flags.no_verify {
+        args.push("--no-verify".into());
+    }
+    if flags.all_features {
+        args.push("--all-features".into());
+    }
+    if !flags.features.is_empty() {
+        args.push("--features".into());
+        args.push(flags.features.join(",").into());
+    }
+    for name in packages {
+        args.push("--package".into());
+        args.push((*name).into());
+    }
+    args
+}
+
+/// Packs crates sharing a workspace, target directory and pack flags in one run, because one that needs another of them compiles against that one's new version, which no registry has yet.
+fn pack_crates(root: &Path, config: &Config, releases: &[&Release], output: &Path) -> Result<()> {
     let manifest = |release: &Release| root.join(&release.package.directory).join("Cargo.toml");
-    // Crates of different workspaces have different lockfiles and target directories, so each workspace is a run of its own.
-    let mut workspaces: Vec<(PathBuf, PathBuf, Vec<&Release>)> = Vec::new();
+    // Crates of different workspaces have different lockfiles and target directories, and crates with different flags need separate invocations.
+    let mut entries: Vec<(PathBuf, PathBuf, CargoPackFlags, &Release)> = Vec::new();
     let mut elsewhere = false;
     for release in releases {
         let mut command = Command::new("cargo");
@@ -183,22 +248,13 @@ fn pack_crates(root: &Path, releases: &[&Release], output: &Path) -> Result<()> 
         elsewhere |= packages
             .filter(|package| package.get("name").and_then(Value::as_str) == Some(&release.package.published_name))
             .any(|package| package.get("publish").is_some_and(Value::is_array));
-        match workspaces.iter_mut().find(|(known, ..)| *known == workspace) {
-            Some((.., members)) => members.push(release),
-            None => workspaces.push((workspace, target, vec![release])),
-        }
+        entries.push((workspace, target, resolve_cargo_flags(config, release), release));
     }
-    for (workspace, target, members) in workspaces {
+    for (workspace, target, flags, members) in group_cargo_batches(entries) {
         let mut command = Command::new("cargo");
+        let names: Vec<&str> = members.iter().map(|release| release.package.published_name.as_str()).collect();
         // The new versions are in the working tree and in no commit.
-        command.args(["package", "--allow-dirty", "--manifest-path"]).arg(workspace.join("Cargo.toml"));
-        if !elsewhere {
-            // Cargo works this out by itself, except on a machine whose configuration puts a mirror in the place of crates.io.
-            command.args(["--registry", "crates-io"]);
-        }
-        for release in &members {
-            command.args(["--package", &release.package.published_name]);
-        }
+        command.args(cargo_package_args(&workspace, elsewhere, &flags, &names));
         tool(&mut command)?;
         for release in members {
             let file = format!("{}-{}.crate", release.package.published_name, release.version);
@@ -371,4 +427,156 @@ fn pack_pod(root: &Path, release: &Release, output: &Path) -> Result<()> {
     let file = output.join(format!("{}-{}.podspec.json", release.package.published_name, release.version));
     std::fs::write(file, serde_json::to_vec_pretty(&specification)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semver::Version;
+    use sendforth_core::config::{CargoPack, CargoRegistry, PackageSettings};
+    use sendforth_core::tag::TagFormat;
+    use std::collections::BTreeMap;
+
+    fn release(id: &str, name: &str) -> Release {
+        Release {
+            package: Package {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                published_name: name.to_owned(),
+                ecosystem: Ecosystem::Cargo,
+                directory: format!("crates/{name}"),
+                manifest: Some(format!("crates/{name}/Cargo.toml")),
+                version: Some(Version::new(0, 1, 0)),
+                version_file: Some(format!("crates/{name}/Cargo.toml")),
+                description: None,
+                license: None,
+                private: false,
+                published: true,
+                tag_name: name.to_owned(),
+                tag: TagFormat::try_from("v{version}".to_owned()).unwrap(),
+                group: None,
+                dependencies: BTreeMap::new(),
+            },
+            previous: None,
+            version: Version::new(0, 2, 0),
+            bump: None,
+            tag: format!("{name}-v0.2.0"),
+            causes: Vec::new(),
+            commits: Vec::new(),
+            added: Vec::new(),
+        }
+    }
+
+    fn as_strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
+        args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn resolve_cargo_flags_inherits_workspace_defaults_and_applies_overrides() {
+        let mut config = Config::default();
+        let alpha = release("alpha", "alpha");
+        assert_eq!(resolve_cargo_flags(&config, &alpha), CargoPackFlags::default());
+
+        config.publish.cargo = Some(CargoRegistry {
+            features: vec!["serde".to_owned(), "async".to_owned()],
+            all_features: true,
+            no_verify: true,
+            ..CargoRegistry::default()
+        });
+        assert_eq!(
+            resolve_cargo_flags(&config, &alpha),
+            CargoPackFlags { features: vec!["serde".to_owned(), "async".to_owned()], all_features: true, no_verify: true }
+        );
+
+        let cleared = release("cleared", "cleared");
+        config.packages.insert(
+            "cleared".to_owned(),
+            PackageSettings {
+                cargo: Some(CargoPack { features: Some(Vec::new()), all_features: Some(false), no_verify: None }),
+                ..PackageSettings::default()
+            },
+        );
+        assert_eq!(resolve_cargo_flags(&config, &cleared), CargoPackFlags { features: Vec::new(), all_features: false, no_verify: true });
+
+        let dual = release("cargo:dual", "dual");
+        config.packages.insert(
+            "dual".to_owned(),
+            PackageSettings {
+                cargo: Some(CargoPack { features: Some(vec!["by-name".to_owned()]), ..CargoPack::default() }),
+                ..PackageSettings::default()
+            },
+        );
+        config.packages.insert(
+            "cargo:dual".to_owned(),
+            PackageSettings {
+                cargo: Some(CargoPack { features: Some(vec!["by-id".to_owned()]), no_verify: Some(false), ..CargoPack::default() }),
+                ..PackageSettings::default()
+            },
+        );
+        assert_eq!(
+            resolve_cargo_flags(&config, &dual),
+            CargoPackFlags { features: vec!["by-id".to_owned()], all_features: true, no_verify: false }
+        );
+    }
+
+    #[test]
+    fn group_cargo_batches_splits_by_workspace_target_and_flags() {
+        let a = release("a", "a");
+        let b = release("b", "b");
+        let c = release("c", "c");
+        let d = release("d", "d");
+        let ws = PathBuf::from("/repo");
+        let target = PathBuf::from("/repo/target");
+        let other_target = PathBuf::from("/repo/target-alt");
+        let default_flags = CargoPackFlags::default();
+        let no_verify = CargoPackFlags { no_verify: true, ..CargoPackFlags::default() };
+
+        let batches = group_cargo_batches([
+            (ws.clone(), target.clone(), default_flags.clone(), &a),
+            (ws.clone(), target.clone(), no_verify.clone(), &b),
+            (ws.clone(), target.clone(), default_flags.clone(), &c),
+            (ws.clone(), other_target.clone(), default_flags.clone(), &d),
+        ]);
+        let summary: Vec<(&Path, &Path, &CargoPackFlags, Vec<&str>)> = batches
+            .iter()
+            .map(|(w, t, f, members)| (w.as_path(), t.as_path(), f, members.iter().map(|r| r.package.published_name.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (ws.as_path(), target.as_path(), &default_flags, vec!["a", "c"]),
+                (ws.as_path(), target.as_path(), &no_verify, vec!["b"]),
+                (ws.as_path(), other_target.as_path(), &default_flags, vec!["d"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_package_args_formats_registry_and_pack_flags() {
+        let ws = Path::new("/repo");
+        let manifest = ws.join("Cargo.toml").to_string_lossy().into_owned();
+        let default_args = as_strings(cargo_package_args(ws, false, &CargoPackFlags::default(), &["a", "b"]));
+        assert_eq!(
+            default_args,
+            vec!["package", "--allow-dirty", "--manifest-path", &manifest, "--registry", "crates-io", "--package", "a", "--package", "b"]
+        );
+
+        let flags = CargoPackFlags { features: vec!["one".to_owned(), "two".to_owned()], all_features: true, no_verify: true };
+        let flagged_args = as_strings(cargo_package_args(ws, true, &flags, &["c"]));
+        assert_eq!(
+            flagged_args,
+            vec![
+                "package",
+                "--allow-dirty",
+                "--manifest-path",
+                &manifest,
+                "--no-verify",
+                "--all-features",
+                "--features",
+                "one,two",
+                "--package",
+                "c",
+            ]
+        );
+    }
 }

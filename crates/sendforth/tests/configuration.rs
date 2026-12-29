@@ -215,7 +215,11 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"uploads": {"a": {"kind": "s3", "bucket": "b"}, "b": {"kind": "ftp", "host": "h", "username": "u"}}}),
         json!({"announce": {"channels": {"a": {"kind": "slack"}, "b": {"kind": "telegram", "chat": "@c", "message": "{tag}"}}}}),
         json!({"issues": {"jira": {"url": "https://example.atlassian.net", "project": "A"}}, "release": {"source": {"format": "zip"}}}),
+        json!({"publish": {"cargo": {"features": ["a", "b"], "all_features": true, "no_verify": true}}}),
+        json!({"packages": {"a": {"cargo": {"features": [], "all_features": false, "no_verify": true}}}}),
         json!({"forge": {"kind": "sourcehut"}}),
+        json!({"publish": {"cargo": {"unknown": true}}}),
+        json!({"packages": {"a": {"cargo": {"features": "a"}}}}),
         json!({"uploads": {"a": {"kind": "s3"}}}),
         json!({"uploads": {"a": {"kind": "ssh", "host": "h", "password": "x"}}}),
         // The address is a credential, and has no place in the configuration.
@@ -242,5 +246,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 12);
+    assert_eq!(accepted, 14);
 }

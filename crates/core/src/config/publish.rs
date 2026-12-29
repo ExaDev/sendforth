@@ -44,11 +44,18 @@ pub struct Publish {
 pub struct CargoRegistry {
     /// The address of its sparse index.
     pub index: String,
+    /// Features passed to `cargo package --features` when packing crates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Whether to pass `--all-features` to `cargo package`.
+    pub all_features: bool,
+    /// Whether to pass `--no-verify` to `cargo package`.
+    pub no_verify: bool,
 }
 
 impl Default for CargoRegistry {
     fn default() -> Self {
-        Self { index: "https://index.crates.io".to_owned() }
+        Self { index: "https://index.crates.io".to_owned(), features: Vec::new(), all_features: false, no_verify: false }
     }
 }
 
