@@ -182,7 +182,7 @@ fn on_gitlab() -> (Demo, GitLab) {
         "assets": {"links": []},
     });
     gitlab.state().releases.push(release);
-    gitlab.state().files.push((
+    gitlab.state().add_file((
         900,
         "v1.1.0".to_owned(),
         "sendforth-draft.json".to_owned(),

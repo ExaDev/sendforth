@@ -18,6 +18,7 @@ pub struct State {
     /// The address of the storage that downloads lead to, which is this server under another name.
     storage: String,
     next: u64,
+    packages: std::collections::BTreeMap<String, u64>,
 }
 
 pub struct GitLab {
@@ -71,9 +72,16 @@ impl State {
         self.next
     }
 
-    fn package_file((id, version, name, content): &(u64, String, String, Vec<u8>)) -> Value {
+    pub fn add_file(&mut self, file: (u64, String, String, Vec<u8>)) {
+        // Search results reserve id 1 for my-release-files.
+        let next = u64::try_from(self.packages.len()).unwrap() + 2;
+        self.packages.entry(file.1.clone()).or_insert(next);
+        self.files.push(file);
+    }
+
+    fn package_file(&self, (id, version, name, content): &(u64, String, String, Vec<u8>)) -> Value {
         let digest: String = Sha256::digest(content).iter().map(|byte| format!("{byte:02x}")).collect();
-        json!({"id": id, "package_id": package(version), "file_name": name, "size": content.len(), "file_sha256": digest})
+        json!({"id": id, "package_id": self.packages[version], "file_name": name, "size": content.len(), "file_sha256": digest})
     }
 
     fn answer(&mut self, request: &Request, body: &[u8]) -> (u16, Vec<u8>) {
@@ -154,16 +162,21 @@ impl State {
                 let mut versions: Vec<&String> =
                     self.files.iter().map(|(_, version, ..)| version).filter(|version| *version == wanted).collect();
                 versions.dedup();
-                let own = versions.iter().map(|version| json!({"id": package(version), "name": "release-files", "version": version}));
+                let own =
+                    versions.into_iter().map(|version| json!({"id": self.packages[version], "name": "release-files", "version": version}));
                 list([json!({"id": 1, "name": "my-release-files", "version": wanted})].into_iter().chain(own).collect())
             }
             (Method::Delete, ["packages", id]) => {
-                self.files.retain(|(_, version, ..)| package(version).to_string() != *id);
+                self.files.retain(|(_, version, ..)| self.packages[version].to_string() != *id);
                 (204, Vec::new())
             }
-            (Method::Get, ["packages", id, "package_files"]) => {
-                list(self.files.iter().filter(|(_, version, ..)| package(version).to_string() == *id).map(Self::package_file).collect())
-            }
+            (Method::Get, ["packages", id, "package_files"]) => list(
+                self.files
+                    .iter()
+                    .filter(|(_, version, ..)| self.packages[version].to_string() == *id)
+                    .map(|file| self.package_file(file))
+                    .collect(),
+            ),
             (Method::Delete, ["packages", _, "package_files", file]) => {
                 self.files.retain(|(id, ..)| id.to_string() != *file);
                 (204, Vec::new())
@@ -179,9 +192,8 @@ impl State {
                     return text(400, json!({"error": "package_version is invalid"}));
                 }
                 let file = (self.id(), (*version).to_owned(), (*name).to_owned(), body.to_vec());
-                let answer = Self::package_file(&file);
-                self.files.push(file);
-                text(201, answer)
+                self.add_file(file);
+                text(201, self.package_file(self.files.last().unwrap()))
             }
             (Method::Get, ["issues"]) => {
                 let open = self.issues.iter().filter(|issue| issue["state"] == "opened");
@@ -270,7 +282,13 @@ fn is(number: &Value, part: &str) -> bool {
     number.as_u64() == part.parse().ok()
 }
 
-/// A made-up package id for a version, the same each time.
-fn package(version: &str) -> u64 {
-    version.bytes().fold(1000, |sum, byte| sum + u64::from(byte))
+#[test]
+fn package_ids_distinguish_versions_with_equal_byte_sums() {
+    let mut state = State::default();
+    for (id, version) in [(1, "nightly-ab"), (2, "nightly-ba"), (3, "nightly-ab")] {
+        state.add_file((id, version.to_owned(), id.to_string(), Vec::new()));
+    }
+    let ids: Vec<_> = state.files.iter().map(|file| state.package_file(file)["package_id"].clone()).collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
 }
