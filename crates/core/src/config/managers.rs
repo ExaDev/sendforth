@@ -188,7 +188,7 @@ pub struct Aur {
     /// Who else worked on the package.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub contributors: Vec<String>,
-    /// Packages it needs.
+    /// Packages it needs. A program that is built for glibc gets `glibc` and `libgcc` by itself, and one that holds C++ needs `libstdc++` here too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
     /// Packages that add something, each as `name: what for`.
