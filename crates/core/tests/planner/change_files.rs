@@ -138,3 +138,16 @@ fn a_change_file_leads_through_prereleases_to_the_full_release() {
     // A branch that releases nothing does not either because of a file.
     assert_eq!(main.switch("other").tags(branches), [""; 0]);
 }
+
+#[test]
+fn an_empty_change_file_is_ignored_and_removed_with_the_next_release() {
+    let fixture = two().commit("feat: a", &[("a/x.js", "1"), (".changeset/empty.md", "---\n---\n")]);
+    let plan = fixture.plan("");
+    let a = release(&plan, "@s/a");
+    assert_eq!((a.version.to_string().as_str(), a.causes.as_slice()), ("1.1.0", &[Cause::Commits { bump: Bump::Minor }][..]));
+    assert_eq!(plan.change_files, [".changeset/empty.md"]);
+    let alone = two().commit("chore: nothing", &[(".changeset/empty.md", "---\n---\n")]);
+    let plan = alone.plan("");
+    assert!(plan.releases.is_empty());
+    assert_eq!(plan.change_files, [".changeset/empty.md"]);
+}
