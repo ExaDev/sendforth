@@ -6,6 +6,7 @@ mod affected;
 mod buildable;
 mod change_files;
 mod channels;
+mod downloads;
 mod managers;
 mod notes;
 mod others;

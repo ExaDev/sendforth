@@ -11,6 +11,7 @@ use crate::steps::{Report, Session, StepOutcome};
 use anyhow::{Context as _, Result, bail, ensure};
 use channel::{Announcement, is_uncertain, prepare};
 use sendforth_core::config::{Announcements, Channel};
+use sendforth_core::downloads::apart;
 use sendforth_core::plan::Plan;
 use sendforth_core::template;
 use sendforth_core::unit::Unit;
@@ -150,9 +151,10 @@ fn facts(plan: &Plan, unit: &Unit<'_>, released: Option<&Released>) -> Result<An
         url: page,
         title: String::new(),
         message: String::new(),
-        notes: match released.and_then(|released| released.notes.clone()) {
-            Some(notes) => notes,
-            None => template::notes(plan, unit)?,
+        // Whoever wants the files follows the link to the release, which lists them.
+        notes: match released.and_then(|released| released.notes.as_deref()) {
+            Some(notes) => apart(notes).0,
+            None => apart(&template::notes(plan, unit)?).0,
         },
     };
     announcement.title = announcement.render(&plan.config.announce.title)?;

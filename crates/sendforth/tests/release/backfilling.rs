@@ -98,6 +98,28 @@ fn other_notes_are_replaced_only_when_asked() {
 }
 
 #[test]
+fn a_list_of_downloads_is_neither_other_text_nor_removed() {
+    let demo = history(Demo::new(), "");
+    let list = "## Downloads\n\n### Linux\n\n| | Archive |\n|---|---|\n| x86-64 | [`demo.tar.gz`](https://example.com/demo.tar.gz) |";
+    page(&demo, 1, "v1.1.0", &format!("{GENERATED}\r\n\r\n{list}"));
+    page(&demo, 2, "v1.1.1", &format!("Written by hand.\n\n{list}\n"));
+    page(&demo, 3, "v1.0.0", list);
+    let body = |tag: &str| demo.github.release(tag)["body"].as_str().unwrap().to_owned();
+    let done = demo.ok(&["backfill"]);
+    assert!(done.contains("`--replace` writes over: v1.1.1\n"), "{done}");
+    for (tag, change) in [("v1.1.0", "- read empty input ("), ("v1.0.0", "- start (")] {
+        assert!(body(tag).contains(change) && body(tag).ends_with(&format!("\n\n{list}\n")), "{}", body(tag));
+        assert_eq!(body(tag).matches("## Downloads").count(), 1);
+    }
+    demo.ok(&["backfill", "--replace"]);
+    let notes = body("v1.1.1");
+    assert!(notes.contains("- close the file (") && !notes.contains("by hand") && notes.ends_with(&format!("{list}\n")), "{notes}");
+    demo.github.state().changes.clear();
+    demo.ok(&["backfill", "--replace"]);
+    assert_eq!(demo.github.state().changes, Vec::<String>::new());
+}
+
+#[test]
 fn a_release_on_github_changes_in_nothing_but_its_notes() {
     let demo = described();
     {

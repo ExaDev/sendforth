@@ -19,7 +19,7 @@ fn releases(repository: &Repository, config: &str, since: Option<&Since>) -> Vec
         let plan = archive.plan(&archive.look(tag, &repository.files).unwrap()?, &commits).unwrap();
         let units = plan.units();
         let mut lines: Vec<String> = units[0].commits().iter().rev().map(|entry| entry.message.description.clone()).collect();
-        lines.extend(document(&plan, &units[0]).to_string().lines().filter(|line| line.starts_with("- [b ")).map(str::to_owned));
+        lines.extend(document(&plan, &units[0]).unwrap().to_string().lines().filter(|line| line.starts_with("- [b ")).map(str::to_owned));
         Some((tag.name.clone(), units[0].previous().map(str::to_owned), lines))
     };
     archive.tags(since).iter().filter_map(look).collect()

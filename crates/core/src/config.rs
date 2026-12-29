@@ -450,6 +450,8 @@ pub struct Notes {
     /// Which changed files make a commit appear, when that differs from what makes it release.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_facing: Option<UserFacing>,
+    /// Whether the notes end with a list of the files to install from: a table for each system, with a link to each installer and archive that the builds make, and the install scripts. A changelog never has one. The files of a build whose tool names them itself are not listed.
+    pub downloads: bool,
     /// A file, from the repository's root, with a Jinja template that writes the notes in place of the default. `sendforth schema template` shows what it can use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -470,6 +472,7 @@ impl Default for Notes {
             order: Order::default(),
             group_by_scope: false,
             user_facing: None,
+            downloads: false,
             template: None,
         }
     }

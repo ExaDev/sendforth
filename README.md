@@ -229,6 +229,8 @@ sendforth looks for Maven, Gradle, Dart, CocoaPods and JSR packages only when th
 
 `notes.template` and `changelog.template` name files with [Jinja](https://docs.rs/minijinja/latest/minijinja/syntax/index.html) templates, which write the notes and the changelog's sections in place of the default. `sendforth schema template` shows what they can use.
 
+`notes.downloads = true` ends the notes with a list of the files to install from: a table for each system with its installers and archives, and the install scripts. The changelog never has it, and `backfill` leaves it where it is.
+
 `sendforth backfill` does the same for versions that you released before, with sendforth or without it. It takes the commits of each from the tags, writes the notes that are empty or hold only a link that compares two versions, and adds the sections that your changelog lacks.
 
 ```sh

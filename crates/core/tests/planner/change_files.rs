@@ -18,7 +18,7 @@ fn a_change_file_speaks_for_the_commit_that_adds_it() {
     let plan = fixture.plan("");
     let a = release(&plan, "@s/a");
     assert_eq!((a.version.to_string().as_str(), a.causes.as_slice()), ("1.0.1", &[Cause::ChangeFiles { bump: Bump::Patch }][..]));
-    let notes = document(&plan, &plan.units()[0]).to_string();
+    let notes = document(&plan, &plan.units()[0]).unwrap().to_string();
     assert!(notes.starts_with("## Bug fixes\n\n- Read *empty* input ("), "{notes}");
     assert!(notes.contains("issues/4)") && notes.contains("\n\n  It was refused.\n") && !notes.contains("accept anything"), "{notes}");
     assert_eq!(plan.change_files, [".changeset/one.md"]);
@@ -97,13 +97,13 @@ fn a_file_can_name_a_group_and_a_type() {
     let config = "[groups.all]\nmode = 'fixed'\nmembers = ['*', '@s/*']\n[versioning.types]\nsecurity = 'minor'\n[[notes.sections]]\ntitle = 'Security'\ntypes = ['security']\n";
     let plan = two().commit("chore: x", &[(".changeset/one.md", "---\nall: security\n---\n\n# Rotate keys\n")]).plan(config);
     assert_eq!(plan.releases.iter().map(|release| release.version.to_string()).collect::<Vec<_>>(), ["1.1.0", "1.1.0"]);
-    assert!(document(&plan, &plan.units()[1]).to_string().starts_with("## Security\n\n- Rotate keys ("));
+    assert!(document(&plan, &plan.units()[1]).unwrap().to_string().starts_with("## Security\n\n- Rotate keys ("));
 }
 
 #[test]
 fn a_breaking_change_is_described_once() {
     let plan = two().commit("chore: x", &[(".changeset/one.md", "---\nb: major\n---\n\nDrop v1\n\nUse v2.\n")]).plan("");
-    let notes = document(&plan, &plan.units()[0]).to_string();
+    let notes = document(&plan, &plan.units()[0]).unwrap().to_string();
     assert!(notes.starts_with("## Breaking changes\n\n- Drop v1 (") && notes.matches("Use v2.").count() == 1, "{notes}");
     assert_eq!(notes.matches("Drop v1").count(), 1, "{notes}");
 }
@@ -134,7 +134,7 @@ fn a_change_file_leads_through_prereleases_to_the_full_release() {
     let main = second.tag(&["v2.0.0-beta.2"]).switch("main").take("beta");
     let plan = main.plan(branches);
     assert_eq!((plan.releases[0].tag.as_str(), plan.change_files.as_slice()), ("v2.0.0", &[".changeset/one.md".to_owned()][..]));
-    assert!(document(&plan, &plan.units()[0]).to_string().contains("- Start again ("));
+    assert!(document(&plan, &plan.units()[0]).unwrap().to_string().contains("- Start again ("));
     // A branch that releases nothing does not either because of a file.
     assert_eq!(main.switch("other").tags(branches), [""; 0]);
 }

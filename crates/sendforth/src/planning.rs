@@ -460,7 +460,7 @@ impl Operation for Notes {
         let write = |unit: Unit<'_>| {
             let packages = unit.releases.iter().map(|release| release.package.id.clone()).collect();
             let markdown = template::notes(&plan, &unit)?;
-            Ok(PackageNotes { packages, tag: unit.tag.to_owned(), markdown, notes: notes::document(&plan, &unit) })
+            Ok(PackageNotes { packages, tag: unit.tag.to_owned(), markdown, notes: notes::document(&plan, &unit)? })
         };
         Ok(ReleaseNotes { releases: units.map(write).collect::<Result<_>>()? })
     }

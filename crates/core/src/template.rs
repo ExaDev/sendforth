@@ -1,5 +1,6 @@
 //! Release notes and changelog sections in a form that the repository's own template gives them.
 
+use crate::build::BuildError;
 use crate::changelog::date;
 use crate::config::{Changelog, Section};
 use crate::notes::{self, Document};
@@ -109,6 +110,9 @@ pub enum TemplateError {
     /// It does not parse, or asks for something that does not exist.
     #[error("{0}; `sendforth schema template` shows what a template can use")]
     Failed(#[from] minijinja::Error),
+    /// The name of a file in the list of downloads cannot be written.
+    #[error(transparent)]
+    Build(#[from] BuildError),
     /// A changelog's section would not be found again.
     #[error(
         "{file}: the first line must be a second-level heading that holds the version, such as `## {{{{ version }}}}`, and it is `{line}`"
@@ -127,7 +131,7 @@ pub enum TemplateError {
 ///
 /// Fails when the template cannot be used.
 pub fn notes(plan: &Plan, unit: &Unit<'_>) -> Result<String, TemplateError> {
-    let document = notes::document(plan, unit);
+    let document = notes::document(plan, unit)?;
     let default = document.to_string();
     match &plan.templates.notes {
         Some(template) => template.render(&data(plan, unit, document, default)),

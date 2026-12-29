@@ -97,7 +97,7 @@ pub fn section(settings: &Changelog, plan: &Plan, unit: &Unit<'_>) -> Result<Str
 }
 
 /// The lines outside blocks of code, each with where it starts.
-fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
     let mut in_code = false;
     text.split_inclusive('\n').filter_map(move |line| {

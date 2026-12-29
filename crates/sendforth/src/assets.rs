@@ -11,6 +11,7 @@ use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
+pub(crate) use sendforth_core::build::CHECKSUMS;
 use sendforth_core::build::{Prepared, RECORD, Record};
 use sendforth_core::config::{ArchiveFormat, BuildKind, MovingTag};
 use sendforth_core::filter;
@@ -23,9 +24,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-
-/// The file that lists every asset's checksum.
-pub(crate) const CHECKSUMS: &str = "SHA256SUMS";
 
 /// Attaches files.
 #[derive(Debug)]

@@ -15,6 +15,7 @@ pub mod channel;
 pub mod commit;
 pub mod config;
 pub mod document;
+pub mod downloads;
 pub mod filter;
 pub mod history;
 pub mod image;
