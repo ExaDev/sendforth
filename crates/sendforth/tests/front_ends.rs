@@ -116,6 +116,24 @@ fn an_agent_can_update_only_with_the_configuration_it_was_shown() {
 }
 
 #[test]
+fn an_agent_can_describe_earlier_releases_only_as_it_was_shown() {
+    let directory = repository();
+    std::fs::write(directory.path().join("sendforth.toml"), "[changelog]\n").unwrap();
+    git(directory.path(), &["tag", "v0.1.0"]);
+    let server = Server::new(Context { directory: Some(directory.path().to_owned()), ..Context::default() });
+    let call = |input: Value| server.call("backfill", serde_json::from_value::<Map<String, Value>>(input).unwrap());
+    let file = directory.path().join("CHANGELOG.md");
+    let shown = call(json!({"dry_run": true})).unwrap().value;
+    assert!(shown["steps"][0]["action"].as_str().unwrap().contains("- start"), "{shown}");
+    assert!(!file.exists());
+    // Another range is another change.
+    let refused = call(json!({"since": "2020-01-01"})).unwrap_err().to_string();
+    assert!(refused.contains("call it with `dry_run` first") && !file.exists(), "{refused}");
+    call(json!({})).unwrap();
+    assert!(std::fs::read_to_string(file).unwrap().contains("- start"));
+}
+
+#[test]
 fn an_mcp_client_lists_and_calls_the_tools() {
     let directory = repository();
     let mut server = Command::new(env!("CARGO_BIN_EXE_sendforth"))

@@ -10,6 +10,7 @@ mod managers;
 mod notes;
 mod others;
 mod packages;
+mod past;
 mod publishable;
 mod rewrite;
 mod support;

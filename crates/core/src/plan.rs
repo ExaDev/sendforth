@@ -6,6 +6,7 @@ use crate::channel::{ChannelError, DEFAULT, Place, Standing, Tip, Track, TrackKi
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
 use crate::config::{CommitMode, Config, FirstRelease, ForgeKind, Group, Level, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
+use crate::manifest::Files;
 use crate::packages::{Package, Packages, PackagesError};
 use crate::plugin::{AddedNotes, BumpRequest, Participant};
 use crate::tag::TagFormat;
@@ -16,6 +17,8 @@ use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+pub mod past;
 
 /// What a commit message says to keep GitHub from running workflows for it.
 const SKIPS_CI: &[&str] = &["[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"];
@@ -119,6 +122,9 @@ pub struct Plan {
     /// The plugins, in the order of the configuration's `plugins`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Participant>,
+    /// The tags of releases that have no page on the forge, so that nothing links to one. A plan of what to release has none, because its releases get their pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without_page: Vec<String>,
     /// The templates of the notes and the changelog.
     #[serde(default, skip_serializing_if = "Templates::is_empty")]
     pub templates: Templates,
@@ -160,6 +166,35 @@ impl Release {
 }
 
 impl Plan {
+    /// A plan for the head of `repository` that releases nothing.
+    #[must_use]
+    pub fn empty(repository: &Repository, config: &Config) -> Self {
+        Self {
+            format: FORMAT,
+            purpose: Purpose::Release,
+            repository: repository.name.clone(),
+            url: repository.url.clone(),
+            forge: repository.forge,
+            branch: repository.branch.clone(),
+            track: None,
+            head: repository.head.clone(),
+            time: repository.time,
+            releases: Vec::new(),
+            proposed: false,
+            unpublished: Vec::new(),
+            promotions: Vec::new(),
+            unchanged: Vec::new(),
+            jobs: Vec::new(),
+            change_files: Vec::new(),
+            warnings: Vec::new(),
+            plugins: Vec::new(),
+            without_page: Vec::new(),
+            templates: Templates::default(),
+            config_file: None,
+            config: config.clone(),
+        }
+    }
+
     /// The last release of each package that does not release now. Where the manifests in the repository do not hold the versions, a package that needs one of these takes its version from here.
     #[must_use]
     pub fn standing(&self) -> Vec<Release> {
@@ -494,7 +529,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     let standing = Standing::find(config, repository)?;
     let place = standing.place();
     let listed = !matches!(standing, Standing::Unlisted);
-    let pending = Pending::read(repository, config, &packages)?;
+    let pending = Pending::read(&repository.files, config, &packages)?;
 
     let mut warnings = Vec::new();
     let mut states: BTreeMap<&str, State<'_>> = BTreeMap::new();
@@ -545,21 +580,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     }
     let versions = versions(config, place, &packages.groups, &states, &mut warnings)?;
     let mut plan = Plan {
-        format: FORMAT,
-        purpose: Purpose::Release,
-        repository: repository.name.clone(),
-        url: repository.url.clone(),
-        forge: repository.forge,
-        branch: repository.branch.clone(),
         track: place.map(|place| place.track.clone()),
-        head: repository.head.clone(),
-        time: repository.time,
-        releases: Vec::new(),
-        proposed: false,
-        unpublished: Vec::new(),
-        promotions: Vec::new(),
-        unchanged: Vec::new(),
-        jobs: Vec::new(),
         // The full release that follows the prereleases needs their change files too.
         change_files: if place.is_some_and(|place| place.track.kind == TrackKind::Prerelease) {
             Vec::new()
@@ -567,10 +588,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             pending.done(&states, config.commit.mode == CommitMode::PullRequest)
         },
         warnings,
-        plugins: Vec::new(),
-        templates: Templates::default(),
-        config_file: None,
-        config: config.clone(),
+        ..Plan::empty(repository, config)
     };
     for package in &packages.ordered {
         let Some(state) = states.remove(package.id.as_str()) else { continue };
@@ -687,12 +705,12 @@ struct Pending {
 }
 
 impl Pending {
-    fn read(repository: &Repository, config: &Config, packages: &Packages) -> Result<Self, PlanError> {
+    fn read(there: &Files, config: &Config, packages: &Packages) -> Result<Self, PlanError> {
         let mut files = Vec::new();
         if !config.change_files.enabled {
             return Ok(Self { files });
         }
-        for (path, text) in repository.files.iter().filter(|(path, _)| change_file::is_change_file(path)) {
+        for (path, text) in there.iter().filter(|(path, _)| change_file::is_change_file(path)) {
             let change = change_file::parse(path, text.as_deref().unwrap_or_default())?;
             let mut effects: BTreeMap<String, Effect> = BTreeMap::new();
             for (name, effect) in &change.targets {

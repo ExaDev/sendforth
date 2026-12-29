@@ -5,6 +5,7 @@ use crate::notes;
 use crate::plan::Plan;
 use crate::template::{self, TemplateError};
 use crate::unit::Unit;
+use semver::Version;
 
 /// The day a time falls on in UTC, as `2026-01-31`.
 #[must_use]
@@ -45,10 +46,46 @@ pub fn timestamp(seconds: i64) -> String {
 /// Fails when the template of the plan cannot be used.
 pub fn add(settings: &Changelog, plan: &Plan, unit: &Unit<'_>, existing: Option<&str>) -> Result<String, TemplateError> {
     let existing = existing.unwrap_or_default();
-    let version = unit.version.to_string();
-    if existing.lines().any(|line| is_heading(line, &version)) {
+    if holds(existing, unit.version) {
         return Ok(existing.to_owned());
     }
+    let section = section(settings, plan, unit)?;
+    let first = lines(existing).find(|(_, line)| line.starts_with("## ") || heading(line).is_some()).map(|(at, _)| at);
+    Ok(put(settings, existing, &section, first))
+}
+
+/// The changelog `existing` with `section`, which is that of `version`, above the first older one, or at the end when every other one is newer.
+#[must_use]
+pub fn insert(settings: &Changelog, existing: &str, section: &str, version: &Version) -> String {
+    let older = lines(existing).find(|(_, line)| heading(line).is_some_and(|other| other < *version)).map(|(at, _)| at);
+    // Definitions of links stand below every section.
+    let end = || {
+        let mut below = None;
+        for (at, line) in lines(existing).filter(|(_, line)| !line.trim().is_empty()) {
+            below = if line.starts_with('[') && line.contains("]: ") { below.or(Some(at)) } else { None };
+        }
+        below
+    };
+    put(settings, existing, section, older.or_else(end))
+}
+
+/// Whether a changelog has a section for this version.
+#[must_use]
+pub fn holds(existing: &str, version: &Version) -> bool {
+    let text = version.to_string();
+    lines(existing).any(|(_, line)| is_heading(line, &text) || heading(line).as_ref() == Some(version))
+}
+
+/// The section of `unit`, which starts with a heading that holds the version.
+///
+/// # Errors
+///
+/// Fails when the template of the plan cannot be used.
+pub fn section(settings: &Changelog, plan: &Plan, unit: &Unit<'_>) -> Result<String, TemplateError> {
+    if let Some(section) = template::section(settings, plan, unit)? {
+        return Ok(section);
+    }
+    let version = unit.version;
     let mut document = notes::document_with(plan, unit, settings.sections.as_deref().unwrap_or(&plan.config.notes.sections));
     let title = match document.compare.take() {
         Some(compare) => format!("## [{version}]({compare}) ({})", date(plan.time)),
@@ -56,21 +93,46 @@ pub fn add(settings: &Changelog, plan: &Plan, unit: &Unit<'_>, existing: Option<
     };
     document.preamble = None;
     let body = document.markdown(3);
-    let default = if body.is_empty() { format!("{title}\n") } else { format!("{title}\n\n{body}") };
-    let section = template::section(settings, plan, unit)?.unwrap_or(default);
-    let start = existing.split_inclusive('\n').scan(0, |at, line| {
-        let start = *at;
-        *at += line.len();
-        Some((start, line))
-    });
-    let first = start.into_iter().find(|(_, line)| line.starts_with("## ")).map(|(at, _)| at);
+    Ok(if body.is_empty() { format!("{title}\n") } else { format!("{title}\n\n{body}") })
+}
+
+/// The lines outside blocks of code, each with where it starts.
+fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = 0;
+    let mut in_code = false;
+    text.split_inclusive('\n').filter_map(move |line| {
+        let start = at;
+        at += line.len();
+        let is_fence = line.trim_start().starts_with("```");
+        in_code ^= is_fence;
+        (!in_code && !is_fence).then_some((start, line))
+    })
+}
+
+/// The version whose section starts with this line. Some tools give a section a heading of the first or the third level by how large the release is, and then the version is the first word of it.
+fn heading(line: &str) -> Option<Version> {
+    let text = line.trim_start_matches('#');
+    if !text.starts_with(' ') {
+        return None;
+    }
+    let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))).filter(|word| !word.is_empty());
+    let mut versions = words.map(|word| Version::parse(word.trim_start_matches('v')).ok());
+    match line.len() - text.len() {
+        1 | 3 => versions.next().flatten(),
+        2 => versions.flatten().next(),
+        _ => None,
+    }
+}
+
+/// The changelog with `section` at a place in it, or at its end.
+fn put(settings: &Changelog, existing: &str, section: &str, at: Option<usize>) -> String {
     // The new lines end as the others in the file do.
     let own = |text: String| if existing.contains("\r\n") { text.replace('\n', "\r\n") } else { text };
-    Ok(match first.and_then(|at| existing.split_at_checked(at)) {
+    match at.and_then(|at| existing.split_at_checked(at)) {
         Some((head, older)) => format!("{head}{}{older}", own(format!("{section}\n"))),
         None if existing.trim().is_empty() => format!("{}\n\n{section}", settings.title),
         None => format!("{}{}", existing.trim_end(), own(format!("\n\n{section}"))),
-    })
+    }
 }
 
 #[cfg(test)]

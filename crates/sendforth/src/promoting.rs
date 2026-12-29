@@ -33,6 +33,7 @@ pub(crate) fn on_forge(forge: &dyn Forge, git: &Git, plan: &Plan, report: &mut R
             body: published.body.clone(),
             prerelease,
             latest: track.is_default() && is_newest(git, plan, &release.package, &release.version)?,
+            released: None,
         };
         report.act(action, || forge.update(&published, &content, published.draft))?;
     }

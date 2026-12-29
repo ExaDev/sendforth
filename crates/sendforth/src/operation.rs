@@ -169,6 +169,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::tapping::Tap>(),
     define::<crate::updating::MakeUpdates>(),
     define::<crate::announcing::Announce>(),
+    define::<crate::backfilling::Backfill>(),
     define::<crate::following::Status>(),
     define::<crate::tracking::ListIssues>(),
     define::<crate::tracking::Start>(),

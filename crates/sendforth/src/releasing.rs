@@ -9,7 +9,7 @@ use clap::Args;
 use schemars::JsonSchema;
 use semver::Version;
 use sendforth_core::channel::{Track, TrackKind};
-use sendforth_core::config::{Checksums, CommitMode, CommitPer, Ecosystem, MovingTag};
+use sendforth_core::config::{Changelog, Checksums, CommitMode, CommitPer, Ecosystem, MovingTag};
 use sendforth_core::manifest::Files;
 use sendforth_core::packages::Package;
 use sendforth_core::plan::{Plan, Release};
@@ -78,6 +78,29 @@ fn committed_files(git: &Git, plan: &Plan, files: &Files) -> Result<Files> {
     Ok(there)
 }
 
+/// The changelog of the package in `directory`, from the repository's root.
+pub(crate) fn changelog_path(settings: &Changelog, directory: &str) -> Result<String> {
+    manifest::join(directory, &settings.file).with_context(|| format!("`{}` is outside the repository", settings.file))
+}
+
+/// The text of a file in the working tree, or `None` when it is not there.
+pub(crate) fn existing(git: &Git, path: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(git.directory().join(path)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("{path} cannot be read")),
+    }
+}
+
+/// Writes a file of the working tree, whose directory need not exist.
+pub(crate) fn write(git: &Git, path: &str, text: &str) -> Result<()> {
+    let full = git.directory().join(path);
+    if let Some(directory) = full.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    Ok(std::fs::write(full, text)?)
+}
+
 /// The changelog files for `units`, each with its new text.
 fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<String, String>> {
     let Some(settings) = &plan.config.changelog else { return Ok(BTreeMap::new()) };
@@ -87,14 +110,10 @@ fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<Str
             [release] => release.package.directory.as_str(),
             _ => "",
         };
-        let path = manifest::join(directory, &settings.file).with_context(|| format!("`{}` is outside the repository", settings.file))?;
+        let path = changelog_path(settings, directory)?;
         let existing = match written.remove(&path) {
             Some(text) => Some(text),
-            None => match std::fs::read_to_string(git.directory().join(&path)) {
-                Ok(text) => Some(text),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error).with_context(|| format!("{path} cannot be read")),
-            },
+            None => existing(git, &path)?,
         };
         let text = changelog::add(settings, plan, unit, existing.as_deref())?;
         written.insert(path, text);
@@ -172,12 +191,7 @@ fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTre
             written.extend((committed(&git, &path) != Some(text)).then_some(path));
             continue;
         }
-        session.report.act(format!("add the new section to {path}"), || {
-            if let Some(directory) = full.parent() {
-                std::fs::create_dir_all(directory)?;
-            }
-            Ok(std::fs::write(&full, text)?)
-        })?;
+        session.report.act(format!("add the new section to {path}"), || write(&git, &path, &text))?;
         written.insert(path);
     }
     // A file can wait for several packages, so the commit for the last of them removes it.
@@ -302,7 +316,8 @@ pub(crate) fn content(plan: &Plan, unit: &Unit<'_>, latest: bool) -> Result<Cont
         title = format!("{} {version}", unit.name);
         body.push_str(&format!("\nBuilt from {}.\n", plan.head));
     }
-    Ok(Content { tag: unit.tag.to_owned(), commit: plan.head.clone(), title, body, prerelease: is_for_some(plan, unit.version), latest })
+    let prerelease = is_for_some(plan, unit.version);
+    Ok(Content { tag: unit.tag.to_owned(), commit: plan.head.clone(), title, body, prerelease, latest, released: None })
 }
 
 /// Whether `release` only opens a pull request for this plan, which is so in the `pull-request` mode until the versions and the changelogs are on the branch.

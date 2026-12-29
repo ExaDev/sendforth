@@ -225,6 +225,15 @@ sendforth looks for Maven, Gradle, Dart, CocoaPods and JSR packages only when th
 
 `notes.template` and `changelog.template` name files with [Jinja](https://docs.rs/minijinja/latest/minijinja/syntax/index.html) templates, which write the notes and the changelog's sections in place of the default. `sendforth schema template` shows what they can use.
 
+`sendforth backfill` does the same for versions that you released before, with sendforth or without it. It takes the commits of each from the tags, writes the notes that are empty or hold only a link that compares two versions, and adds the sections that your changelog lacks.
+
+```sh
+sendforth backfill --since v1.4.0 --dry-run   # show the notes and the sections, and change nothing
+sendforth backfill --since v1.4.0             # write them
+```
+
+`--replace` also writes over notes that say something else, and `--create` makes a page for each tag that has none. Tags, files and titles stay as they are, and so does which release is the latest. The changelog is changed in your working tree for you to commit.
+
 ### Hooks and plugins
 
 A hook is a shell command at a point of a release. All it can say is that it worked or failed.
