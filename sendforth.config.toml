@@ -43,6 +43,16 @@ files = ["LICENSE", "README.md"]
 
 [build.sendforth.install_scripts]
 
+# No certificate signs these two.
+[build.sendforth.macos]
+formats = ["pkg"]
+identifier = "io.exadev.sendforth"
+
+[build.sendforth.windows.msi]
+# Windows knows every version of the program by it, so it never changes.
+upgrade_code = "392e4606-d751-4e85-996c-4e5c0771633c"
+manufacturer = "ExaDev"
+
 [build.sendforth.linux]
 formats = ["deb", "rpm", "apk"]
 maintainer = "ExaDev <noreply@github.com>"
