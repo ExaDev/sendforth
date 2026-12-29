@@ -46,10 +46,7 @@ impl Manager for Aur {
         let mut depends = self.depends.clone();
         if archives.iter().any(|(job, _)| job.build.kind != BuildKind::Go && job.target.triple.contains("gnu")) {
             depends.extend(
-                ["glibc", "gcc-libs"]
-                    .iter()
-                    .filter(|needed| !self.depends.iter().any(|name| name == *needed))
-                    .map(|name| (*name).to_owned()),
+                ["glibc", "libgcc"].iter().filter(|needed| !self.depends.iter().any(|name| name == *needed)).map(|name| (*name).to_owned()),
             );
         }
         let own = || vec![plain(name).to_owned()];
