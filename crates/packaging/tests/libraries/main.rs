@@ -520,5 +520,9 @@ let package = Package(
         commit(origin.path(), &format!("v{}", version()));
         redirect(&mut swift, &address, origin.path());
     }
-    run(swift.args(["run", "demo"]).arg(repository().path()).current_dir(scratch.path()));
+    let repository = repository();
+    let output = swift.args(["run", "demo"]).arg(repository.path()).current_dir(scratch.path()).output().unwrap();
+    let said = [output.stdout, output.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+    assert!(output.status.success(), "{said}");
+    assert!(!said.contains("built for newer"), "the library needs a newer macOS than the package says: {said}");
 }
