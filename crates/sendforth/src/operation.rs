@@ -178,6 +178,7 @@ pub const ALL: &[Definition] = &[
     define::<crate::converting::Init>(),
     define::<crate::skill::WriteSkill>(),
     define::<crate::checking::Check>(),
+    define::<crate::checking::CheckChanges>(),
     define::<crate::checking::CheckMessage>(),
     define::<crate::checking::Resolve>(),
     define::<crate::checking::ShowSchema>(),

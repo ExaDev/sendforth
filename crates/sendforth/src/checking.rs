@@ -9,10 +9,11 @@ use anyhow::{Context as _, Result, ensure};
 use clap::{Args, ValueEnum};
 use schemars::JsonSchema;
 use sendforth_core::buildable;
+use sendforth_core::change_file;
 use sendforth_core::commit::Parser;
 use sendforth_core::config::Config;
 use sendforth_core::filter;
-use sendforth_core::packages::Package;
+use sendforth_core::packages::{Package, Packages};
 use sendforth_core::plan::Plan;
 use sendforth_core::plugin::Protocol;
 use sendforth_core::publishable::{go_versions, obstacles};
@@ -20,7 +21,7 @@ use sendforth_core::tap::{TapError, assumed_assets, deliveries};
 use sendforth_core::template::TemplateData;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
@@ -120,6 +121,119 @@ fn taps(plan: &Plan) -> Option<Problem> {
     };
     let subject = plan.config_file.clone().unwrap_or_else(|| "taps".to_owned());
     written().err().map(|error| Problem { subject, message: error.to_string() })
+}
+
+/// Validates that a pull request's changed packages have change files.
+#[derive(Debug)]
+pub struct CheckChanges;
+
+/// What `check-changes` takes.
+#[derive(Clone, Debug, Args, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesInput {
+    /// The branch or commit that the change is compared with, such as `origin/main`. What happened there since does not count.
+    #[arg(long, value_name = "REVISION")]
+    base: String,
+}
+
+impl Operation for CheckChanges {
+    const NAME: &'static str = "check-changes";
+    const ABOUT: &'static str = "Check that a pull request's changed packages have change files";
+    const EFFECT: Effect = Effect::Read;
+    type Input = ChangesInput;
+    type Output = Findings;
+
+    fn run(input: ChangesInput, context: &Context) -> Result<Findings> {
+        let (git, loaded) = context.open()?;
+        if !loaded.config.change_files.enabled {
+            return Ok(Findings {
+                checked: vec!["change files".to_owned()],
+                problems: Vec::new(),
+                notes: vec!["`change_files.enabled` is off, so no change file is required or checked".to_owned()],
+            });
+        }
+        git.ensure_whole()?;
+        let changed = git.changed_since(&input.base, "HEAD")?;
+        if changed.is_empty() {
+            return Ok(Findings {
+                checked: vec!["0 changed package(s)".to_owned(), "0 change file(s)".to_owned()],
+                problems: Vec::new(),
+                notes: Vec::new(),
+            });
+        }
+        let files = git.files("HEAD")?;
+        let repository_name = git.name(git.address().as_deref())?;
+        let known = Packages::find(&loaded.config, &repository_name, &files)?;
+        let affected = sendforth_core::packages::affected(&loaded.config, &repository_name, &files, &changed)?;
+        let changed_packages: BTreeMap<&str, &Package> = affected
+            .iter()
+            .filter(|found| found.changed)
+            .flat_map(|found| {
+                let directory = if found.directory == "." { "" } else { found.directory.as_str() };
+                known.ordered.iter().filter(move |package| {
+                    package.id == found.package || (package.directory == directory && package.ecosystem == found.ecosystem)
+                })
+            })
+            .map(|package| (package.id.as_str(), package))
+            .collect();
+        let known_names: Vec<&str> =
+            known.ordered.iter().map(|package| package.id.as_str()).chain(known.groups.keys().map(String::as_str)).collect();
+        let mut problems = Vec::new();
+        let mut notes = Vec::new();
+        let mut covered = BTreeSet::new();
+        let mut empty_file = None;
+        let mut checked_files = 0usize;
+        for path in changed.iter().filter(|path| change_file::is_change_file(path)) {
+            let Some(content) = files.get(path) else { continue };
+            checked_files += 1;
+            let parsed = match change_file::parse(path, content.as_deref().unwrap_or_default()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    problems.push(Problem { subject: path.clone(), message: error.to_string() });
+                    continue;
+                }
+            };
+            if parsed.targets.is_empty() {
+                empty_file.get_or_insert(path.as_str());
+                continue;
+            }
+            for name in parsed.targets.keys() {
+                match known.named(name) {
+                    Some(ids) => covered.extend(ids),
+                    None => problems.push(Problem {
+                        subject: path.clone(),
+                        message: format!(
+                            "names `{name}`, which is neither a package that is released here nor a group; the known names are {}",
+                            known_names.join(", ")
+                        ),
+                    }),
+                }
+            }
+        }
+        if let Some(empty_file) = empty_file {
+            if !changed_packages.is_empty() {
+                notes.push(format!("{empty_file} marks this change as needing no release note"));
+            }
+        } else {
+            for id in changed_packages.keys().filter(|id| !covered.contains(**id)) {
+                problems.push(Problem {
+                    subject: (*id).to_owned(),
+                    message:
+                        "changed without a change file; run `sendforth change` (or `sendforth change --empty` if no release note is needed)"
+                            .to_owned(),
+                });
+            }
+        }
+        Ok(Findings {
+            checked: vec![format!("{} changed package(s)", changed_packages.len()), format!("{checked_files} change file(s)")],
+            problems,
+            notes,
+        })
+    }
+
+    fn passed(output: &Findings) -> bool {
+        output.passed()
+    }
 }
 
 /// Validates commit messages.

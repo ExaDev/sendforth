@@ -741,11 +741,11 @@ impl Pending {
             let change = change_file::parse(path, text.as_deref().unwrap_or_default())?;
             let mut effects: BTreeMap<String, Effect> = BTreeMap::new();
             for (name, effect) in &change.targets {
-                for id in named(packages, name).ok_or_else(|| unknown(packages, path, name))? {
+                for id in packages.named(name).ok_or_else(|| unknown(packages, path, name))? {
                     let mut effect = effect.clone();
                     let mut causes = Vec::new();
                     for cause in &effect.caused_by {
-                        causes.extend(named(packages, cause).ok_or_else(|| unknown(packages, path, cause))?);
+                        causes.extend(packages.named(cause).ok_or_else(|| unknown(packages, path, cause))?);
                     }
                     effect.caused_by = causes;
                     effects.insert(id, effect);
@@ -771,22 +771,6 @@ impl Pending {
         let is_done = |path: &str| !states.values().any(|state| waits(state, path));
         self.files.iter().map(|(path, ..)| path).filter(|path| is_done(path)).cloned().collect()
     }
-}
-
-/// The ids of the packages that a change file means by `name`, or `None` when there is none.
-fn named(packages: &Packages, name: &str) -> Option<Vec<String>> {
-    let own = |package: &&Package| package.id == name || package.name == name || package.published_name == name;
-    let mut found: Vec<String> = packages.ordered.iter().filter(own).map(|package| package.id.clone()).collect();
-    if found.is_empty() {
-        found = match (packages.groups.get(name), packages.ordered.as_slice()) {
-            (Some(Group::Follows { leader, members }), _) => std::iter::once(leader).chain(members).cloned().collect(),
-            (Some(group), _) => group.members().to_vec(),
-            // What knope calls the only package of a repository.
-            (None, [only]) if name == "default" => vec![only.id.clone()],
-            _ => return None,
-        };
-    }
-    Some(found)
 }
 
 fn unknown(packages: &Packages, file: &str, name: &str) -> PlanError {

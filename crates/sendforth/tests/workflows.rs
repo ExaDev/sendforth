@@ -147,6 +147,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("identity", "is for a program that prints its own version, and Cargo gives this one that"),
     ("affected", "chooses the jobs of a repository that tests its packages apart, and one job tests all of this one"),
     ("change", "writes down what a person changed"),
+    ("check-changes", "checks pull requests for change files, and this repository releases from commits alone"),
     ("status", "follows a workflow from outside it"),
     ("deliver", "copies files to servers, and this repository's are on GitHub alone"),
     ("announce", "tells people in channels, and this repository has none"),
