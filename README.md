@@ -13,8 +13,12 @@
 | Scoop | `scoop bucket add sendforth https://github.com/ExaDev/sendforth && scoop install sendforth/sendforth` |
 | GitHub Actions | `- uses: ExaDev/sendforth@v0` |
 | Cargo | `cargo install sendforth --locked` |
-| Debian, Fedora and Alpine | The `.deb`, `.rpm` and `.apk` files of a [release](https://github.com/ExaDev/sendforth/releases). They are not signed. |
+| Linux and macOS, without a package manager | `curl -fsSL https://github.com/ExaDev/sendforth/releases/latest/download/install.sh \| sh` |
+| Windows, without a package manager | `irm https://github.com/ExaDev/sendforth/releases/latest/download/install.ps1 \| iex` |
+| Debian, Fedora, Alpine, macOS and Windows | The `.deb`, `.rpm`, `.apk`, `.pkg` and `.msi` files of a [release](https://github.com/ExaDev/sendforth/releases). They are not signed, and macOS and Windows warn about theirs. |
 | Any other | The archive for your platform from a [release](https://github.com/ExaDev/sendforth/releases). |
+
+The scripts install for you alone: into `~/.local/bin`, or `%LOCALAPPDATA%\Programs\sendforth` on Windows. `SENDFORTH_INSTALL_DIR` names another directory. They check the program before they unpack it, and change no settings.
 
 `gh attestation verify <file> --repo ExaDev/sendforth` shows that a file of a release was built by this repository's workflow.
 

@@ -217,6 +217,18 @@ jobs:
           brew install exadev/sendforth/sendforth
           brew test exadev/sendforth/sendforth
           test "sendforth ${TAG#v}" = "$("$(brew --prefix)/bin/sendforth" --version)"
+          # On an Intel Mac, Homebrew and the installer put the program in the same place.
+          brew uninstall exadev/sendforth/sendforth
+          if [ "$RUNNER_ARCH" = ARM64 ]; then processor=aarch64; else processor=x86_64; fi
+          curl --fail --location --output sendforth.pkg "https://github.com/ExaDev/sendforth/releases/download/$TAG/sendforth-$TAG-$processor-apple-darwin.pkg"
+          sudo installer -pkg sendforth.pkg -target /
+          test "sendforth ${TAG#v}" = "$(/usr/local/bin/sendforth --version)"
+          /usr/local/bin/sendforth plan --directory source
+      - if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://github.com/ExaDev/sendforth/releases/latest/download/install.sh | sh
+          test "sendforth ${TAG#v}" = "$(~/.local/bin/sendforth --version)"
+          ~/.local/bin/sendforth plan --directory source
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -226,6 +238,21 @@ jobs:
           scoop bucket add sendforth https://github.com/ExaDev/sendforth
           scoop install sendforth/sendforth
           if ((& "$HOME\scoop\shims\sendforth.exe" --version) -ne "sendforth $($env:TAG.Substring(1))") { exit 1 }
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $processor = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+          Invoke-WebRequest "https://github.com/ExaDev/sendforth/releases/download/$env:TAG/sendforth-$env:TAG-$processor-pc-windows-msvc.msi" -OutFile sendforth.msi
+          # It returns before it is done unless something waits for it.
+          $installer = Start-Process msiexec -ArgumentList '/i', "$PWD\sendforth.msi", '/qn', '/norestart' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { exit 1 }
+          powershell -NoProfile -Command 'irm https://github.com/ExaDev/sendforth/releases/latest/download/install.ps1 | iex'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($program in "$env:ProgramFiles\sendforth\sendforth.exe", "$env:LOCALAPPDATA\Programs\sendforth\sendforth.exe") {
+            if ((& $program --version) -ne "sendforth $($env:TAG.Substring(1))") { exit 1 }
+            & $program plan --directory source
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - if: runner.os == 'Linux'
         run: |
           curl --fail --location --remote-name "https://github.com/ExaDev/sendforth/releases/download/$TAG/sendforth_${TAG#v}_$(dpkg --print-architecture).deb"
