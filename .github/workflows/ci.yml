@@ -61,7 +61,7 @@ jobs:
         run: dotnet tool install --global wix --version 5.0.2
       # Publishes a wheel, installs an Ansible collection, checks signatures, runs container images, releases to forges and other servers in containers, and pushes over SSH.
       - if: runner.os == 'Linux'
-        run: pipx install maturin==1.16.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy signing listing imaging forges delivering announcing tapping
+        run: pipx install maturin==1.17.0 && python3 -m venv ~/ansible && ~/ansible/bin/pip install --quiet ansible-core==2.21.7 && PATH="$HOME/ansible/bin:$PATH" cargo test --package sendforth --test release --locked -- --ignored publishing galaxy signing listing imaging forges delivering announcing tapping
       # Installs the signed installers of the runner's own system.
       - if: runner.os != 'Linux'
         run: cargo test --package sendforth --test release --locked -- --ignored installing
@@ -158,7 +158,7 @@ jobs:
           ln -s ~/tools/zig/zig bin/zig
           echo ~/tools/bin >> "$GITHUB_PATH"
           echo "GRAALVM_HOME=$HOME/tools/graalvm" >> "$GITHUB_ENV"
-          npm install --global --force --silent bun@1.5.0 deno@2.9.9 pnpm@12.30.1 @yarnpkg/cli-dist@4.19.0
+          npm install --global --force --silent bun@1.5.0 deno@2.9.10 pnpm@12.30.1 @yarnpkg/cli-dist@4.19.0
           pipx install poetry==2.5.3 && pipx install uv==0.14.0
           sudo apt-get update --quiet && sudo apt-get install --yes --quiet fakeroot makeself rpm upx-ucl zlib1g-dev
       - run: cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored building updating
