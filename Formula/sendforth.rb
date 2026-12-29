@@ -1,28 +1,28 @@
 class Sendforth < Formula
   desc "Release your repository: versions from commits, tags, GitHub releases, registries, Homebrew and Scoop"
   homepage "https://github.com/ExaDev/sendforth"
-  version "0.3.0"
+  version "0.3.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.0/sendforth-v0.3.0-aarch64-apple-darwin.tar.gz"
-      sha256 "e9d14d6e7646bf54b9176d6c7a8772064cb69361cd4aefe458663911cfe47a79"
+      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.1/sendforth-v0.3.1-aarch64-apple-darwin.tar.gz"
+      sha256 "4b1f6c0fff030c5ed72cd666836862d18abed209b6562dc7c3481bcd9ec7a865"
     end
     on_intel do
-      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.0/sendforth-v0.3.0-x86_64-apple-darwin.tar.gz"
-      sha256 "00492de09dbadce6476b6435c773bee94f12ac58abe276a8c7ecc0f01538ead2"
+      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.1/sendforth-v0.3.1-x86_64-apple-darwin.tar.gz"
+      sha256 "7ceae7c7868a6db60451d7a65cbe57d13de9fe63f5d18be234a98875d6ba74fa"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.0/sendforth-v0.3.0-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "46c8bc42ad813a3ccf051abc23ff192a6fa4d3396e201cc35e6312d2a1be06f6"
+      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.1/sendforth-v0.3.1-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "dd4ea7cca50c162088ee27146c40ac6f5f9441575a33965c0d77d267ccd29d06"
     end
     on_intel do
-      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.0/sendforth-v0.3.0-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "f3a481cd7139308e96736b42f01d13f114212f240203bc2075dcfccc7c24a00a"
+      url "https://github.com/ExaDev/sendforth/releases/download/v0.3.1/sendforth-v0.3.1-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "bbdc99fa786a4f354847f9e71180db811c5286198a28cbff2fa49f3609bc1587"
     end
   end
 
