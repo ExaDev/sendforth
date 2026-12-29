@@ -62,6 +62,19 @@ pub struct Repository {
     /// What plugins add to the notes.
     #[serde(default)]
     pub added: Vec<AddedNotes>,
+    /// Breaking changes that `cargo-semver-checks` found in Rust library crates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semver_breaking: Vec<SemverBreaking>,
+}
+
+/// A breaking change that `cargo-semver-checks` found in a Rust library crate's public API.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SemverBreaking {
+    /// The package's id.
+    pub package: String,
+    /// The report written by `cargo-semver-checks`.
+    pub report: String,
 }
 
 impl Repository {
@@ -283,6 +296,8 @@ pub enum Cause {
         /// Its reason.
         reason: String,
     },
+    /// The package's public API has breaking changes compared with its last release.
+    ApiBreaking,
 }
 
 /// A package that does not release.
@@ -555,6 +570,11 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         let (commits, settled, files) = (found.entries, found.settled, found.named_by);
         states.insert(&package.id, State { package, last, bump, causes, commits, tagged, leading, pinned, settled, files });
     }
+    for breaking in repository.semver_breaking.iter().filter(|_| listed) {
+        if let Some(state) = states.get_mut(breaking.package.as_str()) {
+            state.raise(Bump::Major, Cause::ApiBreaking);
+        }
+    }
     for (plugin, request) in repository.requests.iter().filter(|_| listed) {
         let Some(state) = states.get_mut(request.package.as_str()) else {
             return Err(PlanError::UnknownPackage {
@@ -619,6 +639,13 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
                 head: repository.head.clone(),
             });
         }
+        let mut added: Vec<String> =
+            repository.added.iter().filter(|notes| notes.package == package.id).map(|notes| notes.markdown.clone()).collect();
+        if listed {
+            added.extend(
+                repository.semver_breaking.iter().filter(|breaking| breaking.package == package.id).map(|breaking| breaking.report.clone()),
+            );
+        }
         plan.releases.push(Release {
             package: package.clone(),
             bump: state.last.is_some().then_some(state.bump).flatten(),
@@ -627,7 +654,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             tag,
             causes: state.causes.into_iter().collect(),
             commits: state.commits,
-            added: repository.added.iter().filter(|notes| notes.package == package.id).map(|notes| notes.markdown.clone()).collect(),
+            added,
         });
     }
     let ids: Vec<(&str, &str)> = packages.ordered.iter().map(|package| (package.id.as_str(), package.name.as_str())).collect();

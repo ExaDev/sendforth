@@ -207,6 +207,7 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         sample(),
         json!({"$schema": "https://example.com/s.json"}),
         json!({"packages": {"a": {"path": ".", "ecosystem": "cargo", "sources": ["b/**"], "release": false}}}),
+        json!({"semver_check": {"enabled": true, "features": [[], ["default"], ["std", "serde"]]}, "packages": {"a": {"semver_check": {"enabled": false, "features": [["full"]]}}}}),
         json!({"dependencies": [{"package": "a", "on": "b", "relation": "bundles"}]}),
         json!({"extends": ["a.toml", {"repository": "o/r", "commit": "a".repeat(40), "path": "p"}]}),
         json!({"groups": {"a": {"mode": "follows", "leader": "a", "members": ["b"]}}}),
@@ -224,6 +225,8 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"uploads": {"a": {"kind": "ssh", "host": "h", "password": "x"}}}),
         // The address is a credential, and has no place in the configuration.
         json!({"announce": {"channels": {"a": {"kind": "slack", "url": "https://example.com"}}}}),
+        json!({"semver_check": {"typo": true}}),
+        json!({"packages": {"a": {"semver_check": {"enabled": "yes"}}}}),
         json!({"unknown": true}),
         json!({"tag": "v"}),
         json!({"tag": "{version}-{other}"}),
@@ -246,5 +249,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 14);
+    assert_eq!(accepted, 15);
 }

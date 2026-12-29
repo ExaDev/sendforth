@@ -1,7 +1,7 @@
 //! Which version comes next, for a repository that releases one thing.
 
 use crate::support::{Fixture, release};
-use sendforth_core::plan::PlanError;
+use sendforth_core::plan::{Cause, PlanError, SemverBreaking, plan};
 
 fn script() -> Fixture {
     Fixture::new(&[("run.sh", "")])
@@ -177,4 +177,50 @@ fn a_python_version_of_two_numbers_is_a_version() {
     assert_eq!(project("2.3").tags(""), ["v2.3.0"]);
     let refused = project("1.2.3.4").try_plan("").unwrap_err().to_string();
     assert!(refused.contains("pyproject.toml") && refused.contains("1.2.3.4"), "{refused}");
+}
+
+#[test]
+fn api_breaking_changes_raise_the_bump_and_attach_the_report() {
+    let with_breaking = |from: &str, config: &str| {
+        let mut repository = Fixture::new(&[("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'"), ("src/lib.rs", "")])
+            .tag(&[&format!("v{from}")])
+            .touch("fix: tweak internals", "src/lib.rs")
+            .repository();
+        repository.semver_breaking.push(SemverBreaking { package: "demo".to_owned(), report: "removed `pub fn old()`".to_owned() });
+        plan(&repository, &crate::support::configuration(config)).unwrap()
+    };
+
+    let stable = with_breaking("1.0.0", "");
+    let only = release(&stable, "demo");
+    assert_eq!(only.tag, "v2.0.0");
+    assert!(only.causes.contains(&Cause::ApiBreaking), "{:?}", only.causes);
+    assert_eq!(only.added, ["removed `pub fn old()`"]);
+
+    let zero = with_breaking("0.2.0", "");
+    let only = release(&zero, "demo");
+    assert_eq!(only.tag, "v0.3.0");
+    assert!(only.causes.contains(&Cause::ApiBreaking), "{:?}", only.causes);
+    assert_eq!(only.added, ["removed `pub fn old()`"]);
+
+    let leave_zero = with_breaking("0.2.0", "[versioning.initial_development]\nmajor = 'major'");
+    assert_eq!(release(&leave_zero, "demo").tag, "v1.0.0");
+
+    // Even without a releasing commit, a breaking API change triggers a release.
+    let mut quiet = Fixture::new(&[("Cargo.toml", "[package]\nname='demo'\nversion='1.0.0'"), ("src/lib.rs", "")])
+        .tag(&["v1.0.0"])
+        .touch("chore: refactor", "src/lib.rs")
+        .repository();
+    quiet.semver_breaking.push(SemverBreaking { package: "demo".to_owned(), report: "changed signature".to_owned() });
+    let planned = plan(&quiet, &crate::support::configuration("")).unwrap();
+    let only = release(&planned, "demo");
+    assert_eq!((only.tag.as_str(), only.added.as_slice()), ("v2.0.0", &["changed signature".to_owned()][..]));
+
+    // Unlisted branches ignore semver_breaking.
+    let mut unlisted = Fixture::new(&[("Cargo.toml", "[package]\nname='demo'\nversion='1.0.0'"), ("src/lib.rs", "")])
+        .tag(&["v1.0.0"])
+        .touch("fix: tweak", "src/lib.rs")
+        .repository();
+    unlisted.semver_breaking.push(SemverBreaking { package: "demo".to_owned(), report: "breaking".to_owned() });
+    let planned = plan(&unlisted, &crate::support::configuration("branches = ['release']")).unwrap();
+    assert!(planned.releases.is_empty());
 }

@@ -139,6 +139,7 @@ mod tests {
             branches: Vec::new(),
             requests: Vec::new(),
             added: Vec::new(),
+            semver_breaking: Vec::new(),
         };
         let configuration = serde_json::json!({
             "user_facing": {"enabled": false},

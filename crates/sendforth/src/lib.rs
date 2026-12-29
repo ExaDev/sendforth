@@ -41,6 +41,7 @@ pub mod registry;
 pub mod releasing;
 mod sbom;
 pub mod scripting;
+mod semver;
 pub mod signing;
 pub mod skill;
 pub mod steps;
