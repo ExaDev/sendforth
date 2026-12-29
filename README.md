@@ -186,7 +186,7 @@ sendforth finds the packages of a repository from their manifests: Cargo, npm, P
 
 A commit counts for a package when it changes a file that reaches the package's users. `feat` releases a minor version, `fix`, `perf` and `revert` a patch, and a breaking change a major one, or a minor one below 1.0.0. The configuration changes any of these rules, and can tie packages to one version.
 
-A file in `.changeset` counts too, in the form of changesets, knope or monochange. `sendforth change "Read empty input" --bump minor` writes one. It speaks for the commit that adds it, whose own message then does not count.
+A file in `.changeset` counts too, in the form of changesets, knope or monochange. `sendforth change "Read empty input" --bump minor` writes one, and `sendforth change --empty` writes one that says a change needs no release note. It speaks for the commit that adds it, whose own message then does not count. `sendforth check-changes --base origin/main` checks that each package a pull request changes directly has a valid change file in the diff, or an empty one.
 
 For Rust library crates, set `[semver_check]` with `enabled = true` to run `cargo-semver-checks` against each crate's last released tag and raise the bump to major (or minor below 1.0.0) when its public API breaks. Set `features` to a list of feature lists to check them separately, and override either setting under `packages.<name>.semver_check`. If `cargo-semver-checks` is missing while enabled, `plan` and `check` fail.
 
