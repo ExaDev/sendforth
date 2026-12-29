@@ -24,6 +24,9 @@ pub(crate) const PLANNED: &str = "Planned-At";
 /// The trailer in the message of a release's tag that holds the channel it was made for.
 pub(crate) const CHANNEL: &str = "Channel";
 
+/// The trailer in the message of a release pull request's commit marking it as written by sendforth.
+pub(crate) const PROPOSED: &str = "Sendforth-Release";
+
 /// A repository on disk.
 #[derive(Clone, Debug)]
 pub struct Git {

@@ -342,6 +342,7 @@ impl Run {
             title: header.clone(),
             body: message,
             labels: self.settings().labels.clone(),
+            draft: false,
         };
         let page = self.report.act(format!("open or update the pull request `{header}`"), || forge.propose(&proposal))?;
         if let (Some(page), Some(step)) = (page, self.report.steps.last_mut()) {

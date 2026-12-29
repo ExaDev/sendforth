@@ -1,9 +1,9 @@
 //! The operations that write a plan's versions, commit them, tag them and make the forge's releases.
 
-use crate::forge::{Content, Proposal};
+use crate::forge::{BranchCommit, BranchFile, Content, Forge, Proposal};
 use crate::git::{self, Git};
 use crate::operation::{Context, Effect, Operation};
-use crate::steps::{Report, Session};
+use crate::steps::{Report, Session, Step, StepOutcome};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use schemars::JsonSchema;
@@ -197,8 +197,10 @@ fn write_versions(session: &mut Session, tags: &BTreeSet<String>) -> Result<BTre
     // A file can wait for several packages, so the commit for the last of them removes it.
     let is_last = plan.units().last().is_some_and(|last| tags.contains(last.tag));
     for path in plan.change_files.iter().filter(|_| is_last) {
-        written.insert(path.clone());
         let full = git.directory().join(path);
+        if full.exists() || committed(&git, path).is_some() {
+            written.insert(path.clone());
+        }
         if full.exists() {
             session.report.act(format!("remove {path}, which is released"), || Ok(std::fs::remove_file(&full)?))?;
         }
@@ -258,7 +260,7 @@ impl Operation for MakeRelease {
             if session.plan.purpose == Purpose::Nightly {
                 // Its tag moves once its files are there, which `finalise` checks.
                 session.check_head()?;
-            } else if !tag(session)? {
+            } else if !tag(session, forge.as_deref())? {
                 return Ok(());
             }
             let plan = session.plan.clone();
@@ -332,11 +334,14 @@ pub(crate) fn is_proposal(git: &Git, plan: &Plan) -> Result<bool> {
         return Ok(true);
     }
     let changelogs = changelogs(git, plan, &units)?;
-    Ok(changelogs.iter().any(|(path, text)| committed(git, path).as_deref() != Some(text)))
+    if changelogs.iter().any(|(path, text)| committed(git, path).as_deref() != Some(text)) {
+        return Ok(true);
+    }
+    Ok(plan.change_files.iter().any(|path| committed(git, path).is_some()))
 }
 
 /// Makes and pushes the tags, with the release commit where there is one. Returns whether the tags exist now, which they do not when the release was only proposed.
-fn tag(session: &mut Session) -> Result<bool> {
+fn tag(session: &mut Session, forge: Option<&dyn Forge>) -> Result<bool> {
     let plan = session.plan.clone();
     let git = session.git.clone();
     ensure!(git.text(["remote", "get-url", "origin"]).is_ok(), "the repository has no remote named `origin` to push to");
@@ -380,6 +385,9 @@ fn tag(session: &mut Session) -> Result<bool> {
         session.hooks("before_tag", &plan.config.hooks.before_tag, &[])?;
         commits.extend(tags.iter().map(|tag| (tag.clone(), plan.head.clone())));
     } else {
+        let target = if plan.proposed { Some(resolve_proposal_branch(session, &branch)?) } else { None };
+        let mut pushed_by_forge = false;
+        let mut sent_files: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         let batches: Vec<BTreeSet<String>> = match settings.per {
             CommitPer::Run => vec![tags.clone()],
             CommitPer::Package => plan.units().iter().map(|unit| BTreeSet::from([unit.tag.to_owned()])).collect(),
@@ -389,16 +397,42 @@ fn tag(session: &mut Session) -> Result<bool> {
             let paths = if session.report.dry_run { written.clone() } else { committable(&git, &plan, &written)? };
             // Everything the release would write is in the commit already, so the tag goes on it as it is.
             if !paths.is_empty() {
-                let message = message(&plan, &batch)?;
-                let made = session.report.act(format!("commit {} as `{message}`", listed(&paths)), || {
-                    let commit = git.commit_files(&parent, &paths, &message, &author)?;
-                    // The working tree already holds these files, so moving to the commit changes only what git compares them with.
-                    if settings.per == CommitPer::Package {
-                        git.run(["reset", "--quiet", "--soft", &commit], &[])?;
+                let base_message = message(&plan, &batch)?;
+                let commit_message = if plan.proposed { with_proposed_trailer(&base_message) } else { base_message.clone() };
+                let mut handled_by_forge = false;
+                if plan.proposed
+                    && !session.report.dry_run
+                    && let (Some(target), Some(forge)) = (&target, forge)
+                {
+                    let files = branch_files(&git, &paths, &sent_files)?;
+                    let action = format!("commit {} on {} as `{base_message}`", listed(&paths), target.branch);
+                    let request = BranchCommit {
+                        branch: target.branch.clone(),
+                        expected_head: parent.clone(),
+                        message: commit_message.clone(),
+                        files: files.clone(),
+                    };
+                    if let Some(oid) = forge.commit_branch(&request).with_context(|| format!("could not {action}"))? {
+                        session.report.steps.push(Step { action, outcome: StepOutcome::Done });
+                        for file in files {
+                            sent_files.insert(file.path, file.content);
+                        }
+                        parent = oid;
+                        pushed_by_forge = true;
+                        handled_by_forge = true;
                     }
-                    Ok(commit)
-                })?;
-                parent = made.unwrap_or(parent);
+                }
+                if !handled_by_forge {
+                    let made = session.report.act(format!("commit {} as `{base_message}`", listed(&paths)), || {
+                        let commit = git.commit_files(&parent, &paths, &commit_message, &author)?;
+                        // The working tree already holds these files, so moving to the commit changes only what git compares them with.
+                        if settings.per == CommitPer::Package {
+                            git.run(["reset", "--quiet", "--soft", &commit], &[])?;
+                        }
+                        Ok(commit)
+                    })?;
+                    parent = made.unwrap_or(parent);
+                }
             } else if settings.mode == CommitMode::PullRequest && !holds_versions(&plan) {
                 bail!(
                     "the `pull-request` mode has nothing to propose: no file of this repository holds a version, and `changelog` is not set"
@@ -407,7 +441,8 @@ fn tag(session: &mut Session) -> Result<bool> {
             commits.extend(batch.into_iter().map(|tag| (tag, parent.clone())));
         }
         if plan.proposed {
-            propose(session, &branch, &parent, &tags)?;
+            let target = target.context("missing proposal branch")?;
+            propose(session, &branch, &parent, &tags, &target, pushed_by_forge, forge)?;
             return Ok(false);
         }
         // The other steps go by the plan, so a tag that they do not know of would be released without its files.
@@ -487,28 +522,137 @@ fn listed(paths: &BTreeSet<String>) -> String {
     paths.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
 }
 
-/// Pushes the release commit to its own branch and opens the pull request, or brings the open one up to date.
-fn propose(session: &mut Session, base: &str, commit: &str, tags: &BTreeSet<String>) -> Result<()> {
-    let plan = session.plan.clone();
+/// Appends the `Sendforth-Release: proposed` trailer to a release pull request commit message.
+fn with_proposed_trailer(message: &str) -> String {
+    format!("{}\n\n{}: proposed", message.trim_end(), git::PROPOSED)
+}
+
+/// Builds the file changes for a forge API branch commit, skipping files already sent with identical content or absent from `HEAD`.
+fn branch_files(git: &Git, paths: &BTreeSet<String>, sent: &BTreeMap<String, Option<Vec<u8>>>) -> Result<Vec<BranchFile>> {
+    let mut files = Vec::new();
+    for path in paths {
+        let full = git.directory().join(path);
+        let content = if full.exists() { Some(std::fs::read(&full).with_context(|| format!("{path} cannot be read"))?) } else { None };
+        if content.is_none() && (sent.get(path) == Some(&None) || (!sent.contains_key(path) && committed(git, path).is_none())) {
+            continue;
+        }
+        if sent.get(path) == Some(&content) {
+            continue;
+        }
+        files.push(BranchFile { path: path.clone(), content });
+    }
+    Ok(files)
+}
+
+/// The branch to propose a release pull request from, and any superseded branch holding human commits.
+struct ProposalTarget {
+    branch: String,
+    superseded: Option<String>,
+}
+
+/// Checks whether the remote release PR branch holds commits without `Sendforth-Release: proposed`, picking a fresh branch instead of overwriting them.
+fn resolve_proposal_branch(session: &Session, base: &str) -> Result<ProposalTarget> {
+    let plan = &session.plan;
     let settings = &plan.config.commit;
     // Each release branch has a pull request of its own.
     let first = plan.track.as_ref().is_none_or(Track::is_default);
     let head = if first { settings.pull_request_branch.clone() } else { format!("{}-{base}", settings.pull_request_branch) };
     ensure!(head != base, "`commit.pull_request_branch` is the branch releases are made from");
-    let git = session.git.clone();
-    session.report.act(format!("push the branch {head}"), || {
-        // Only sendforth writes this branch, and it is made afresh from the newest plan each time.
-        git.run(["push", "--force", "--quiet", "origin", &format!("{commit}:refs/heads/{head}")], &[])
-    })?;
-    let mut body = String::from("Merging this releases:\n");
-    for unit in plan.units() {
-        body.push_str(&format!("\n# {}\n\n{}", unit.tag, template::notes(&plan, &unit)?));
+    let head_ref = format!("refs/heads/{head}");
+    if !session.git.remote("origin", std::slice::from_ref(&head_ref))?.contains_key(&head_ref) {
+        return Ok(ProposalTarget { branch: head, superseded: None });
     }
-    let proposal = Proposal { head, base: base.to_owned(), title: message(&plan, tags)?, body, labels: settings.labels.clone() };
-    let forge = session.forge()?;
+    let check_base = "refs/sendforth/check-base";
+    let check_head = "refs/sendforth/check-head";
+    session.git.run(
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            &format!("+refs/heads/{base}:{check_base}"),
+            &format!("+refs/heads/{head}:{check_head}"),
+        ],
+        &[],
+    )?;
+    let log = session.git.text([
+        "log",
+        &format!("--format=%H%x00%(trailers:key={},valueonly,separator=%2C)", git::PROPOSED),
+        &format!("{check_base}..{check_head}"),
+    ]);
+    session.git.run(["update-ref", "-d", check_base], &[]).ok();
+    session.git.run(["update-ref", "-d", check_head], &[]).ok();
+    let log = log?;
+    let has_human = log.lines().filter(|line| !line.is_empty()).any(|line| {
+        let Some((_, trailer)) = line.split_once('\0') else { return true };
+        !trailer.split(',').any(|value| value.trim() == "proposed")
+    });
+    if !has_human {
+        return Ok(ProposalTarget { branch: head, superseded: None });
+    }
+    let short: String = plan.head.chars().take(7).collect();
+    let fresh = format!("{head}-{short}");
+    ensure!(fresh != base, "`commit.pull_request_branch` is the branch releases are made from");
+    Ok(ProposalTarget { branch: fresh, superseded: Some(head) })
+}
+
+/// Pushes the release commit to its own branch (unless the forge already committed it) and opens the pull request, or brings the open one up to date.
+fn propose(
+    session: &mut Session,
+    base: &str,
+    commit: &str,
+    tags: &BTreeSet<String>,
+    target: &ProposalTarget,
+    pushed_by_forge: bool,
+    forge: Option<&dyn Forge>,
+) -> Result<()> {
+    let plan = session.plan.clone();
+    let settings = &plan.config.commit;
+    if !pushed_by_forge {
+        let git = session.git.clone();
+        let head = &target.branch;
+        session.report.act(format!("push the branch {head}"), || {
+            // Only sendforth writes this branch, and any branch holding human commits was already replaced with a fresh name.
+            git.run(["push", "--force", "--quiet", "origin", &format!("{commit}:refs/heads/{head}")], &[])
+        })?;
+    }
+    let units = plan.units();
+    let mut default = String::from("Merging this releases:\n");
+    for unit in &units {
+        default.push_str(&format!("\n# {}\n\n{}", unit.tag, template::notes(&plan, unit)?));
+    }
+    let body = template::pull_request(&plan, &units, default)?;
+    let proposal = Proposal {
+        head: target.branch.clone(),
+        base: base.to_owned(),
+        title: message(&plan, tags)?,
+        body,
+        labels: settings.labels.clone(),
+        draft: settings.draft,
+    };
+    let owned;
+    let forge = match forge {
+        Some(forge) => forge,
+        None => {
+            owned = session.forge()?;
+            owned.as_ref()
+        }
+    };
     let page = session.report.act("open or update the release's pull request", || forge.propose(&proposal))?;
     if let (Some(page), Some(step)) = (page, session.report.steps.last_mut()) {
         step.action = format!("{} ({page})", step.action);
+    }
+    if let Some(old) = &target.superseded {
+        let notice = format!(
+            "Closing this pull request because {old} has commits that sendforth did not make. Those commits are preserved on {old}, and a new release pull request is opened from {}.",
+            target.branch
+        );
+        for pull in forge.proposals(old)?.into_iter().filter(|pull| pull.branch == *old) {
+            session.report.act(format!("close pull request #{} on {old} to preserve human commits", pull.number), || {
+                forge.withdraw(pull.number, &notice)
+            })?;
+        }
     }
     Ok(())
 }

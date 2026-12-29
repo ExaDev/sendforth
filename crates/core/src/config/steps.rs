@@ -70,6 +70,11 @@ pub struct CommitBack {
     pub branch: Option<String>,
     /// The branch of the pull request in the `pull-request` mode. For a release branch other than the first, the branch's own name follows after a hyphen.
     pub pull_request_branch: String,
+    /// Whether the pull request in the `pull-request` mode is opened as a draft.
+    pub draft: bool,
+    /// A file, from the repository's root, with a Jinja template that writes the pull request body in place of the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request_template: Option<String>,
     /// The labels of that pull request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -106,6 +111,8 @@ impl Default for CommitBack {
             message: None,
             branch: None,
             pull_request_branch: "sendforth/release".to_owned(),
+            draft: false,
+            pull_request_template: None,
             labels: Vec::new(),
             author_name: None,
             author_email: None,

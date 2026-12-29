@@ -556,6 +556,38 @@ fn a_release_can_wait_for_its_pull_request_to_merge() {
 }
 
 #[test]
+fn a_human_commit_on_the_release_pull_request_branch_is_preserved() {
+    let demo = Demo::released("[commit]\nmode = 'pull-request'\ndraft = true\n[changelog]\n");
+    demo.plan();
+    demo.step("release");
+    assert_eq!(demo.github.state().pulls[0]["draft"], json!(true));
+    let original_tip = demo.there(&["rev-parse", "refs/heads/sendforth/release"]);
+    // Simulate a human committing directly on top of the open release PR branch.
+    let tree = demo.there(&["rev-parse", "refs/heads/sendforth/release^{tree}"]);
+    let human = demo.there(&["commit-tree", &tree, "-p", &original_tip, "-m", "docs: tweak release notes"]);
+    demo.there(&["update-ref", "refs/heads/sendforth/release", &human]);
+
+    demo.git(&["reset", "--quiet", "--hard"]);
+    demo.commit("feat!: breaking change", &[("src/breaking.rs", "")]);
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    let plan = demo.plan();
+    let short = &plan["head"].as_str().unwrap()[..7];
+    let fresh = format!("sendforth/release-{short}");
+    demo.step("release");
+
+    assert_eq!(demo.there(&["rev-parse", "refs/heads/sendforth/release"]), human);
+    let state = demo.github.state();
+    assert_eq!(state.pulls.len(), 2);
+    assert_eq!((&state.pulls[0]["state"], &state.pulls[0]["head"]), (&json!("closed"), &json!("sendforth/release")));
+    let comment = state.pulls[0]["comments"][0]["body"].as_str().unwrap();
+    assert!(comment.contains("sendforth/release") && comment.contains(&fresh), "{comment}");
+    assert_eq!(
+        (&state.pulls[1]["state"], &state.pulls[1]["head"], &state.pulls[1]["title"], &state.pulls[1]["draft"]),
+        (&json!("open"), &json!(fresh), &json!("chore(release): 2.0.0"), &json!(true))
+    );
+}
+
+#[test]
 fn a_failure_runs_its_hooks_and_is_reported_once_per_cause() {
     let demo =
         Demo::released("[release]\nfailure_issue = true\n[hooks]\nbefore_tag = ['exit 3']\nfailed = ['git config demo.failed yes']\n");

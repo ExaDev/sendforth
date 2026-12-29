@@ -43,19 +43,29 @@ fn a_proposed_release_is_the_same_one_after_the_merge() {
         demo.there(&["update-ref", "refs/heads/main", "refs/heads/sendforth/release"]);
         demo.sync();
     };
-    assert_eq!(demo.plan()["releases"][0]["version"], "2.0.0");
+    let before = demo.plan();
+    assert_eq!(
+        (&before["releases"][0]["version"], &before["proposed"], &before["change_files"]),
+        (&json!("2.0.0"), &json!(true), &json!([".changeset/drop-it.md"]))
+    );
     merge();
-    assert_eq!(demo.plan()["releases"][0]["version"], "2.0.0");
+    assert!(!demo.path().join(".changeset/drop-it.md").exists());
+    let trailer = demo.there(&["log", "-n", "1", "--format=%(trailers:key=Sendforth-Release,valueonly)", "refs/heads/sendforth/release"]);
+    assert_eq!(trailer.trim(), "proposed");
+    let after = demo.plan();
+    assert_eq!((&after["releases"][0]["version"], &after["proposed"]), (&json!("2.0.0"), &Value::Null));
+    assert!(demo.ok(&["notes"]).contains("Drop it"));
     demo.step("release");
     demo.step("finalise");
     assert_eq!(demo.there(&["rev-parse", "v2.0.0^{commit}"]), demo.git(&["rev-parse", "HEAD"]));
     demo.sync();
     assert_eq!(demo.plan()["releases"], json!([]));
 
-    // The next release takes the file away.
+    // The next release starts with `.changeset/` already clean.
     demo.commit("fix: more", &[("src/more.rs", "")]);
     demo.git(&["push", "--quiet", "origin", "main"]);
-    demo.plan();
+    let next = demo.plan();
+    assert_eq!((&next["releases"][0]["version"], &next["change_files"]), (&json!("2.0.1"), &Value::Null));
     merge();
     assert!(!demo.path().join(".changeset/drop-it.md").exists());
     assert_eq!(demo.plan()["releases"][0]["version"], "2.0.1");

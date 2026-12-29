@@ -411,7 +411,12 @@ impl Forge for Gitea {
 
     fn propose(&self, proposal: &Proposal) -> Result<String> {
         let open: Vec<Pull> = self.list("pulls?state=open")?;
-        let mut text = json!({ "title": proposal.title, "body": proposal.body });
+        let title = if proposal.draft && !proposal.title.starts_with("WIP: ") && !proposal.title.starts_with("Draft: ") {
+            format!("WIP: {}", proposal.title)
+        } else {
+            proposal.title.clone()
+        };
+        let mut text = json!({ "title": title, "body": proposal.body });
         let pull: Pull = match open.iter().find(|pull| pull.is_own() && pull.head.name == proposal.head && pull.base.name == proposal.base)
         {
             Some(pull) => self.http.json(&Method::PATCH, &format!("{}/pulls/{}", self.api, pull.number), &text)?,
@@ -550,4 +555,72 @@ impl Forge for Gitea {
 /// The workflow and the job in the name of a status, which the forge writes as `workflow / job (event)`.
 fn name(status: &Status) -> (&str, &str) {
     status.context.split_once(" / ").unwrap_or(("", &status.context))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "test assertions")]
+mod tests {
+    use super::*;
+    use tiny_http::{Response, Server};
+
+    #[test]
+    fn draft_proposals_prefix_wip_once() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let worker = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), "GET");
+            request.respond(Response::from_string("[]")).unwrap();
+
+            let mut request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), "POST");
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["title"], json!("WIP: chore(release): 1.0.0"));
+            let reply = json!({
+                "number": 1,
+                "html_url": "http://example.invalid/pulls/1",
+                "head": {"ref": "sendforth/release", "label": "sendforth/release", "repo_id": 1},
+                "base": {"ref": "main", "label": "main", "repo_id": 1},
+                "body": "",
+                "merged": false
+            });
+            request.respond(Response::from_string(reply.to_string())).unwrap();
+
+            let request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), "GET");
+            request.respond(Response::from_string(json!([reply]).to_string())).unwrap();
+
+            // `list` fetches pages until it receives an empty page.
+            let request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), "GET");
+            request.respond(Response::from_string("[]")).unwrap();
+
+            let mut request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), "PATCH");
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["title"], json!("WIP: chore(release): 1.0.0"));
+            request.respond(Response::from_string(reply.to_string())).unwrap();
+        });
+
+        let gitea = Gitea {
+            http: Http::new(Some("Bearer t0ken".to_owned())).unwrap(),
+            kind: ForgeKind::Gitea,
+            server: url.clone(),
+            page: format!("{url}/o/r"),
+            api: format!("{url}/api/v1/repos/o/r"),
+            digests: RefCell::default(),
+        };
+        let draft = Proposal {
+            head: "sendforth/release".to_owned(),
+            base: "main".to_owned(),
+            title: "chore(release): 1.0.0".to_owned(),
+            body: "Notes".to_owned(),
+            labels: Vec::new(),
+            draft: true,
+        };
+        gitea.propose(&draft).unwrap();
+        let already = Proposal { title: "WIP: chore(release): 1.0.0".to_owned(), ..draft };
+        gitea.propose(&already).unwrap();
+        worker.join().unwrap();
+    }
 }
