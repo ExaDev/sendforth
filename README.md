@@ -224,6 +224,7 @@ A merge from `beta` into `main` makes the full release. A merge from `next` give
 sendforth looks for Maven, Gradle, Dart, CocoaPods and JSR packages only when the configuration has their registry, or names one of them under `packages`.
 
 - **A Python package without a `pyproject.toml`**, such as the bindings of a crate, is the wheels that a build makes. `packages.<name>.build` names the build, as in [this repository's configuration](sendforth.config.toml).
+- **Cargo pack flags** (`features`, `all_features` and `no_verify`) can be set under `publish.cargo` and overridden per crate under `packages.<name>.cargo`, where an empty `features` list clears inherited features. Crates sharing the same workspace, target directory and flags are packed together in one `cargo package` run.
 - **Another address** for a registry, the AUR, Chocolatey or SDKMAN gets a credential only when the job names its host in `SENDFORTH_REGISTRIES`.
 - **The first version** of a crate, an npm package or a Dart package needs a token, because only a package that exists can have a trusted publisher. `publish` checks this before it uploads anything, and says which token to make. PyPI can trust a workflow before the project exists.
 - **A registry that limits uploads** is waited for up to `--wait` minutes. Then the step fails and names what is left, which the same step or the next release publishes.

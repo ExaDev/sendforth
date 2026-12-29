@@ -538,6 +538,25 @@ pub struct PackageSettings {
     /// The build that makes a package which has no manifest in the repository, such as the generated bindings of a crate. For a Python package each of its targets makes at least one wheel, and nothing is published before all are there. For an npm package its files are put together in `path`, with their `package.json`, before `pack` packs them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Overrides for packing this crate with `cargo package`, in place of `publish.cargo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cargo: Option<CargoPack>,
+}
+
+/// Overrides for how `pack` invokes `cargo package` for a crate. Fields left out inherit from `publish.cargo`.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CargoPack {
+    /// Features passed to `cargo package --features`, replacing `publish.cargo.features`. An empty list clears inherited features.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
+    /// Whether to pass `--all-features` to `cargo package`, overriding `publish.cargo.all_features`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_features: Option<bool>,
+    /// Whether to pass `--no-verify` to `cargo package`, overriding `publish.cargo.no_verify`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_verify: Option<bool>,
 }
 
 impl PackageSettings {
@@ -771,5 +790,33 @@ mod tests {
     fn merging_goes_key_by_key_and_replaces_lists() {
         let merged = merge(json!({"a": {"b": 1, "c": [1, 2]}, "d": 1}), json!({"a": {"c": [3]}, "d": {"e": 1}}));
         assert_eq!(merged, json!({"a": {"b": 1, "c": [3]}, "d": {"e": 1}}));
+    }
+
+    #[test]
+    fn cargo_pack_flags_default_round_trip_and_allow_clearing_features() {
+        let defaults = load(json!({"publish": {"cargo": {}}})).unwrap().publish.cargo.unwrap();
+        assert_eq!(defaults.features, Vec::<String>::new());
+        assert!(!defaults.all_features);
+        assert!(!defaults.no_verify);
+        let serialised = serde_json::to_value(&defaults).unwrap();
+        assert!(serialised.get("features").is_none());
+
+        let config = load(json!({
+            "publish": {"cargo": {"features": ["serde", "tokio"], "all_features": true, "no_verify": true}},
+            "packages": {
+                "a": {"cargo": {"features": [], "all_features": false}},
+                "b": {"cargo": {"no_verify": false}},
+            }
+        }))
+        .unwrap();
+        let cargo = config.publish.cargo.as_ref().unwrap();
+        assert_eq!(cargo.features, vec!["serde".to_owned(), "tokio".to_owned()]);
+        assert!(cargo.all_features);
+        assert!(cargo.no_verify);
+        assert_eq!(config.packages["a"].cargo, Some(CargoPack { features: Some(Vec::new()), all_features: Some(false), no_verify: None }));
+        assert_eq!(config.packages["b"].cargo, Some(CargoPack { features: None, all_features: None, no_verify: Some(false) }));
+        assert_eq!(serde_json::from_value::<Config>(serde_json::to_value(&config).unwrap()).unwrap(), config);
+        assert!(load(json!({"publish": {"cargo": {"no_verfy": true}}})).is_err());
+        assert!(load(json!({"packages": {"a": {"cargo": {"unknown": true}}}})).is_err());
     }
 }
