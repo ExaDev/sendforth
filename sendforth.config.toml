@@ -67,6 +67,9 @@ targets = [
 [sign]
 attestations = true
 
+[notes]
+downloads = true
+
 [release]
 moving_tags = ["major"]
 comment = true

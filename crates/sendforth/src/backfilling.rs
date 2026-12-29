@@ -14,6 +14,7 @@ use jiff::tz::TimeZone;
 use schemars::JsonSchema;
 use sendforth_core::changelog::{holds, insert, section};
 use sendforth_core::config::{Changelog, Config};
+use sendforth_core::downloads::apart;
 use sendforth_core::history::{Commits, Tag};
 use sendforth_core::notes::is_bare;
 use sendforth_core::packages::Packages;
@@ -171,11 +172,18 @@ fn describe(
     for release in releases {
         let (tag, unit) = (release.past.tag.name.as_str(), release.unit()?);
         let body = template::notes(&release.plan, &unit)?;
-        match pages.iter().find(|page| page.tag == tag) {
-            Some(page) if is_same(&page.body, &body) => {}
+        let page = pages.iter().find(|page| page.tag == tag);
+        // A list of the files says nothing of what changed, and nothing but the release itself knows what is in it.
+        let (there, downloads) = page.map(|page| apart(&page.body)).unwrap_or_default();
+        match page {
+            Some(_) if is_same(&there, &body) => {}
             // Nothing is known of what changed, so a link that is there says as much.
-            Some(page) if is_bare(&body) && (body.trim().is_empty() || !page.body.trim().is_empty()) => {}
-            Some(page) if input.replace || is_bare(&page.body) => changes.push(Change::Rewrite(page, body)),
+            Some(_) if is_bare(&body) && (body.trim().is_empty() || !there.trim().is_empty()) => {}
+            Some(page) if input.replace || is_bare(&there) => {
+                let kept = downloads.filter(|_| apart(&body).1.is_none());
+                let body = kept.map_or_else(|| body.clone(), |list| format!("{}\n\n{}\n", body.trim_end(), list.trim_end()));
+                changes.push(Change::Rewrite(page, body));
+            }
             Some(_) => others.push(tag),
             None if !input.create => missing.push(tag),
             // The forge would make the tag.

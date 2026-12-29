@@ -1,6 +1,7 @@
 //! The scripts that install a release, run by the shells that people have, against a server that has the release's files.
 
 use crate::Demo;
+use crate::announcing::Inbox;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::collections::BTreeMap;
@@ -480,15 +481,17 @@ mod windows {
 
 /// A release on the stand-in for GitHub that has everything these settings add.
 fn on_github(more: &str) -> Demo {
-    let demo = Demo::released(&format!("{more}{}", build(&every())));
+    let demo = Demo::released(&format!("{more}[notes]\ndownloads = true\n{}", build(&every())));
     demo.plan();
     every().iter().for_each(|target| pack(&demo.path().join("dist"), target, &|name| program(name, target)));
     demo
 }
 
 #[test]
-fn a_release_waits_for_its_scripts() {
-    let demo = on_github("");
+fn a_release_waits_for_its_scripts_and_lists_its_downloads() {
+    let mut demo = on_github("[changelog]\n[commit]\nmode = 'commit'\n[announce.channels]\nhook = {kind = 'webhook'}\n");
+    let inbox = Inbox::open();
+    demo.environment.push(("SENDFORTH_ANNOUNCE_HOOK", inbox.url.clone()));
     demo.step("release");
     demo.ok(&["upload", "--plan", "plan.json", "dist"]);
     assert!(demo.error(&["finalise", "--plan", "plan.json"]).contains("lacks install.ps1, install.sh"));
@@ -499,6 +502,19 @@ fn a_release_waits_for_its_scripts() {
     demo.step("finalise");
     let sums = String::from_utf8(demo.github.file("v1.3.0", "SHA256SUMS")).unwrap();
     assert!(sums.contains("  install.sh\n") && sums.contains("  install.ps1\n"), "{sums}");
+
+    let notes = demo.github.release("v1.3.0")["body"].as_str().unwrap().to_owned();
+    let list = notes.split_once("\n## Downloads\n").unwrap().1;
+    let start = "https://github.com/o/demo/releases/download/v1.3.0/";
+    let mut linked: Vec<&str> = list.split(start).skip(1).map(|rest| rest.split(')').next().unwrap()).collect();
+    linked.sort_unstable();
+    // Every file of the release, and nothing that is not there.
+    assert_eq!(linked, demo.github.assets("v1.3.0"));
+    let changelog = demo.there(&["show", "main:CHANGELOG.md"]);
+    assert!(changelog.contains("add a thing") && !changelog.contains("Downloads"), "{changelog}");
+    demo.step("announce");
+    let told: String = inbox.take().iter().map(|letter| String::from_utf8(letter.body.clone()).unwrap()).collect();
+    assert!(told.contains("add a thing") && !told.contains("Downloads"), "{told}");
 }
 
 #[test]

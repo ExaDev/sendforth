@@ -1,6 +1,8 @@
 //! Release notes: a document built from a plan, and its Markdown.
 
+use crate::build::BuildError;
 use crate::config::{Notes, Order, Section};
+use crate::downloads::{self, Downloads};
 use crate::filter;
 use crate::links::Links;
 use crate::plan::{Cause, Entry, Plan};
@@ -24,6 +26,9 @@ pub struct Document {
     pub added: Vec<String>,
     /// The page that compares this release with the one before it.
     pub compare: Option<String>,
+    /// The files to install from, when the configuration asks for a list of them. A changelog never has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<Downloads>,
 }
 
 /// One heading and what is under it.
@@ -74,12 +79,16 @@ pub struct Link {
 }
 
 /// Builds the notes of `unit`, which is one of `plan`'s.
-#[must_use]
-pub fn document(plan: &Plan, unit: &Unit<'_>) -> Document {
-    document_with(plan, unit, &plan.config.notes.sections)
+///
+/// # Errors
+///
+/// Fails when they list the downloads and the name of one cannot be written.
+pub fn document(plan: &Plan, unit: &Unit<'_>) -> Result<Document, BuildError> {
+    let downloads = downloads::downloads(plan, unit)?;
+    Ok(Document { downloads, ..document_with(plan, unit, &plan.config.notes.sections) })
 }
 
-/// Builds the notes of `unit` with these sections in place of the configured ones.
+/// Builds the notes of `unit` with these sections in place of the configured ones, and without the downloads.
 #[must_use]
 pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Document {
     let settings = &plan.config.notes;
@@ -137,7 +146,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
     }
     let compare = links.zip(unit.previous()).map(|(links, previous)| links.compare(previous, unit.tag));
     let added = unit.releases.iter().flat_map(|release| release.added.iter().cloned()).collect();
-    Document { preamble: settings.preamble.clone(), sections, added, compare }
+    Document { preamble: settings.preamble.clone(), sections, added, compare, downloads: None }
 }
 
 /// The words that say what a link to a comparison is, besides the versions.
@@ -282,6 +291,10 @@ impl Document {
         if let Some(compare) = &self.compare {
             gap(formatter)?;
             writeln!(formatter, "[Full changes]({compare})")?;
+        }
+        if let Some(downloads) = &self.downloads {
+            gap(formatter)?;
+            downloads.write(formatter, level)?;
         }
         Ok(())
     }

@@ -38,6 +38,9 @@ pub struct Record {
     pub files: Vec<String>,
 }
 
+/// The file of a release that lists the checksum of every other one.
+pub const CHECKSUMS: &str = "SHA256SUMS";
+
 /// How the name of every [`Record`] ends.
 pub const RECORD: &str = ".files.json";
 
@@ -214,6 +217,73 @@ pub enum Bundle {
     Snap,
     /// An archive in the layout that SDKMAN asks for.
     Sdkman,
+}
+
+/// A kind of file that people install from, in the order in which a list shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Offer {
+    /// A Debian package.
+    Deb,
+    /// An RPM package.
+    Rpm,
+    /// An Alpine package.
+    Apk,
+    /// A macOS installer.
+    Pkg,
+    /// A Windows Installer file.
+    Msi,
+    /// A Windows program that installs another.
+    Exe,
+    /// A macOS disk image.
+    Dmg,
+    /// An `AppImage`.
+    AppImage,
+    /// A snap.
+    Snap,
+    /// An archive that unpacks itself.
+    SelfExtracting,
+    /// A container image as a file.
+    Image,
+    /// An archive.
+    Archive,
+    /// A program by itself.
+    Program,
+    /// An archive for SDKMAN.
+    Sdkman,
+}
+
+impl Offer {
+    /// What people call it.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Deb => "Debian and Ubuntu",
+            Self::Rpm => "Fedora and RHEL",
+            Self::Apk => "Alpine",
+            Self::Pkg | Self::Msi | Self::Exe => "Installer",
+            Self::Dmg => "Disk image",
+            Self::AppImage => "AppImage",
+            Self::Snap => "Snap",
+            Self::SelfExtracting => "Self-extracting archive",
+            Self::Image => "Container image",
+            Self::Archive => "Archive",
+            Self::Program => "Program",
+            Self::Sdkman => "SDKMAN",
+        }
+    }
+
+    /// What a build makes that is one file with this extension.
+    fn of(extension: &str) -> Self {
+        match extension {
+            "deb" => Self::Deb,
+            "rpm" => Self::Rpm,
+            "dmg" => Self::Dmg,
+            "pkg" => Self::Pkg,
+            "msi" => Self::Msi,
+            "exe" => Self::Exe,
+            _ => Self::Image,
+        }
+    }
 }
 
 /// One job with everything that decides its files.
@@ -428,18 +498,41 @@ impl<'a> Prepared<'a> {
     /// The names of the files that people install from, without those that say something about another file. Only the tool itself knows those of a wheel, of a source RPM or of a build made by commands.
     #[must_use]
     pub fn installable(&self) -> Vec<String> {
-        let mut names: Vec<String> = match (self.build.makes(), self.archive()) {
+        self.offers().into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The same files, each with what it is.
+    #[must_use]
+    pub fn offers(&self) -> Vec<(Offer, String)> {
+        let mut offers: Vec<(Offer, String)> = match (self.build.makes(), self.archive()) {
             (Makes::Unknown, _) => return Vec::new(),
-            (_, Some(archive)) => vec![archive],
-            (Makes::Programs, None) => self.programs().into_iter().filter_map(|program| self.bare(program).ok()).collect(),
-            _ => self.file().into_iter().collect(),
+            (_, Some(archive)) => vec![(Offer::Archive, archive)],
+            (Makes::Programs, None) => {
+                self.programs().into_iter().filter_map(|program| Some((Offer::Program, self.bare(program).ok()?))).collect()
+            }
+            (Makes::File(extension), None) => self.file().into_iter().map(|name| (Offer::of(extension), name)).collect(),
+            (Makes::Tree, None) => Vec::new(),
         };
-        names.extend(self.linux_packages().into_iter().map(|(_, name)| name));
-        names.extend(self.self_extracting());
-        names.extend(self.mac_packages().into_iter().map(|(_, name)| name));
-        names.extend(self.msi());
-        names.extend(self.bundles.iter().map(|(.., name)| name.clone()));
-        names
+        let linux = |format| match format {
+            LinuxFormat::Deb => Offer::Deb,
+            LinuxFormat::Rpm => Offer::Rpm,
+            LinuxFormat::Apk => Offer::Apk,
+        };
+        let mac = |format| match format {
+            MacFormat::Pkg => Offer::Pkg,
+            MacFormat::Dmg => Offer::Dmg,
+        };
+        let bundle = |bundle| match bundle {
+            Bundle::AppImage => Offer::AppImage,
+            Bundle::Snap => Offer::Snap,
+            Bundle::Sdkman => Offer::Sdkman,
+        };
+        offers.extend(self.linux_packages().into_iter().map(|(format, name)| (linux(format), name)));
+        offers.extend(self.self_extracting().map(|name| (Offer::SelfExtracting, name)));
+        offers.extend(self.mac_packages().into_iter().map(|(format, name)| (mac(format), name)));
+        offers.extend(self.msi().map(|name| (Offer::Msi, name)));
+        offers.extend(self.bundles.iter().map(|(kind, _, name)| (bundle(*kind), name.clone())));
+        offers
     }
 
     /// The names of the files that the job makes for the release. Those that only the tool itself knows are not among them.

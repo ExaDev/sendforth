@@ -200,7 +200,7 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     };
     let target = host();
     let demo = demo.start(&format!(
-        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[build.demo.install_scripts]\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\nmilestone = '{{version}}'\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n[announce.channels]\nhook = {{kind = 'webhook'}}\n"
+        "{own}[build.demo]\ntargets = [{{target = '{target}', runner = 'own'}}]\n[build.demo.install_scripts]\n[notes]\ndownloads = true\n[release]\ncomment = true\nlabels = ['released']\nfailure_issue = true\nmilestone = '{{version}}'\n[issues]\nstates = ['doing', 'done']\nstarted = 'doing'\n[announce.channels]\nhook = {{kind = 'webhook'}}\n"
     ));
     forge.notices("demo");
     for title in ["One", "Two", "A thing"] {
@@ -250,6 +250,7 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     assert_eq!(fetch("download/latest/install.sh"), script);
     let how = format!("#   curl -fsSL {}/o/demo/releases/download/latest/install.sh | sh\n", forge.url);
     assert!(String::from_utf8(script).unwrap().contains(&how), "{how}");
+    assert!(notes.contains(&format!("{}/o/demo/releases/download/v1.3.0/install.sh", forge.url)), "{notes}");
     let archive = plan_archive(&target);
     let mut names: Vec<&str> = release["assets"].as_array().unwrap().iter().map(|asset| asset["name"].as_str().unwrap()).collect();
     names.sort_unstable();
