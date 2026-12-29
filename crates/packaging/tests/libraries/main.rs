@@ -172,7 +172,18 @@ fn commit(directory: &Path, tag: &str) {
         run(Command::new("git")
             .arg("-C")
             .arg(directory)
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"])
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "tag.gpgSign=false",
+                "-c",
+                "core.autocrlf=false",
+            ])
             .args(arguments))
     };
     if !directory.join(".git").exists() {
