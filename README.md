@@ -1,6 +1,6 @@
 # sendforth
 
-> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the release with its assets on GitHub, GitLab, Gitea or Forgejo, publishes to package registries, and gives package managers such as Homebrew, WinGet and the AUR their files.
+> A release tool in one binary that does not need Node. It chooses the version from your commits, tags, creates the release with its assets on GitHub, GitLab, Gitea or Forgejo, publishes to package registries, and gives package managers such as Homebrew, WinGet and the AUR their files. It works for a repository with one package, or none, as well as for a monorepo.
 > Rust
 
 **Status: in development.** Before 1.0.0, a minor version can change the configuration or the commands. The [releases](https://github.com/ExaDev/sendforth/releases) say what changed.
