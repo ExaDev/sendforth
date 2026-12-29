@@ -28,9 +28,20 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Packs the crate for one language with BoltFFI. A type that the language cannot have is a failure and not a gap.
+/// The oldest macOS that the packages run on, which is the first for Arm.
+const OLDEST_MACOS: &str = "11.0";
+
+/// BoltFFI's command that packs the crate for one language. A type that the language cannot have is a failure and not a gap.
+fn boltffi(language: &str) -> Command {
+    let mut command = Command::new("boltffi");
+    // Without it, the C code in the library is compiled for the macOS of the machine that builds it.
+    command.args(["pack", "--deny-skipped", language, "--release"]).env("MACOSX_DEPLOYMENT_TARGET", OLDEST_MACOS).current_dir(CRATE);
+    command
+}
+
+/// Packs the crate for one language, and returns the directory with the result.
 fn pack(language: &str, arguments: &[&str]) -> Result<PathBuf> {
-    run(Command::new("boltffi").args(["pack", "--deny-skipped", language, "--release"]).args(arguments).current_dir(CRATE))?;
+    run(boltffi(language).args(arguments))?;
     Ok(Path::new(CRATE).join("dist").join(language))
 }
 
@@ -113,8 +124,7 @@ pub fn library(target: &str, tag: &str, output: &Path) -> Result<()> {
 fn wheel(target: &Target, output: &Path) -> Result<()> {
     let pythons = std::env::var_os("SENDFORTH_PYTHONS");
     let pythons: Vec<PathBuf> = pythons.as_deref().map(std::env::split_paths).into_iter().flatten().collect();
-    let mut command = Command::new("boltffi");
-    command.args(["pack", "--deny-skipped", "python", "--release"]).current_dir(CRATE);
+    let mut command = boltffi("python");
     for python in &pythons {
         command.arg("--python").arg(python);
     }
