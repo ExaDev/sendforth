@@ -5,6 +5,7 @@ use crate::filter;
 use crate::links::Links;
 use crate::plan::{Cause, Entry, Plan};
 use crate::unit::Unit;
+use crate::unreleased::Purpose;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,13 +116,17 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         .flat_map(|release| &release.causes)
         .filter_map(|cause| if let Cause::Dependency { package } = cause { Some(package) } else { None })
         .collect();
+    // What a build between releases is made from has no page.
+    let pages = links.filter(|_| plan.has_release_pages() && plan.purpose == Purpose::Release);
     let updated: Vec<Line> = dependencies
         .into_iter()
         .filter_map(|package| plan.releases.iter().find(|other| other.package.id == *package))
         .filter(|other| other.tag != unit.tag)
         .map(|other| Line {
             scope: None,
-            text: format!("{} {}", other.package.name, other.version),
+            // The name alone does not say what changed in it.
+            text: Link { text: format!("{} {}", other.package.name, other.version), url: pages.map(|links| links.release(&other.tag)) }
+                .to_string(),
             commit: None,
             references: Vec::new(),
             details: None,

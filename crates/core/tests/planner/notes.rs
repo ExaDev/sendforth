@@ -2,6 +2,8 @@
 
 use crate::support::Fixture;
 use sendforth_core::notes::document;
+use sendforth_core::plan::Plan;
+use sendforth_core::unreleased::Purpose;
 
 fn notes(config: &str) -> String {
     let plan = Fixture::new(&[("run.sh", "")])
@@ -48,5 +50,12 @@ fn a_dependency_release_names_what_was_updated() {
         .tag(&["a-v1.0.0", "b-v1.0.0"])
         .touch("fix: b", "b/index.js")
         .plan("");
-    assert!(document(&plan, &plan.units()[1]).to_string().starts_with("## Updated dependencies\n\n- b 1.0.1\n"));
+    let notes = |plan: &Plan| document(plan, &plan.units()[1]).to_string();
+    let linked = "## Updated dependencies\n\n- [b 1.0.1](https://example.com/demo/releases/tag/b-v1.0.1)\n";
+    assert!(notes(&plan).starts_with(linked), "{}", notes(&plan));
+    let mut without = plan.clone();
+    without.config.release.enabled = false;
+    assert!(notes(&without).starts_with("## Updated dependencies\n\n- b 1.0.1\n"));
+    // What a snapshot is made from is never released.
+    assert!(!notes(&plan.between_releases(Purpose::Snapshot).unwrap()).contains("releases/tag"));
 }
