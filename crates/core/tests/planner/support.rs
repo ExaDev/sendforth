@@ -115,6 +115,7 @@ impl Fixture {
             absent: Vec::new(),
             requests: Vec::new(),
             added: Vec::new(),
+            semver_breaking: Vec::new(),
         }
     }
 

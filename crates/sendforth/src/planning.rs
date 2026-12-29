@@ -84,13 +84,16 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
             repository.branch.as_ref().map_or_else(|| "this checkout is on none".to_owned(), |name| format!("`{name}` is none of them"));
         notes.push(format!("releases are made from the branches that `branches` names, and {branch}, so there is nothing to release"));
     }
+    let mut semver_checked = false;
     if let Some(mut before) = repository.before_release(&channel::channel(&repository, &loaded.config)?) {
+        crate::semver::check(&git, &mut before, &loaded.config)?;
         let made = plugins::plan(git.directory(), &mut before, &loaded.config, Purpose::Release)?;
         let tags = made.units().iter().map(|unit| unit.tag).collect::<Vec<_>>().join(", ");
         match is_unfinished(&git, &repository, &made) {
             Ok(true) => {
                 notes.push(format!("{tags} was tagged from this commit and its release is not finished, so this plan finishes it"));
                 repository = before;
+                semver_checked = true;
             }
             Ok(false) => {}
             Err(error) => notes.push(format!("could not see whether the release of {tags} is finished: {error:#}")),
@@ -106,7 +109,7 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
         ));
     }
     notes.extend(registry::survey(&mut repository, &loaded.config, &git)?);
-    let mut plan = complete(&git, &mut repository, &loaded.config, Purpose::Release)?;
+    let mut plan = finish(&git, &mut repository, &loaded.config, Purpose::Release, !semver_checked)?;
     let used = loaded.file.as_deref().unwrap_or_default();
     plan.warnings
         .extend(loaded.ignored.iter().map(|file| format!("{file} also holds a configuration and was ignored, because {used} comes first")));
@@ -115,8 +118,15 @@ pub(crate) fn draft(context: &Context) -> Result<Draft> {
     Ok(Draft { repository, plan, notes })
 }
 
-/// The plan of `repository`, which `git` has checked out, for `purpose`, with what the plugins ask for and the templates that the configuration names.
+/// The plan of `repository`, which `git` has checked out, for `purpose`, with what `cargo-semver-checks` and the plugins ask for and the templates that the configuration names.
 pub(crate) fn complete(git: &Git, repository: &mut Repository, config: &Config, purpose: Purpose) -> Result<Plan> {
+    finish(git, repository, config, purpose, purpose == Purpose::Release)
+}
+
+fn finish(git: &Git, repository: &mut Repository, config: &Config, purpose: Purpose, check_semver: bool) -> Result<Plan> {
+    if check_semver && purpose == Purpose::Release {
+        crate::semver::check(git, repository, config)?;
+    }
     let mut plan = plugins::plan(git.directory(), repository, config, purpose)?;
     plan.templates = templates(git.directory(), config)?;
     plan.templates.check(&plan)?;
@@ -317,6 +327,7 @@ impl Display for Reason<'_> {
             Cause::Dependency { package } => write!(formatter, "it depends on {package}, which releases"),
             Cause::Plugin { name, reason } => write!(formatter, "the plugin {name} asks for it: {reason}"),
             Cause::Group { name, member } => write!(formatter, "it is in the group {name} with {member}, which releases"),
+            Cause::ApiBreaking => write!(formatter, "its public API has breaking changes"),
         }
     }
 }

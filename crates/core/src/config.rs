@@ -91,6 +91,8 @@ pub struct Config {
     pub issues: Issues,
     /// Which changed files make a commit count towards a release.
     pub user_facing: UserFacing,
+    /// Whether to check the public API of Rust library crates against their last release with `cargo-semver-checks`.
+    pub semver_check: SemverCheck,
     /// What the release notes hold.
     pub notes: Notes,
     /// Whether to find packages from the manifests in the repository. On unless `packages` names some.
@@ -431,6 +433,31 @@ impl Default for UserFacing {
     }
 }
 
+/// Whether to check the public API of Rust library crates with `cargo-semver-checks`.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SemverCheck {
+    /// Whether to run `cargo-semver-checks` against each crate's last released commit.
+    pub enabled: bool,
+    /// Feature sets to check separately. When empty, `cargo-semver-checks` runs once with its default feature selection. An empty inner list checks with `--no-default-features`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Vec<String>>,
+}
+
+/// Per-package overrides for `semver_check`.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageSemverCheck {
+    /// Whether to run `cargo-semver-checks` on this crate, in place of the repository's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Feature sets to check separately for this crate, in place of the repository's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<Vec<String>>>,
+}
+
 /// What the release notes hold.
 #[cfg_attr(feature = "bindings", boltffi::data)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -526,6 +553,9 @@ pub struct PackageSettings {
     /// Which changed files make a commit count towards a release of this package, in place of the repository's setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_facing: Option<UserFacing>,
+    /// Overrides for `cargo-semver-checks` on this Rust library crate, in place of the repository's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semver_check: Option<PackageSemverCheck>,
     /// Whether sendforth releases the package. `false` leaves out one that discovery finds; `true` keeps one whose manifest marks it private.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<bool>,

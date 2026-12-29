@@ -188,6 +188,8 @@ A commit counts for a package when it changes a file that reaches the package's 
 
 A file in `.changeset` counts too, in the form of changesets, knope or monochange. `sendforth change "Read empty input" --bump minor` writes one. It speaks for the commit that adds it, whose own message then does not count.
 
+For Rust library crates, set `[semver_check]` with `enabled = true` to run `cargo-semver-checks` against each crate's last released tag and raise the bump to major (or minor below 1.0.0) when its public API breaks. Set `features` to a list of feature lists to check them separately, and override either setting under `packages.<name>.semver_check`. If `cargo-semver-checks` is missing while enabled, `plan` and `check` fail.
+
 ### Branches
 
 Any branch can release until `branches` names the ones that may, in the order in which a change reaches people:
