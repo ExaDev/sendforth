@@ -191,6 +191,23 @@ impl Packages {
         self.ordered.iter().find(|package| package.id == id)
     }
 
+    /// The ids of the packages that a change file means by `name`, or `None` when there is none.
+    #[must_use]
+    pub fn named(&self, name: &str) -> Option<Vec<String>> {
+        let own = |package: &&Package| package.id == name || package.name == name || package.published_name == name;
+        let mut found: Vec<String> = self.ordered.iter().filter(own).map(|package| package.id.clone()).collect();
+        if found.is_empty() {
+            found = match (self.groups.get(name), self.ordered.as_slice()) {
+                (Some(Group::Follows { leader, members }), _) => std::iter::once(leader).chain(members).cloned().collect(),
+                (Some(group), _) => group.members().to_vec(),
+                // What knope calls the only package of a repository.
+                (None, [only]) if name == "default" => vec![only.id.clone()],
+                _ => return None,
+            };
+        }
+        Some(found)
+    }
+
     /// What `changes` mean to the package `id`.
     #[must_use]
     pub fn touch(&self, id: &str, changes: &[Change]) -> Touch {
