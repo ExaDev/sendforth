@@ -83,10 +83,11 @@ import Foundation
 import Sendforth
 
 let directory = CommandLine.arguments[1]
-let plan = try plan(directory: directory)
-let release = plan.releases[0]
+// Called `plan`, the constant would refer to itself here and not to the function.
+let made = try plan(directory: directory)
+let release = made.releases[0]
 guard release.tag == "v1.3.0", release.commits[0].message.description == "add café" else { fatalError("\(release)") }
-guard try planWith(directory: directory, config: plan.config).releases[0].tag == release.tag else { fatalError("another plan") }
+guard try planWith(directory: directory, config: made.config).releases[0].tag == release.tag else { fatalError("another plan") }
 do {
     _ = try Sendforth.plan(directory: directory + "/absent")
 } catch {

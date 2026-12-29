@@ -55,6 +55,12 @@ jobs:
           java=$(compgen -v JAVA_HOME_21_)
           if [ "$RUNNER_OS" = Windows ]; then cygpath --windows "${!java}/bin"; else echo "${!java}/bin"; fi >> "$GITHUB_PATH"
           echo "JAVA_HOME=${!java}" >> "$GITHUB_ENV"
+      # GitHub's Arm image for macOS is the only one of these without Go.
+      - if: runner.os == 'macOS'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
       # The Swift package is for macOS alone.
       - run: |
           if [ "$RUNNER_OS" = macOS ]; then without=(); else without=(--skip=swift); fi
