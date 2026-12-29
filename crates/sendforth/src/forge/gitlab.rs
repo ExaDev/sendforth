@@ -3,12 +3,13 @@
 //! GitLab has no draft of a release: whoever may see the project sees a release from the moment it exists, one with a date in the future included. So a draft here is a generic package of the project, which holds the files and a description of the release, and the release itself is made in one request, with a link to every file, when it is complete.
 
 use super::place::Place;
-use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Proposal, Proposed, Published, Ticket, name_of};
+use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Page, Proposal, Proposed, Published, Ticket, name_of};
 use crate::digest;
 use crate::http::{self, Http, encoded, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, bail, ensure};
 use reqwest::blocking::Body;
 use reqwest::{Method, StatusCode};
+use sendforth_core::changelog::timestamp;
 use sendforth_core::tap::Asset;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -305,7 +306,7 @@ impl GitLab {
     fn publish(&self, content: &Content, from: &str, assets: &[Attached]) -> Result<Published> {
         let version = version_of(from);
         let links: Vec<Value> = assets.iter().map(|attached| self.link(&version, &attached.asset.name)).collect();
-        let release = json!({
+        let mut release = json!({
             "tag_name": content.tag,
             // GitLab makes the tag there when it does not exist.
             "ref": content.commit,
@@ -313,6 +314,10 @@ impl GitLab {
             "description": content.body,
             "assets": { "links": links },
         });
+        if let (Some(released), Some(release)) = (content.released, release.as_object_mut()) {
+            // The latest release is the one with the latest date, which is that of the request when none is given.
+            release.insert("released_at".to_owned(), timestamp(released).into());
+        }
         match self.http.json(&Method::POST, &format!("{}/releases", self.api), &release) {
             Ok(release) => self.public(release),
             // The release may be there although the answer was lost.
@@ -387,6 +392,28 @@ impl Forge for GitLab {
         ensure!(!draft, "a release on GitLab cannot be hidden again");
         let text = json!({ "name": content.title, "description": content.body });
         self.public(self.http.json(&Method::PUT, &format!("{}/releases/{}", self.api, encoded(&release.tag)), &text)?)
+    }
+
+    fn pages(&self) -> Result<Vec<Page>> {
+        let page = |release: Release| Page {
+            id: 0,
+            draft: false,
+            url: format!("{}/-/releases/{}", self.page, encoded(&release.tag_name)),
+            tag: release.tag_name,
+            body: release.description.unwrap_or_default(),
+        };
+        Ok(self.list::<Release>("releases")?.into_iter().map(page).collect())
+    }
+
+    fn hides_draft(&self, tag: &str) -> Result<bool> {
+        let Some(package) = self.package(&version_of(tag))? else { return Ok(false) };
+        Ok(self.files(&package)?.iter().any(|file| file.file_name == DRAFT))
+    }
+
+    fn rewrite(&self, page: &Page, body: &str) -> Result<()> {
+        // GitLab keeps every field that is left out.
+        let url = format!("{}/releases/{}", self.api, encoded(&page.tag));
+        self.http.tell(&Method::PUT, &url, Some(&json!({ "description": body })))
     }
 
     fn remove(&self, release: &Published) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Gitea, and Forgejo, which has the same interface.
 
 use super::place::{Place, token_variables};
-use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Proposal, Proposed, Published, Ticket, media_type, name_of};
+use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Page, Proposal, Proposed, Published, Ticket, media_type, name_of};
 use crate::digest;
 use crate::http::{self, Http, encoded, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -340,6 +340,22 @@ impl Forge for Gitea {
     fn update(&self, release: &Published, content: &Content, draft: bool) -> Result<Published> {
         let url = format!("{}/releases/{}", self.api, release.id);
         self.published(self.http.json(&Method::PATCH, &url, &Self::body(content, draft))?)
+    }
+
+    fn pages(&self) -> Result<Vec<Page>> {
+        let page = |release: Release| Page {
+            id: release.id,
+            tag: release.tag_name,
+            draft: release.draft,
+            url: release.html_url,
+            body: release.body,
+        };
+        Ok(self.list::<Release>("releases")?.into_iter().map(page).collect())
+    }
+
+    fn rewrite(&self, page: &Page, body: &str) -> Result<()> {
+        // The server keeps every field that is left out.
+        self.http.tell(&Method::PATCH, &format!("{}/releases/{}", self.api, page.id), Some(&json!({ "body": body })))
     }
 
     fn remove(&self, release: &Published) -> Result<()> {

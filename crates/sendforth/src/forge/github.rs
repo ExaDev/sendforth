@@ -1,7 +1,7 @@
 //! GitHub, and GitHub Enterprise.
 
 use super::place::{self, Place};
-use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Proposal, Proposed, Published, Ticket, media_type, name_of};
+use super::{Attached, CiJob, CiState, Content, Forge, Milestone, Page, Proposal, Proposed, Published, Ticket, media_type, name_of};
 use crate::digest;
 use crate::http::{self, Http, check_private, encoded, is_refused, is_uncertain};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -36,6 +36,11 @@ struct Release {
     body: Option<String>,
     upload_url: String,
     assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Latest {
+    id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +278,25 @@ impl Forge for GitHub {
     fn update(&self, release: &Published, content: &Content, draft: bool) -> Result<Published> {
         let url = format!("{}/releases/{}", self.api, release.id);
         self.published(self.http.json(&Method::PATCH, &url, &Self::body(content, draft))?)
+    }
+
+    fn pages(&self) -> Result<Vec<Page>> {
+        let page = |release: Release| Page {
+            id: release.id,
+            tag: release.tag_name,
+            draft: release.draft,
+            url: release.html_url,
+            body: release.body.unwrap_or_default(),
+        };
+        Ok(self.list::<Release>("releases")?.into_iter().map(page).collect())
+    }
+
+    fn rewrite(&self, page: &Page, body: &str) -> Result<()> {
+        // Without the field, GitHub is documented to make the release that changes the latest one.
+        let latest: Option<Latest> = self.http.get(&format!("{}/releases/latest", self.api))?;
+        let is_latest = latest.is_some_and(|latest| latest.id == page.id);
+        let change = json!({ "body": body, "make_latest": if is_latest { "true" } else { "false" } });
+        self.http.tell(&Method::PATCH, &format!("{}/releases/{}", self.api, page.id), Some(&change))
     }
 
     fn remove(&self, release: &Published) -> Result<()> {

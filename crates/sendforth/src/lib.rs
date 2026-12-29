@@ -9,6 +9,7 @@ mod bindings;
 pub mod affecting;
 pub mod announcing;
 pub mod assets;
+pub mod backfilling;
 pub mod building;
 mod bundling;
 pub mod checking;

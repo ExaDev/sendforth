@@ -127,7 +127,7 @@ pub(crate) fn complete(git: &Git, repository: &mut Repository, config: &Config, 
 }
 
 /// The templates that the configuration names, from the working tree as the configuration itself is.
-fn templates(directory: &Path, config: &Config) -> Result<Templates> {
+pub(crate) fn templates(directory: &Path, config: &Config) -> Result<Templates> {
     let read = |setting: &str, file: Option<&String>| {
         let read = |file: &String| {
             let text = std::fs::read_to_string(directory.join(file)).with_context(|| format!("{setting}: {file} cannot be read"))?;

@@ -75,7 +75,7 @@ impl<'a> History<'a> {
     }
 
     /// The commits reachable from `from`, themselves included.
-    fn ancestors<'b>(&self, from: impl IntoIterator<Item = &'b str>) -> HashSet<&'b str>
+    pub(crate) fn ancestors<'b>(&self, from: impl IntoIterator<Item = &'b str>) -> HashSet<&'b str>
     where
         'a: 'b,
     {
@@ -87,6 +87,11 @@ impl<'a> History<'a> {
             }
         }
         seen
+    }
+
+    /// Whether the graph holds this commit, reachable from the head or not.
+    pub(crate) fn knows(&self, id: &str) -> bool {
+        self.parents.contains_key(id)
     }
 
     /// The head the history is read from.

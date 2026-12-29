@@ -279,6 +279,7 @@ fn release_on((image, program): (&str, &str), as_job: bool) {
     assert!(!output.status.success() && text.contains("failed   CI / lint (push)") && text.contains("waiting   / b"), "{text}");
 
     goes_on(&forge, &demo);
+    backfills(&forge, &demo);
     proposes(&forge, program);
 }
 
@@ -328,6 +329,32 @@ fn goes_on(forge: &Forge, demo: &Demo) {
     announce(&inbox.url);
     announce(&inbox.url);
     assert_eq!(inbox.take().len(), 1);
+}
+
+/// Describes releases that were made before on a real server.
+fn backfills(forge: &Forge, demo: &Demo) {
+    let page = |tag: &str| forge.get(&format!("/repos/o/demo/releases/tags/{tag}"));
+    let latest = || forge.get("/repos/o/demo/releases/latest")["tag_name"].clone();
+    let id = page("v1.3.0")["id"].clone();
+    let change = json!({"name": "A title", "prerelease": true, "body": format!("{}/o/demo/compare/v1.2.0...v1.3.0", forge.url)});
+    assert_eq!(forge.ask(Method::PATCH, &format!("/repos/o/demo/releases/{id}"), Some(change)).0, 200);
+    let (before, tags) = (latest(), demo.git(&["ls-remote", "--tags", "origin"]));
+    assert_eq!(before, "v1.3.1");
+    demo.ok(&["backfill", "--create", "--dry-run"]);
+    assert!(!page("v1.3.0")["body"].as_str().unwrap().contains("add a thing"));
+    let done = demo.ok(&["backfill", "--create"]);
+    assert!(done.contains("make the page of v1.2.0") && done.contains("write the notes of v1.3.0"), "{done}");
+    let described = page("v1.3.0");
+    assert!(described["body"].as_str().unwrap().contains("add a thing"), "{described}");
+    assert_eq!(
+        (&described["name"], &described["prerelease"], &described["draft"], &described["id"]),
+        (&json!("A title"), &json!(true), &json!(false), &id)
+    );
+    let made = page("v1.2.0");
+    assert!(made["draft"] == false && made["prerelease"] == false && made["body"].as_str().unwrap().contains("- start"), "{made}");
+    assert_eq!((latest(), demo.git(&["ls-remote", "--tags", "origin"])), (before, tags));
+    let again = demo.ok(&["backfill", "--create"]);
+    assert!(again.starts_with("Nothing to do."), "{again}");
 }
 
 /// Proposes a release on a real server, and brings the proposal up to date.

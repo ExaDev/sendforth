@@ -207,6 +207,30 @@ impl Git {
         Ok(Repository { tags, commits, ..unread })
     }
 
+    /// The repository at `HEAD` with the commits of every tag in its graph, and when each tag was made, in seconds since the Unix epoch.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the clone is shallow, when git fails, or when the packages cannot be determined.
+    pub fn archive(&self, config: &Config, surroundings: &Surroundings) -> Result<(Repository, BTreeMap<String, i64>)> {
+        let mut repository = self.repository("HEAD", config, surroundings)?;
+        repository.graph = self.graph(&[&repository.head, "--tags"])?;
+        let listing = self.text(["for-each-ref", "refs/tags", "--format=%(creatordate:unix) %(refname:strip=2)"])?;
+        let times =
+            listing.lines().filter_map(|line| line.split_once(' ')).filter_map(|(time, tag)| Some((tag.to_owned(), time.parse().ok()?)));
+        Ok((repository, times.collect()))
+    }
+
+    /// The names of the remote's tags.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the remote cannot be reached.
+    pub fn remote_tags(&self, remote: &str) -> Result<BTreeSet<String>> {
+        let listing = self.text(["ls-remote", "--tags", "--refs", remote])?;
+        Ok(listing.lines().filter_map(|line| Some(line.split_once("\trefs/tags/")?.1.to_owned())).collect())
+    }
+
     /// Checks that the clone has the whole history.
     ///
     /// # Errors

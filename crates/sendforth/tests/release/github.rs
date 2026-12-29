@@ -26,6 +26,8 @@ pub struct State {
     pub repository: Option<PathBuf>,
     /// The content of each asset, by id.
     files: Vec<(u64, Vec<u8>)>,
+    /// The id of the release that is called the latest.
+    pub latest: Option<u64>,
     /// Every request that changes something.
     pub changes: Vec<String>,
     /// Whether to do the next change and then answer as a gateway that timed out.
@@ -145,6 +147,10 @@ impl State {
                 Some((_, content)) => (200, content.clone()),
                 None => missing,
             },
+            (Method::Get, ["releases", "latest"]) => match self.releases.iter().find(|release| release["id"].as_u64() == self.latest) {
+                Some(release) => ok(release.clone()),
+                None => missing,
+            },
             (Method::Get, ["releases", id]) => match self.releases.iter().find(|release| is(release, "id", id)) {
                 Some(release) => ok(release.clone()),
                 None => missing,
@@ -160,12 +166,14 @@ impl State {
                 });
                 merge(&mut release, &sent);
                 self.releases.insert(0, release.clone());
+                self.call_latest(&release, &sent);
                 ok(release)
             }
             (Method::Patch, ["releases", id]) => {
                 let release = self.releases.iter_mut().find(|release| is(release, "id", id)).unwrap();
                 merge(release, &sent);
                 let release = release.clone();
+                self.call_latest(&release, &sent);
                 if release["draft"] == false {
                     let tag = format!("refs/tags/{}", release["tag_name"].as_str().unwrap());
                     if !self.git(&["show-ref", "--quiet", "--verify", &tag]) {
@@ -280,6 +288,17 @@ impl State {
                 ok(pull.clone())
             }
             _ => panic!("{method} {url}"),
+        }
+    }
+
+    /// Follows `make_latest`, whose default is documented to be `true`. A draft or a prerelease is never the latest.
+    fn call_latest(&mut self, release: &Value, sent: &Value) {
+        let can_be = release["draft"] != true && release["prerelease"] != true;
+        let id = release["id"].as_u64();
+        if sent["make_latest"].as_str().unwrap_or("true") == "true" && can_be {
+            self.latest = id;
+        } else if self.latest == id {
+            self.latest = None;
         }
     }
 

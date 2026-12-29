@@ -38,6 +38,21 @@ pub struct Published {
     pub assets: Vec<Attached>,
 }
 
+/// The page of a release, without its files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// The forge's own id for the release. Zero on a forge that knows releases by their tags.
+    pub id: u64,
+    /// The tag it belongs to.
+    pub tag: String,
+    /// Whether it is still kept from the public.
+    pub draft: bool,
+    /// Its address.
+    pub url: String,
+    /// The notes it shows.
+    pub body: String,
+}
+
 /// A file attached to a release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attached {
@@ -64,6 +79,8 @@ pub struct Content {
     pub prerelease: bool,
     /// Whether the forge should call it the latest one.
     pub latest: bool,
+    /// When it was released, in seconds since the Unix epoch, for a release that gets its page later.
+    pub released: Option<i64>,
 }
 
 /// A pull request to open or to bring up to date.
@@ -232,6 +249,29 @@ pub trait Forge {
     ///
     /// Fails when the forge refuses.
     fn update(&self, release: &Published, content: &Content, draft: bool) -> Result<Published>;
+
+    /// The page of every release. A draft is among them only where the forge itself lists it as one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn pages(&self) -> Result<Vec<Page>>;
+
+    /// Whether there is a draft for this tag that [`Forge::pages`] leaves out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn hides_draft(&self, _tag: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Changes the notes of a release and nothing else: it keeps its title, and stays the latest one, a prerelease or a draft if it is that.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses.
+    fn rewrite(&self, page: &Page, body: &str) -> Result<()>;
 
     /// Removes a release, its files and its tag.
     ///

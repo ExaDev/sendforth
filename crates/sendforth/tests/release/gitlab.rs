@@ -117,7 +117,8 @@ impl State {
                 if self.releases.iter().any(|release| release["tag_name"] == sent["tag_name"]) {
                     return text(409, json!({"message": "Release already exists"}));
                 }
-                let mut release = sent.clone();
+                let mut release = json!({"released_at": "the time of the request"});
+                release.as_object_mut().unwrap().extend(sent.as_object().unwrap().clone());
                 let links = sent["assets"]["links"].as_array().cloned().unwrap_or_default();
                 release["assets"] =
                     json!({"links": links.into_iter().map(|mut link| { link["id"] = json!(self.id()); link }).collect::<Vec<_>>()});

@@ -118,6 +118,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         .collect();
     // What a build between releases is made from has no page.
     let pages = links.filter(|_| plan.has_release_pages() && plan.purpose == Purpose::Release);
+    let page = |tag: &String| pages.filter(|_| !plan.without_page.contains(tag)).map(|links| links.release(tag));
     let updated: Vec<Line> = dependencies
         .into_iter()
         .filter_map(|package| plan.releases.iter().find(|other| other.package.id == *package))
@@ -125,8 +126,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
         .map(|other| Line {
             scope: None,
             // The name alone does not say what changed in it.
-            text: Link { text: format!("{} {}", other.package.name, other.version), url: pages.map(|links| links.release(&other.tag)) }
-                .to_string(),
+            text: Link { text: format!("{} {}", other.package.name, other.version), url: page(&other.tag) }.to_string(),
             commit: None,
             references: Vec::new(),
             details: None,
@@ -138,6 +138,38 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
     let compare = links.zip(unit.previous()).map(|(links, previous)| links.compare(previous, unit.tag));
     let added = unit.releases.iter().flat_map(|release| release.added.iter().cloned()).collect();
     Document { preamble: settings.preamble.clone(), sections, added, compare }
+}
+
+/// The words that say what a link to a comparison is, besides the versions.
+const LABELS: [&str; 10] = ["all", "changelog", "changes", "commits", "compare", "comparison", "diff", "full", "log", "version"];
+
+/// Whether notes say nothing about a release: they are empty, or hold only a link to the page that compares it with the one before it.
+#[must_use]
+pub fn is_bare(text: &str) -> bool {
+    let mut shown = String::new();
+    let mut rest = text;
+    // GitHub starts the notes that it generates with a comment, which nobody sees.
+    while let Some((before, after)) = rest.split_once("<!--") {
+        shown.push_str(before);
+        rest = after.split_once("-->").map_or("", |(_, after)| after);
+    }
+    shown.push_str(rest);
+    let mut compares = false;
+    for word in shown.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '*' | '#')) {
+        if word.starts_with("https://") || word.starts_with("http://") {
+            if !word.contains("/compare/") {
+                return false;
+            }
+            compares = true;
+            continue;
+        }
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        // A version, a date or a tag holds a digit.
+        if !word.is_empty() && !word.contains(|c: char| c.is_ascii_digit()) && !LABELS.contains(&word.to_lowercase().as_str()) {
+            return false;
+        }
+    }
+    compares || shown.trim().is_empty()
 }
 
 fn holds(section: &Section, entry: &Entry) -> bool {

@@ -9,6 +9,7 @@
 )]
 
 mod announcing;
+mod backfilling;
 mod building;
 mod channels;
 mod containers;
