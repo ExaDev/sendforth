@@ -25,7 +25,7 @@ The scripts install for you alone: into `~/.local/bin`, or `%LOCALAPPDATA%\Progr
 ## Use
 
 ```sh
-sendforth init    # write a configuration file, converted from the one for semantic-release if you have one
+sendforth init    # write a configuration file, converted from semantic-release, release-plz or changesets if you have one
 sendforth plan    # show the next versions and why; changes nothing
 sendforth check   # find what would make the release fail
 sendforth         # do the same in a terminal interface
