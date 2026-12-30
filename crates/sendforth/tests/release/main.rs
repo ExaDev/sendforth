@@ -33,6 +33,7 @@ mod tapping;
 mod templates;
 mod tracking;
 mod updating;
+mod versioning;
 
 use base64::Engine as _;
 use github::GitHub;

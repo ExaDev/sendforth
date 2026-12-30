@@ -39,7 +39,7 @@ impl StepInput {
 }
 
 /// The files that a rewrite needs, as they are in the working tree.
-fn working_files(git: &Git, plan: &Plan) -> Result<Files> {
+pub(crate) fn working_files(git: &Git, plan: &Plan) -> Result<Files> {
     let listing = git.run(["ls-files", "-z"], &[])?;
     let mut files = Files::new();
     for path in listing.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
@@ -102,7 +102,7 @@ pub(crate) fn write(git: &Git, path: &str, text: &str) -> Result<()> {
 }
 
 /// The changelog files for `units`, each with its new text.
-fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<String, String>> {
+pub(crate) fn changelogs(git: &Git, plan: &Plan, units: &[Unit<'_>]) -> Result<BTreeMap<String, String>> {
     let Some(settings) = &plan.config.changelog else { return Ok(BTreeMap::new()) };
     let mut written: BTreeMap<String, String> = BTreeMap::new();
     for unit in units {

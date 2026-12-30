@@ -148,6 +148,7 @@ const NOT_IN_A_WORKFLOW: &[(&str, &str)] = &[
     ("affected", "chooses the jobs of a repository that tests its packages apart, and one job tests all of this one"),
     ("change", "writes down what a person changed"),
     ("check-changes", "checks pull requests for change files, and this repository releases from commits alone"),
+    ("set-version", "rewrites manifests, lockfiles and changelogs directly to a chosen version"),
     ("status", "follows a workflow from outside it"),
     ("deliver", "copies files to servers, and this repository's are on GitHub alone"),
     ("announce", "tells people in channels, and this repository has none"),
