@@ -205,6 +205,7 @@ fn ci_runs_every_ignored_test() {
 
 /// Registries that the repository's own workflows do not publish to, each with the reason.
 const NOT_PUBLISHED_TO: &[(&str, &str)] = &[
+    ("npm", "takes npm packages, and first publish awaits approval"),
     ("galaxy", "takes Ansible collections and roles, and this repository has none"),
     ("maven", "takes a jar only with its sources, its documentation and an OpenPGP signature, and this one is a file of the release"),
     ("dart", "takes Dart packages, and none of this repository's libraries is one"),
