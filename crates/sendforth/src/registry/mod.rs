@@ -97,6 +97,24 @@ pub(crate) trait Registry {
         files.iter().try_for_each(|file| self.upload(plan, release, file, report))
     }
 
+    /// Publishes a version using an explicit dist-tag override when the registry supports dist-tags.
+    fn publish_tagged(
+        &self,
+        plan: &Plan,
+        release: &Release,
+        files: &[PathBuf],
+        tag: Option<&str>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let _ = tag;
+        self.publish(plan, release, files, report)
+    }
+
+    /// Whether this registry supports dist-tags (such as npm), allowing snapshot builds to be published under an explicit non-`latest` tag.
+    fn supports_dist_tags(&self) -> bool {
+        false
+    }
+
     /// Whether these files are of a package that the registry does not know yet.
     fn is_new(&self, wanted: &Wanted<'_>, _: &[PathBuf]) -> Result<bool> {
         Ok(self.presence(wanted)? == Presence::Nothing)
@@ -351,6 +369,10 @@ pub struct PublishInput {
     #[arg(long, value_name = "MINUTES", default_value_t = wait())]
     #[serde(default = "wait")]
     wait: u64,
+    /// Publish a snapshot plan under this explicit non-`latest` dist-tag, on a registry that supports dist-tags.
+    #[arg(long, value_name = "TAG")]
+    #[serde(default)]
+    tag: Option<String>,
 }
 
 const fn wait() -> u64 {
@@ -388,16 +410,40 @@ impl Operation for Publish {
 impl PublishInput {
     fn publish(&self, plan: &Plan, directory: &Path, dry_run: bool) -> Result<Report> {
         let mut report = Report { dry_run, ..Report::default() };
-        if plan.purpose != Purpose::Release {
-            report.notes.push("this plan is for a build between releases, which goes to no registry".to_owned());
-            return Ok(report);
-        }
+        let explicit_tag = match (plan.purpose, self.tag.as_deref().map(str::trim)) {
+            (Purpose::Release, None) => None,
+            (Purpose::Release, Some(_)) => bail!("`--tag` is only for snapshot plans made with `plan --snapshot`"),
+            (Purpose::Nightly, _) => {
+                report.notes.push("this plan is for a build between releases, which goes to no registry".to_owned());
+                return Ok(report);
+            }
+            (Purpose::Snapshot, tag) => {
+                ensure!(
+                    self.registry != Kind::Plugins,
+                    "a snapshot plan can only be published to a registry that supports dist-tags"
+                );
+                let registry = open(&plan.config, self.registry, plan.url.as_deref())?;
+                ensure!(
+                    registry.supports_dist_tags(),
+                    "{} does not support dist-tags, so snapshot builds cannot be published there",
+                    registry.name()
+                );
+                let tag = tag
+                    .filter(|tag| !tag.is_empty())
+                    .context("publishing a snapshot requires `--tag <TAG>` with a non-`latest` dist-tag")?;
+                ensure!(!tag.eq_ignore_ascii_case("latest"), "snapshot builds cannot be published to the `latest` dist-tag");
+                ensure!(semver::VersionReq::parse(tag).is_err(), "`{tag}` looks like a version range, which cannot be a dist-tag");
+                Some(tag)
+            }
+        };
         if self.registry == Kind::Plugins {
             return through_plugins(directory, plan, &self.files, report);
         }
         let releases: Vec<&Release> = plan.pending().filter(|release| self.registry.takes(&release.package)).collect();
         if releases.is_empty() {
-            promote(plan, &[self.registry], &mut report)?;
+            if plan.purpose == Purpose::Release {
+                promote(plan, &[self.registry], &mut report)?;
+            }
             return Ok(report);
         }
         let registry = open(&plan.config, self.registry, plan.url.as_deref())?;
@@ -417,7 +463,7 @@ impl PublishInput {
         let mut patience = Duration::from_secs(self.wait.saturating_mul(60));
         for (index, (release, _, files)) in found.iter().enumerate() {
             let mut refusals = 0;
-            while let Err(error) = registry.publish(plan, release, files, &mut report) {
+            while let Err(error) = registry.publish_tagged(plan, release, files, explicit_tag, &mut report) {
                 let Some(asked) = asked_to_wait(&error) else { return Err(error) };
                 // A server that names no time is asked less and less often.
                 let pause = asked.max(Duration::from_secs(1 << refusals.min(LONGEST_PAUSE)));
@@ -434,7 +480,9 @@ impl PublishInput {
             report.notes.extend(new.iter().filter_map(|name| registry.first(name)?.left(name)));
             settle(registry.as_ref(), found.iter().map(|(_, wanted, _)| wanted), &mut report);
         }
-        promote(plan, &[self.registry], &mut report)?;
+        if plan.purpose == Purpose::Release {
+            promote(plan, &[self.registry], &mut report)?;
+        }
         Ok(report)
     }
 }

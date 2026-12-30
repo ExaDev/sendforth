@@ -106,41 +106,8 @@ impl Npm {
             (Err(error), _) => Err(error.context(format!("{} does not know this workflow as a publisher of {name}", self.host))),
         }
     }
-}
 
-impl Registry for Npm {
-    fn name(&self) -> &str {
-        &self.host
-    }
-
-    fn check(&self) -> Result<()> {
-        check_trusted(&self.address, &["registry.npmjs.org"])
-    }
-
-    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
-        Ok(match self.visible(&wanted.package.published_name)? {
-            None if Self::may_hide(&wanted.package.published_name, self.access) => Presence::Hidden,
-            None => Presence::Nothing,
-            Some(known) if known.versions.contains_key(&wanted.version.to_string()) => Presence::Version,
-            Some(_) => Presence::Package,
-        })
-    }
-
-    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let name = wanted.package.published_name.trim_start_matches('@').replace('/', "-");
-        only(files, &format!("{name}-{}.tgz", wanted.version))
-    }
-
-    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()> {
-        let manifest = manifest(&std::fs::read(file)?).with_context(|| format!("{} is not an npm package", file.display()))?;
-        for (field, planned) in [("name", wanted.package.published_name.clone()), ("version", wanted.version.to_string())] {
-            let found = manifest.get(field).and_then(Value::as_str).unwrap_or_default();
-            ensure!(found == planned, "{} has the {field} `{found}`, and the plan has `{planned}`", file.display());
-        }
-        Ok(())
-    }
-
-    fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
+    fn upload_with_tag(&self, plan: &Plan, release: &Release, file: &Path, tag_override: Option<&str>, report: &mut Report) -> Result<()> {
         let (name, version) = (&release.package.published_name, release.version.to_string());
         let action = format!("publish {name} {version} to {}", self.host);
         let mut known = self.known(name, None)?;
@@ -176,7 +143,7 @@ impl Registry for Npm {
             }
             // A trusted publisher is set up on a package that exists, so this answer only means that its credential cannot read.
             ensure!(
-                !hides || known.is_some() || channel.is_some() || configured("tag").is_some() || stored.is_some(),
+                !hides || known.is_some() || tag_override.is_some() || channel.is_some() || configured("tag").is_some() || stored.is_some(),
                 "{} does not say which version of {name} is the latest, so nothing decides whether this one is; set `publishConfig.tag`, or give an NPM_TOKEN that may read the package",
                 self.host
             );
@@ -187,7 +154,11 @@ impl Registry for Npm {
             return Ok(());
         }
         let known = known.unwrap_or_default();
-        let tag = channel.or_else(|| configured("tag")).unwrap_or_else(|| tag(&release.version, &known.tags));
+        let tag = tag_override
+            .map(str::to_owned)
+            .or(channel)
+            .or_else(|| configured("tag"))
+            .unwrap_or_else(|| tag(&release.version, &known.tags));
         let sha512 = Sha512::digest(&tarball);
         manifest.extend([
             ("_id".to_owned(), format!("{name}@{version}").into()),
@@ -244,6 +215,58 @@ impl Registry for Npm {
             }
         })?;
         Ok(())
+    }
+}
+
+impl Registry for Npm {
+    fn name(&self) -> &str {
+        &self.host
+    }
+
+    fn check(&self) -> Result<()> {
+        check_trusted(&self.address, &["registry.npmjs.org"])
+    }
+
+    fn presence(&self, wanted: &Wanted<'_>) -> Result<Presence> {
+        Ok(match self.visible(&wanted.package.published_name)? {
+            None if Self::may_hide(&wanted.package.published_name, self.access) => Presence::Hidden,
+            None => Presence::Nothing,
+            Some(known) if known.versions.contains_key(&wanted.version.to_string()) => Presence::Version,
+            Some(_) => Presence::Package,
+        })
+    }
+
+    fn files(&self, wanted: &Wanted<'_>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let name = wanted.package.published_name.trim_start_matches('@').replace('/', "-");
+        only(files, &format!("{name}-{}.tgz", wanted.version))
+    }
+
+    fn inspect(&self, wanted: &Wanted<'_>, file: &Path) -> Result<()> {
+        let manifest = manifest(&std::fs::read(file)?).with_context(|| format!("{} is not an npm package", file.display()))?;
+        for (field, planned) in [("name", wanted.package.published_name.clone()), ("version", wanted.version.to_string())] {
+            let found = manifest.get(field).and_then(Value::as_str).unwrap_or_default();
+            ensure!(found == planned, "{} has the {field} `{found}`, and the plan has `{planned}`", file.display());
+        }
+        Ok(())
+    }
+
+    fn supports_dist_tags(&self) -> bool {
+        true
+    }
+
+    fn publish_tagged(
+        &self,
+        plan: &Plan,
+        release: &Release,
+        files: &[PathBuf],
+        tag: Option<&str>,
+        report: &mut Report,
+    ) -> Result<()> {
+        files.iter().try_for_each(|file| self.upload_with_tag(plan, release, file, tag, report))
+    }
+
+    fn upload(&self, plan: &Plan, release: &Release, file: &Path, report: &mut Report) -> Result<()> {
+        self.upload_with_tag(plan, release, file, None, report)
     }
 
     fn promote(&self, release: &Release, track: &Track, report: &mut Report) -> Result<()> {
