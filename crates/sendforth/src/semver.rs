@@ -114,9 +114,25 @@ fn check_package(
     Ok((!reports.is_empty()).then(|| reports.join("\n\n")))
 }
 
+/// Resolves `cargo-semver-checks` on `PATH`, accepting `.exe`, `.cmd` and `.bat` on Windows.
+fn command_program() -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            for name in ["cargo-semver-checks.exe", "cargo-semver-checks.cmd", "cargo-semver-checks.bat"] {
+                let candidate = directory.join(name);
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+    std::ffi::OsString::from("cargo-semver-checks")
+}
+
 /// Invokes `cargo-semver-checks check-release` once and returns `Some(report)` when exit code is 1, `None` when exit code is 0, and an error otherwise.
 fn run_once(directory: &Path, package: &Package, manifest_path: &Path, baseline_rev: &str, extra: &[String]) -> Result<Option<String>> {
-    let mut command = Command::new("cargo-semver-checks");
+    let mut command = Command::new(command_program());
     command
         .current_dir(directory)
         .args(["check-release", "--manifest-path"])

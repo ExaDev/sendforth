@@ -66,9 +66,9 @@ impl Fixture {
         #[cfg(windows)]
         {
             let py = self.tools.path().join("stub.py");
+            let log_literal = log.map_or_else(|| "None".to_owned(), |path| format!("{:?}", path.display().to_string()));
             let body = format!(
-                "import sys\nlog = {log:?}\nif log:\n    with open(log, 'a') as f:\n        f.write(' '.join(sys.argv[1:]) + '\\n')\nsys.stdout.write({stdout:?})\nsys.stderr.write({stderr:?})\nsys.exit({exit_code})\n",
-                log = log.map(|path| path.display().to_string())
+                "import sys\nlog = {log_literal}\nif log:\n    with open(log, 'a') as f:\n        f.write(' '.join(sys.argv[1:]) + '\\n')\nsys.stdout.write({stdout:?})\nsys.stderr.write({stderr:?})\nsys.exit({exit_code})\n"
             );
             std::fs::write(&py, body).unwrap();
             std::fs::write(&script, format!("@echo off\r\npython \"{}\" %*\r\n", py.display())).unwrap();
@@ -91,14 +91,23 @@ impl Fixture {
             .map(|dir| dir.join(git_name))
             .find(|path| path.is_file())
             .unwrap_or_else(|| panic!("{git_name} not found on PATH"));
+        if cfg!(windows) {
+            let parent = git.parent().unwrap();
+            assert!(
+                ["cargo-semver-checks", "cargo-semver-checks.exe", "cargo-semver-checks.cmd", "cargo-semver-checks.bat"]
+                    .iter()
+                    .all(|name| !parent.join(name).exists()),
+                "{} also holds cargo-semver-checks",
+                parent.display()
+            );
+            return std::env::join_paths([parent]).unwrap();
+        }
         let bin = self.tools.path().join("only-git");
         std::fs::create_dir_all(&bin).unwrap();
         let link = bin.join(git_name);
         if !link.exists() {
             #[cfg(unix)]
             std::os::unix::fs::symlink(&git, &link).unwrap();
-            #[cfg(windows)]
-            std::fs::copy(&git, &link).unwrap();
         }
         std::env::join_paths([bin]).unwrap()
     }
