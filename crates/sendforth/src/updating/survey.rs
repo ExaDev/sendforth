@@ -278,6 +278,19 @@ pub(super) fn pinned(pin: &Pin, text: &str) -> Result<Vec<std::ops::Range<usize>
     Ok(places)
 }
 
+/// The places of the SHA-256 digest in a pin's file, when the pin downloads from a URL.
+pub(super) fn pinned_digests(pin: &Pin, text: &str) -> Result<Vec<std::ops::Range<usize>>> {
+    if pin.url.is_none() {
+        anyhow::ensure!(pin.digest_pattern.is_none(), "`digest_pattern` needs `url`, which says what to download and hash");
+        return Ok(Vec::new());
+    }
+    let raw = pin.digest_pattern.as_deref().unwrap_or(&pin.pattern);
+    let pattern = Regex::new(raw).with_context(|| format!("`{raw}` is not a regular expression"))?;
+    let places: Vec<_> = pattern.captures_iter(text).filter_map(|found| Some(found.name("digest")?.range())).collect();
+    anyhow::ensure!(!places.is_empty(), "nothing in the file matches `{raw}` with a group named `digest`");
+    Ok(places)
+}
+
 /// The version of `pin` as its kind writes it.
 pub(super) fn written(pin: &Pin, version: &Version) -> String {
     if pin.ecosystem == Ecosystem::Python { version::python(version) } else { version.to_string() }
@@ -288,6 +301,10 @@ fn of_pin(root: &Path, pin: &Pin, rules: Option<Rules<'_>>, sources: &mut Source
     let rules = rules.with_context(|| format!("set `update.{}`, which says how to update this kind", kind.replace('-', "_")))?;
     let text = std::fs::read_to_string(root.join(&pin.file)).context("the file cannot be read")?;
     let versions = pinned(pin, &text)?.into_iter().filter_map(|at| version::from_python(text.get(at)?));
+    pinned_digests(pin, &text)?;
+    if let Some(url) = &pin.url {
+        url.render(&[("version", "0.0.0"), ("name", pin.name.as_str())])?;
+    }
     let from = versions.min().context("what the pattern finds is not a version")?;
     let to = if pin.ecosystem == Ecosystem::Action {
         let url = sources.github(&pin.name);

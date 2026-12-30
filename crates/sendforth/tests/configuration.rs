@@ -221,11 +221,13 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"notes": {"contributors": true}, "packages": {"a": {"changelog_include": ["b"]}}}),
         json!({"versioning": {"dependencies": {"internal_bump": "minor", "workspace_only": true, "peer_bump": "major"}}}),
         json!({"versioning": {"dependencies": {"internal_bump": "major"}}}),
+        json!({"update": {"pins": [{"file": "ci.yml", "pattern": "v(?<version>[\\d.]+)", "ecosystem": "action", "name": "o/r", "url": "https://example.com/{version}", "digest_pattern": "(?<digest>[0-9a-f]{64})"}]}}),
         json!({"forge": {"kind": "sourcehut"}}),
         json!({"publish": {"cargo": {"unknown": true}}}),
         json!({"packages": {"a": {"cargo": {"features": "a"}}}}),
         json!({"uploads": {"a": {"kind": "s3"}}}),
         json!({"uploads": {"a": {"kind": "ssh", "host": "h", "password": "x"}}}),
+        json!({"update": {"pins": [{"file": "ci.yml", "pattern": "v(?<version>[\\d.]+)", "ecosystem": "action", "name": "o/r", "digest": "x"}]}}),
         // The address is a credential, and has no place in the configuration.
         json!({"announce": {"channels": {"a": {"kind": "slack", "url": "https://example.com"}}}}),
         json!({"semver_check": {"typo": true}}),
@@ -252,5 +254,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 17);
+    assert_eq!(accepted, 18);
 }

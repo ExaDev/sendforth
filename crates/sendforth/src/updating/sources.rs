@@ -75,6 +75,13 @@ impl Sources {
         format!("{}/{repository}", self.server)
     }
 
+    /// Downloads `url` and returns its SHA-256 digest in hexadecimal.
+    pub fn download(&self, url: &str) -> Result<String> {
+        check_private(url)?;
+        let response = self.http.send(&Method::GET, url, &Ok)?;
+        crate::digest::of(response).with_context(|| format!("could not hash {url}"))
+    }
+
     /// The versions of `name`, withdrawn ones left out, or `None` when the registry does not know it.
     pub fn offers(&mut self, ecosystem: Ecosystem, registry: Option<&str>, name: &str) -> Result<Option<Rc<Vec<Offer>>>> {
         let key = (ecosystem, name.to_owned());
