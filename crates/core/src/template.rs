@@ -94,6 +94,9 @@ pub struct TemplateData {
     pub notes: Document,
     /// Every commit of the release, newest first.
     pub commits: Vec<Entry>,
+    /// Unique contributor usernames (or commit author names when no username is known), in order of appearance.
+    #[serde(default)]
+    pub contributors: Vec<String>,
     /// The default output, to put something around.
     pub default: String,
 }
@@ -251,6 +254,15 @@ fn template_package(release: &&crate::plan::Release) -> TemplatePackage {
 }
 
 fn data(plan: &Plan, unit: &Unit<'_>, notes: Document, default: String) -> TemplateData {
+    let commits: Vec<Entry> = unit.commits().into_iter().cloned().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut contributors = Vec::new();
+    for entry in &commits {
+        let name = entry.author_username.as_deref().unwrap_or(&entry.author);
+        if !name.is_empty() && seen.insert(name.to_owned()) {
+            contributors.push(name.to_owned());
+        }
+    }
     TemplateData {
         repository: plan.repository.clone(),
         url: plan.url.clone(),
@@ -263,7 +275,8 @@ fn data(plan: &Plan, unit: &Unit<'_>, notes: Document, default: String) -> Templ
         date: date(plan.time),
         packages: unit.releases.iter().map(template_package).collect(),
         notes,
-        commits: unit.commits().into_iter().cloned().collect(),
+        commits,
+        contributors,
         default,
     }
 }

@@ -644,6 +644,33 @@ impl Forge for GitLab {
         }
         Ok(found)
     }
+
+    fn commit_author(&self, commit: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            username: String,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            author: Option<User>,
+        }
+        let requests: Vec<Entry> =
+            self.http.get(&format!("{}/repository/commits/{commit}/merge_requests", self.api))?.unwrap_or_default();
+        Ok(requests.into_iter().find_map(|request| request.author.map(|user| user.username)))
+    }
+
+    fn pull_author(&self, number: u64) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            username: String,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            author: Option<User>,
+        }
+        let request: Option<Entry> = self.http.get(&format!("{}/merge_requests/{number}", self.api))?;
+        Ok(request.and_then(|found| found.author.map(|user| user.username)))
+    }
 }
 
 #[cfg(test)]

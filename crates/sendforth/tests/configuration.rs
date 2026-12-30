@@ -218,6 +218,7 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"issues": {"jira": {"url": "https://example.atlassian.net", "project": "A"}}, "release": {"source": {"format": "zip"}}}),
         json!({"publish": {"cargo": {"features": ["a", "b"], "all_features": true, "no_verify": true}}}),
         json!({"packages": {"a": {"cargo": {"features": [], "all_features": false, "no_verify": true}}}}),
+        json!({"notes": {"contributors": true}, "packages": {"a": {"changelog_include": ["b"]}}}),
         json!({"forge": {"kind": "sourcehut"}}),
         json!({"publish": {"cargo": {"unknown": true}}}),
         json!({"packages": {"a": {"cargo": {"features": "a"}}}}),
@@ -249,5 +250,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 15);
+    assert_eq!(accepted, 16);
 }

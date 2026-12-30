@@ -449,4 +449,22 @@ pub trait Forge {
     fn is_attested(&self, _sha256: &str, _kind: &str) -> Result<bool> {
         Ok(false)
     }
+
+    /// The forge username of the author of a commit or its associated pull request, when known.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn commit_author(&self, _commit: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The forge username of the author of a pull or merge request, when known.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn pull_author(&self, _number: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
 }

@@ -128,12 +128,69 @@ fn finish(git: &Git, repository: &mut Repository, config: &Config, purpose: Purp
         crate::semver::check(git, repository, config)?;
     }
     let mut plan = plugins::plan(git.directory(), repository, config, purpose)?;
+    if config.notes.contributors {
+        enrich_contributors(&mut plan);
+    }
     plan.templates = templates(git.directory(), config)?;
     plan.templates.check(&plan)?;
     if purpose == Purpose::Release && is_proposal(git, &plan)? {
         plan.propose();
     }
     Ok(plan)
+}
+
+/// Fills in forge usernames for commits in `plan` when `notes.contributors` is on, caching lookups per commit and pull request.
+fn enrich_contributors(plan: &mut Plan) {
+    if plan.releases.is_empty() || plan.forge == ForgeKind::Git {
+        return;
+    }
+    let Some(url) = plan.url.as_deref() else { return };
+    let forge = match forge::open(plan.forge, url, &plan.config.forge) {
+        Ok(forge) => forge,
+        Err(error) => {
+            plan.warnings.push(format!("could not look up contributor usernames: {error:#}"));
+            return;
+        }
+    };
+    let mut commits: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    let mut pulls: std::collections::BTreeMap<u64, Option<String>> = std::collections::BTreeMap::new();
+    for entry in plan.releases.iter_mut().flat_map(|release| &mut release.commits) {
+        let mut username = match commits.get(&entry.id) {
+            Some(known) => known.clone(),
+            None => match forge.commit_author(&entry.id) {
+                Ok(found) => {
+                    commits.insert(entry.id.clone(), found.clone());
+                    found
+                }
+                Err(error) => {
+                    plan.warnings.push(format!("could not look up contributor usernames: {error:#}"));
+                    return;
+                }
+            },
+        };
+        if username.is_none() {
+            for &number in &entry.references {
+                let found = match pulls.get(&number) {
+                    Some(known) => known.clone(),
+                    None => match forge.pull_author(number) {
+                        Ok(found) => {
+                            pulls.insert(number, found.clone());
+                            found
+                        }
+                        Err(error) => {
+                            plan.warnings.push(format!("could not look up contributor usernames: {error:#}"));
+                            return;
+                        }
+                    },
+                };
+                if found.is_some() {
+                    username = found;
+                    break;
+                }
+            }
+        }
+        entry.author_username = username;
+    }
 }
 
 /// The templates that the configuration names, from the working tree as the configuration itself is.
