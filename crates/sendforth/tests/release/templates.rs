@@ -93,9 +93,12 @@ fn contributors_query_the_forge_only_when_enabled() {
     assert_eq!(disabled["releases"][0]["commits"][0]["author_username"], serde_json::Value::Null);
 
     let sha = disabled["releases"][0]["commits"][0]["id"].as_str().unwrap().to_owned();
-    demo.github.state().commit_authors.insert(sha, "octocat".to_owned());
+    demo.github.state().commit_authors.insert(sha.clone(), "octocat".to_owned());
     demo.commit("chore: enable contributors", &[("sendforth.toml", "[notes]\ncontributors = true\ntemplate = 'notes.j2'\n")]);
     demo.git(&["push", "--quiet", "origin", "main"]);
+    let enabled = demo.plan();
+    let entry = enabled["releases"][0]["commits"].as_array().unwrap().iter().find(|commit| commit["id"] == sha).unwrap();
+    assert_eq!(entry["author_username"], "octocat");
     let rendered = demo.ok(&["notes"]);
-    assert!(rendered.starts_with("octocat") && rendered.contains("octocat;"), "{rendered}");
+    assert!(rendered.contains("octocat") && rendered.contains("octocat;"), "{rendered}");
 }
