@@ -193,3 +193,28 @@ fn an_ansible_collection_moves_its_version_and_the_ones_that_need_it() {
     assert_eq!(files["a/galaxy.yml"], own.replace("1.0.0", "1.1.0"));
     assert_eq!(files["b/galaxy.yml"], other.replace("version: \"1.0.0\"", "version: \"1.0.1\"").replace("==1.0.0", "==1.1.0"));
 }
+
+#[test]
+fn workspace_only_rewrites_only_workspace_protocol_npm_ranges() {
+    let fixture = Fixture::new(&[
+        ("packages/a/package.json", "{\n  \"name\": \"a\",\n  \"version\": \"1.0.0\"\n}\n"),
+        (
+            "packages/b/package.json",
+            "{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": { \"a\": \"workspace:^1.0.0\" }\n}\n",
+        ),
+        (
+            "packages/c/package.json",
+            "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": { \"a\": \"^1.0.0\" }\n}\n",
+        ),
+    ])
+    .tag(&["a-v1.0.0", "b-v1.0.0", "c-v1.0.0"])
+    .touch("feat: x", "packages/a/index.js");
+
+    let default_files = rewritten(&fixture, "");
+    assert!(default_files["packages/b/package.json"].contains("workspace:^1.1.0"));
+    assert!(default_files["packages/c/package.json"].contains("\"a\": \"^1.1.0\""));
+
+    let workspace_files = rewritten(&fixture, "[versioning.dependencies]\nworkspace_only = true\n");
+    assert!(workspace_files["packages/b/package.json"].contains("workspace:^1.1.0"));
+    assert!(workspace_files["packages/c/package.json"].contains("\"a\": \"^1.0.0\""));
+}

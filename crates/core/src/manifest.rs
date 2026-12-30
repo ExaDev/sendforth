@@ -31,6 +31,8 @@ pub enum Reference {
     Crate(String),
     /// A package of an ecosystem, which is in this repository or not.
     Name(Ecosystem, String),
+    /// A peer dependency of an ecosystem, which is in this repository or not.
+    Peer(Ecosystem, String),
     /// A package needed only to develop this one, unless it is never published: then its code can reach a user only inside this package.
     Development(Ecosystem, String),
     /// A package whose code ships inside this one.
@@ -390,27 +392,28 @@ impl Reader<'_> {
         package.version = version_of(text(&manifest, "/version"));
         package.description = text(&manifest, "/description").map(str::to_owned);
         package.license = text(&manifest, "/license").map(str::to_owned);
-        for (name, range) in
-            ["/dependencies", "/peerDependencies", "/optionalDependencies"].into_iter().flat_map(|kind| table(&manifest, kind))
-        {
-            let range = range.as_str().unwrap_or_default();
-            package.references.insert(
-                match ["file:", "link:", "portal:"]
-                    .iter()
-                    .find_map(|scheme| range.strip_prefix(scheme))
-                    .and_then(|path| join(directory, path))
-                {
-                    Some(path) => self.crate_of_output(&path).map_or(Reference::Path(path), Reference::Crate),
-                    None => Reference::Name(Ecosystem::Npm, name.clone()),
-                },
-            );
-            if let Some(catalog) = range.strip_prefix("catalog:") {
-                let pointer = if catalog.is_empty() || catalog == "default" {
-                    format!("/catalog/{}", escape(name))
-                } else {
-                    format!("/catalogs/{}/{}", escape(catalog), escape(name))
-                };
-                package.inherited.extend(self.nearest(directory, "pnpm-workspace.yaml").map(|file| Inherited { file, pointer }));
+        for kind in ["/dependencies", "/peerDependencies", "/optionalDependencies"] {
+            for (name, range) in table(&manifest, kind) {
+                let range = range.as_str().unwrap_or_default();
+                package.references.insert(
+                    match ["file:", "link:", "portal:"]
+                        .iter()
+                        .find_map(|scheme| range.strip_prefix(scheme))
+                        .and_then(|path| join(directory, path))
+                    {
+                        Some(path) => self.crate_of_output(&path).map_or(Reference::Path(path), Reference::Crate),
+                        None if kind == "/peerDependencies" => Reference::Peer(Ecosystem::Npm, name.clone()),
+                        None => Reference::Name(Ecosystem::Npm, name.clone()),
+                    },
+                );
+                if let Some(catalog) = range.strip_prefix("catalog:") {
+                    let pointer = if catalog.is_empty() || catalog == "default" {
+                        format!("/catalog/{}", escape(name))
+                    } else {
+                        format!("/catalogs/{}/{}", escape(catalog), escape(name))
+                    };
+                    package.inherited.extend(self.nearest(directory, "pnpm-workspace.yaml").map(|file| Inherited { file, pointer }));
+                }
             }
         }
         package

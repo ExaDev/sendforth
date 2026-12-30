@@ -323,3 +323,28 @@ fn an_ansible_collection_or_role_is_a_package() {
     let package = &plan.releases[0].package;
     assert_eq!((package.id.as_str(), package.ecosystem, plan.releases[0].tag.as_str()), ("demo", Ecosystem::GalaxyRole, "v1.0.1"));
 }
+
+#[test]
+fn internal_and_peer_dependency_bump_policies_are_configurable() {
+    let fixture = Fixture::new(&[
+        ("package.json", r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#),
+        ("packages/core/package.json", r#"{"name":"core","version":"1.0.0"}"#),
+        ("packages/app/package.json", r#"{"name":"app","version":"1.0.0","dependencies":{"core":"workspace:^1.0.0"}}"#),
+        ("packages/plugin/package.json", r#"{"name":"plugin","version":"1.0.0","peerDependencies":{"core":"^1.0.0"}}"#),
+    ])
+    .tag(&["core-v1.0.0", "app-v1.0.0", "plugin-v1.0.0"])
+    .touch("fix: core", "packages/core/index.js");
+
+    let default_plan = fixture.plan("");
+    assert_eq!(release(&default_plan, "plugin").package.dependencies.get("core"), Some(&sendforth_core::config::Relation::Peer));
+    assert_eq!(release(&default_plan, "app").tag, "app-v1.0.1");
+    assert_eq!(release(&default_plan, "plugin").tag, "plugin-v1.0.1");
+
+    let minor_plan = fixture.plan("[versioning.dependencies]\ninternal_bump = 'minor'\n");
+    assert_eq!(release(&minor_plan, "app").tag, "app-v1.1.0");
+    assert_eq!(release(&minor_plan, "plugin").tag, "plugin-v1.1.0");
+
+    let peer_major_plan = fixture.plan("[versioning.dependencies]\npeer_bump = 'major'\n");
+    assert_eq!(release(&peer_major_plan, "app").tag, "app-v1.0.1");
+    assert_eq!(release(&peer_major_plan, "plugin").tag, "plugin-v2.0.0");
+}
