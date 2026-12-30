@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/packaging", "crates/sendforth"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ExaDev/sendforth"
@@ -24,8 +24,8 @@ as_conversions = "deny"
 boltffi = "0.33.1"
 minijinja = { version = "3.1", features = ["serde"] }
 jsonc-parser = { version = "0.34", features = ["serde"] }
-sendforth = { path = "crates/sendforth", version = "0.0.0" }
-sendforth-core = { path = "crates/core", version = "0.0.0" }
+sendforth = { path = "crates/sendforth", version = "0.4.0" }
+sendforth-core = { path = "crates/core", version = "0.4.0" }
 schemars = { version = "1.2", features = ["semver1"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
