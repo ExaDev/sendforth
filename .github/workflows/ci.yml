@@ -163,6 +163,83 @@ jobs:
           sudo apt-get update --quiet && sudo apt-get install --yes --quiet fakeroot makeself rpm upx-ucl zlib1g-dev
       - run: cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored building updating
 
+  # The portable build kinds on Arm Linux, macOS and Windows.
+  tools-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tools-platform-${{ matrix.runner }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: tools-platform-${{ matrix.runner }}-
+      - if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/tools/bin && cd ~/tools
+          get() { curl --fail --silent --show-error --location --retry 5 --output "$1" "$2" && echo "$3  $1" | sha256sum --check --quiet -; }
+          get zig.tar.xz https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17
+          get graalvm.tar.gz https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.5.5.0.3/graalvm-community-jdk-25i5-25.0.5.0.3_linux-aarch64_bin.tar.gz 41741c0650ae7564a78335f9e4fc353a902e6ff1d4140f2e4fabd1c55d5cce66
+          mkdir zig graalvm && tar -xf zig.tar.xz -C zig --strip-components 1 && tar -xf graalvm.tar.gz -C graalvm --strip-components 1
+          ln -s ~/tools/zig/zig bin/zig
+          echo ~/tools/bin >> "$GITHUB_PATH"
+          echo "GRAALVM_HOME=$HOME/tools/graalvm" >> "$GITHUB_ENV"
+          npm install --global --force --silent bun@1.5.0 deno@2.9.10
+          pipx install poetry==2.5.3
+          sudo apt-get update --quiet && sudo apt-get install --yes --quiet fakeroot rpm zlib1g-dev
+      - if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/tools/bin && cd ~/tools
+          get() { curl --fail --silent --show-error --location --retry 5 --output "$1" "$2" && echo "$3  $1" | shasum -a 256 --check --quiet -; }
+          get zig.tar.xz https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+          get graalvm.tar.gz https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.5.5.0.3/graalvm-community-jdk-25i5-25.0.5.0.3_macos-aarch64_bin.tar.gz 54369d4a5931a5a2101c7c52444a4e7e6647a3a4e041335053cda6fd22295e0c
+          mkdir zig graalvm && tar -xf zig.tar.xz -C zig --strip-components 1 && tar -xf graalvm.tar.gz -C graalvm --strip-components 1
+          ln -s ~/tools/zig/zig bin/zig
+          echo ~/tools/bin >> "$GITHUB_PATH"
+          echo "GRAALVM_HOME=$HOME/tools/graalvm/Contents/Home" >> "$GITHUB_ENV"
+          npm install --global --force --silent bun@1.5.0 deno@2.9.10
+          pipx install poetry==2.5.3
+      - if: runner.os == 'Windows'
+        run: |
+          mkdir -p "$HOME/tools/bin" && cd "$HOME/tools"
+          get() { curl --fail --silent --show-error --location --retry 5 --output "$1" "$2" && echo "$3  $1" | sha256sum --check --quiet -; }
+          get zig.zip https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
+          get graalvm.zip https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.5.5.0.3/graalvm-community-jdk-25i5-25.0.5.0.3_windows-x64_bin.zip b02c3b162129fa8cbfa7ebd0fcc1ae6eba2fc736bf3bef8e40e5ace3e9d9a0d6
+          unzip -q zig.zip && mv zig-x86_64-windows-0.16.0 zig
+          unzip -q graalvm.zip && mv graalvm-community-* graalvm
+          echo "$(cygpath -w "$HOME/tools/zig")" >> "$GITHUB_PATH"
+          echo "GRAALVM_HOME=$(cygpath -w "$HOME/tools/graalvm")" >> "$GITHUB_ENV"
+          npm install --global --force --silent bun@1.5.0 deno@2.9.10
+          python -m pip install --quiet poetry==2.5.3
+      - run: |
+          tests=(
+            building::bun_makes_a_program_of_a_script
+            building::deno_makes_a_program_of_a_script
+            building::zig_builds_what_its_own_build_file_installs
+            building::poetry_makes_a_wheel_and_a_source_distribution
+            building::jlink_makes_a_runtime_with_the_application_in_it
+            building::jpackage_makes_an_application_and_an_installer
+            building::native_image_makes_a_program_that_needs_no_runtime
+          )
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            vs="$(/c/Program\ Files\ \(x86\)/Microsoft\ Visual\ Studio/Installer/vswhere.exe -latest -property installationPath)"
+            printf '@echo off\r\ncall "%s\\VC\\Auxiliary\\Build\\vcvars64.bat" || exit /b 1\r\ncargo test --package sendforth --test release --locked --no-fail-fast -- --ignored %s\r\n' "$vs" "${tests[*]}" > "$RUNNER_TEMP/run-tools.cmd"
+            cmd //C "$(cygpath -w "$RUNNER_TEMP/run-tools.cmd")"
+          else
+            cargo test --package sendforth --test release --locked --no-fail-fast -- --ignored "${tests[@]}"
+          fi
+
   # A release of whatever the pull request holds, up to the point where it would become public. The release workflow does the same with the real version.
   plan:
     if: github.event_name == 'pull_request'
