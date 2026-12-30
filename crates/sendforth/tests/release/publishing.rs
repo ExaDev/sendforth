@@ -620,3 +620,28 @@ fn a_crate_that_does_not_trust_the_workflow_is_published_with_the_stored_token()
     demo.ok(&publish);
     assert_eq!(registries.state().published, ["demo-a 1.0.1", "demo-b 1.0.1"]);
 }
+
+#[test]
+fn a_snapshot_publishes_to_a_dist_tag_without_git_tags() {
+    let manifest = "{\"name\": \"demo\", \"version\": \"1.0.0\", \"main\": \"index.js\"}\n";
+    let (demo, registries) = publisher(&[("package.json", manifest), ("index.js", "module.exports = 1;\n")], &["v1.0.0"]);
+    registries.know_npm("demo");
+    push(&demo);
+    let tags_before = demo.git(&["tag", "--list"]);
+    let plan: Value = serde_json::from_str(&demo.ok(&["plan", "--snapshot", "--output", "plan.json", "--json"])).unwrap();
+    let version = plan["releases"][0]["version"].as_str().unwrap().to_owned();
+    demo.ok(&["pack", "--plan", "plan.json", "npm"]);
+
+    assert!(demo.error(&["publish", "npm", "--plan", "plan.json"]).contains("requires `--tag <TAG>`"));
+    assert!(demo.error(&["publish", "npm", "--plan", "plan.json", "--tag", "latest"]).contains("`latest` dist-tag"));
+    assert!(demo.error(&["publish", "cargo", "--plan", "plan.json", "--tag", "snapshot"]).contains("does not support dist-tags"));
+
+    demo.ok(&["publish", "npm", "--plan", "plan.json", "--tag", "snapshot"]);
+    assert_eq!(demo.git(&["tag", "--list"]), tags_before);
+    {
+        let state = registries.state();
+        assert_eq!(state.published, [format!("demo {version}")]);
+        assert_eq!(state.npm["demo"]["dist-tags"], json!({"latest": "1.0.0", "snapshot": version}));
+    }
+    assert!(demo.ok(&["publish", "npm", "--plan", "plan.json", "--tag", "snapshot"]).contains("already done"));
+}
