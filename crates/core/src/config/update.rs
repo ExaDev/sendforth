@@ -1,6 +1,7 @@
 //! The settings of the updates of what a repository depends on.
 
 use super::Ecosystem;
+use crate::pattern::Pattern;
 use crate::version::Bump;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -220,4 +221,10 @@ pub struct Pin {
     pub ecosystem: Ecosystem,
     /// The name it has there.
     pub name: String,
+    /// The download address for the pinned version, with `{version}` and `{name}` placeholders. When set, its SHA-256 digest is fetched and rewritten in the same change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<Pattern>,
+    /// A regular expression whose group `digest` is the hexadecimal SHA-256 digest to rewrite when `url` is set. When left out, `pattern` must hold the group `digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_pattern: Option<String>,
 }

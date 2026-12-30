@@ -387,8 +387,22 @@ fn apply(root: &Path, unit: &Unit, found: &Found, config: &Config, sources: &mut
             Place::Pin(pin) => {
                 let path = root.join(&pin.file);
                 let mut text = std::fs::read_to_string(&path)?;
-                for at in survey::pinned(pin, &text)?.into_iter().rev() {
-                    text.replace_range(at, &survey::written(pin, &change.update.to));
+                let version = survey::written(pin, &change.update.to);
+                let mut edits: Vec<(std::ops::Range<usize>, String)> =
+                    survey::pinned(pin, &text)?.into_iter().map(|at| (at, version.clone())).collect();
+                if let Some(url) = &pin.url {
+                    let address = url.render(&[("version", version.as_str()), ("name", pin.name.as_str())])?;
+                    let sha256 = sources.download(&address)?;
+                    edits.extend(survey::pinned_digests(pin, &text)?.into_iter().map(|at| (at, sha256.clone())));
+                }
+                edits.sort_by_key(|(at, _)| std::cmp::Reverse(at.start));
+                for pair in edits.windows(2) {
+                    if let [later, earlier] = pair {
+                        ensure!(later.0.start >= earlier.0.end, "update.pins: `version` and `digest` matches overlap in {}", pin.file);
+                    }
+                }
+                for (at, value) in edits {
+                    text.replace_range(at, &value);
                 }
                 std::fs::write(&path, text)?;
             }

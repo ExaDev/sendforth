@@ -200,6 +200,42 @@ fn the_limit_holds_back_further_pull_requests_and_a_pin_is_a_dependency_too() {
 }
 
 #[test]
+fn a_pin_with_a_url_rewrites_its_digest_together_with_its_version() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let payload = b"new-release-archive";
+    let expected = crate::registries::sha256(payload);
+    let served = std::thread::spawn(move || {
+        for request in server.incoming_requests().take(2) {
+            assert_eq!(request.url(), "/o/act/1.1.0.tar.gz");
+            request.respond(tiny_http::Response::from_data(payload.as_slice())).unwrap();
+        }
+    });
+    let configuration = format!(
+        "[update]\ndelivery = 'commit'\n[update.action]\n[[update.pins]]\nfile = 'inline'\npattern = 'act (?<version>\\S+) (?<digest>[0-9a-f]{{64}})'\necosystem = 'action'\nname = 'o/act'\nurl = '{base}/{{name}}/{{version}}.tar.gz'\n[[update.pins]]\nfile = 'split'\npattern = 'VERSION=(?<version>\\S+)'\ndigest_pattern = 'SHA256=(?<digest>[0-9a-f]{{64}})'\necosystem = 'action'\nname = 'o/act'\nurl = '{base}/{{name}}/{{version}}.tar.gz'\n"
+    );
+    let (demo, _) = user(&configuration);
+    let old = "0".repeat(64);
+    demo.commit(
+        "chore: pin tools",
+        &[("inline", &format!("act 1.0.0 {old}\n")), ("split", &format!("VERSION=1.0.0\nSHA256={old}\n")), (WORKFLOW, "on: push\njobs: {}\n")],
+    );
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    release_action(&demo, &["v1.1.0"], 30);
+    demo.ok(&["update"]);
+    assert_eq!(demo.there(&["show", "main:inline"]), format!("act 1.1.0 {expected}"));
+    assert_eq!(demo.there(&["show", "main:split"]), format!("VERSION=1.1.0\nSHA256={expected}"));
+    served.join().unwrap();
+
+    let bad_config = "[update.action]\n[[update.pins]]\nfile = 'split'\npattern = 'VERSION=(?<version>\\S+)'\ndigest_pattern = 'SHA256=(?<digest>[0-9a-f]{64})'\necosystem = 'action'\nname = 'o/act'\n";
+    let (bad_demo, _) = user(bad_config);
+    bad_demo.commit("chore: pin", &[("split", &format!("VERSION=1.0.0\nSHA256={old}\n")), (WORKFLOW, "on: push\njobs: {}\n")]);
+    bad_demo.git(&["push", "--quiet", "origin", "main"]);
+    let output = bad_demo.error(&["update"]);
+    assert!(output.contains("`digest_pattern` needs `url`"), "{output}");
+}
+
+#[test]
 fn a_marketplace_takes_the_new_version_of_a_plugin_from_elsewhere() {
     let demo = Demo::new();
     release_action(&demo, &["v1.0.0"], 100);
