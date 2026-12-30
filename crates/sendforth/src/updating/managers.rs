@@ -1,9 +1,11 @@
 //! Changes manifests, and has each package manager bring its own lockfile up to date. None of them gets a credential or runs a script of a package.
 
-use super::sources::Sources;
+use super::sources::{RegistryAuth, Sources};
 use super::survey::{current, versions};
 use crate::building::tool;
 use anyhow::{Context as _, Result, bail, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use jiff::Timestamp;
 use semver::Version;
 use sendforth_core::config::{Ecosystem, RangePolicy};
@@ -15,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Variables that hold a credential of the run. A package manager needs none of them.
-const CREDENTIALS: [&str; 6] =
+pub(super) const CREDENTIALS: [&str; 6] =
     [super::TOKEN, "GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_RUNTIME_TOKEN"];
 
 /// How often uv is told of versions that are too new, before the update is given up.
@@ -29,11 +31,49 @@ pub(super) struct TooYoung {
     days: u32,
 }
 
+/// A temporary credential file removed once the package manager exits.
+struct SecretFile(PathBuf);
+
+impl SecretFile {
+    fn write(text: &str) -> Result<Self> {
+        let file = tempfile::NamedTempFile::new()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::write(file.path(), text)?;
+        let (_, path) = file.keep().map_err(|error| error.error)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+fn npmrc_text(auth: &RegistryAuth) -> String {
+    let scoped = auth.registry.split_once("://").map_or(auth.registry.as_str(), |(_, rest)| rest).trim_end_matches('/');
+    let line = match &auth.username {
+        Some(username) => format!("//{scoped}/:_auth={}", STANDARD.encode(format!("{username}:{}", auth.token))),
+        None => format!("//{scoped}/:_authToken={}", auth.token),
+    };
+    format!("registry={}/\n{line}\n", auth.registry.trim_end_matches('/'))
+}
+
+fn netrc_text(auth: &RegistryAuth) -> String {
+    let user = auth.username.as_deref().unwrap_or("__token__");
+    format!("machine {}\nlogin {user}\npassword {}\n", auth.host, auth.token)
+}
+
 /// One lockfile's package manager, about to work in a checkout.
 pub(super) struct Manager<'a> {
     pub root: &'a Path,
     pub project: &'a Project,
     pub rules: Rules<'a>,
+    pub auth: Option<&'a RegistryAuth>,
     pub now: i64,
 }
 
@@ -58,6 +98,34 @@ impl Manager<'_> {
     }
 
     fn run(&self, command: &mut Command) -> Result<String> {
+        let _secret: Option<SecretFile> = match self.auth {
+            Some(auth) => match self.project.ecosystem {
+                Ecosystem::Cargo if auth.host == "index.crates.io" => {
+                    command.env("CARGO_REGISTRY_TOKEN", &auth.token);
+                    None
+                }
+                Ecosystem::Npm => {
+                    let file = SecretFile::write(&npmrc_text(auth))?;
+                    command.env("NPM_CONFIG_USERCONFIG", &file.0);
+                    if auth.username.is_none() {
+                        command.env("YARN_NPM_AUTH_TOKEN", &auth.token);
+                    }
+                    Some(file)
+                }
+                Ecosystem::Python => {
+                    let file = SecretFile::write(&netrc_text(auth))?;
+                    command.env("NETRC", &file.0).env("UV_DEFAULT_INDEX", &auth.registry);
+                    Some(file)
+                }
+                Ecosystem::Go => {
+                    let file = SecretFile::write(&netrc_text(auth))?;
+                    command.env("NETRC", &file.0);
+                    Some(file)
+                }
+                _ => None,
+            },
+            None => None,
+        };
         String::from_utf8(tool(command)?).context("a package manager printed text that is not UTF-8")
     }
 
@@ -195,7 +263,7 @@ impl Manager<'_> {
     fn young(&self, before: &Locked, after: &Locked, sources: &mut Sources) -> Result<Vec<(String, String)>> {
         let mut young = Vec::new();
         for (name, written) in after.difference(before) {
-            let published = sources.published(self.project.ecosystem, self.rules.settings.registry.as_deref(), name, written)?;
+            let published = sources.published(self.project.ecosystem, self.rules.settings.registry.as_deref(), self.auth, name, written)?;
             if !self.rules.is_old_enough(name, published, self.now)? {
                 young.push((name.clone(), written.clone()));
             }
@@ -359,5 +427,20 @@ mod tests {
         assert_eq!(without_cutoff(text), "version = 1\n\n[[package]]\nname = \"a\"\n");
         let more = "[options]\nresolution-mode = \"lowest\"\nexclude-newer = \"x\"\n\n[[package]]\n";
         assert_eq!(without_cutoff(more), "[options]\nresolution-mode = \"lowest\"\n\n[[package]]\n");
+    }
+
+    #[test]
+    fn private_registry_credential_files_scope_to_their_host() {
+        let bearer = RegistryAuth {
+            registry: "https://pkg.example.com/npm".to_owned(),
+            host: "pkg.example.com".to_owned(),
+            username: None,
+            token: "tok".to_owned(),
+        };
+        assert_eq!(npmrc_text(&bearer), "registry=https://pkg.example.com/npm/\n//pkg.example.com/npm/:_authToken=tok\n");
+        assert_eq!(netrc_text(&bearer), "machine pkg.example.com\nlogin __token__\npassword tok\n");
+        let basic = RegistryAuth { username: Some("bot".to_owned()), ..bearer };
+        assert_eq!(npmrc_text(&basic), "registry=https://pkg.example.com/npm/\n//pkg.example.com/npm/:_auth=Ym90OnRvaw==\n");
+        assert_eq!(netrc_text(&basic), "machine pkg.example.com\nlogin bot\npassword tok\n");
     }
 }

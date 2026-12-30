@@ -1,6 +1,6 @@
 //! Finds what a repository depends on and which newer versions it may take.
 
-use super::sources::{Offer, Sources};
+use super::sources::{Offer, RegistryAuth, Sources, registry_auth};
 use anyhow::{Context as _, Result};
 use regex::Regex;
 use semver::Version;
@@ -145,6 +145,7 @@ pub(super) fn survey(
 /// The newest offer that the rules take.
 fn choose(
     rules: Rules<'_>,
+    auth: Option<&RegistryAuth>,
     name: &str,
     from: &Version,
     offers: &[Offer],
@@ -156,12 +157,19 @@ fn choose(
     let written = |version: &Version| offers.iter().find(|offer| offer.version == *version).map(|offer| offer.written.clone());
     let available = offers.iter().filter(|offer| usable(offer)).map(|offer| offer.version.clone()).collect();
     rules.choose(name, from, available, now, |version| match written(version) {
-        Some(written) => sources.published(rules.ecosystem, registry, name, &written),
+        Some(written) => sources.published(rules.ecosystem, registry, auth, name, &written),
         None => Ok(None),
     })
 }
 
 fn in_project(root: &Path, project: &Project, rules: Rules<'_>, sources: &mut Sources, now: i64, found: &mut Found) -> Result<()> {
+    let auth = match registry_auth(project.ecosystem, rules.settings) {
+        Ok(auth) => auth,
+        Err(error) => {
+            found.problems.push(format!("{error:#}"));
+            return Ok(());
+        }
+    };
     let locked = match &project.lockfile {
         Some(lockfile) => locked(lockfile, &std::fs::read_to_string(root.join(lockfile))?)?,
         None => Locked::new(),
@@ -179,7 +187,7 @@ fn in_project(root: &Path, project: &Project, rules: Rules<'_>, sources: &mut So
                 found.notes.insert(format!("{manifest} asks for {name} as `{}`, which names no version", requirement.text));
                 continue;
             };
-            let offers = match sources.offers(project.ecosystem, rules.settings.registry.as_deref(), name) {
+            let offers = match sources.offers(project.ecosystem, rules.settings.registry.as_deref(), auth.as_ref(), name) {
                 Ok(Some(offers)) => offers,
                 Ok(None) => {
                     found.notes.insert(format!("{name}, which {manifest} asks for, is not on the registry"));
@@ -196,7 +204,7 @@ fn in_project(root: &Path, project: &Project, rules: Rules<'_>, sources: &mut So
                 // Without a wheel, reading what a version needs means running its code.
                 (!is_locked || offer.built) && (allowed || (policy != RangePolicy::Never && requirement.moved(&offer.version).is_some()))
             };
-            let chosen = choose(rules, name, &from, &offers, &usable, sources, now);
+            let chosen = choose(rules, auth.as_ref(), name, &from, &offers, &usable, sources, now);
             match chosen {
                 // A range that allows the version already, with no lockfile that holds another one, leaves nothing to change.
                 Ok(Some(to)) if is_locked || policy == RangePolicy::Always || requirement.allows(&to) != Some(true) => {
@@ -263,10 +271,10 @@ fn in_repository(
 /// The update of a plugin that is an npm package.
 fn of_package(package: &str, written: &str, plugin: &str, rules: Rules<'_>, sources: &mut Sources, now: i64) -> Result<Option<Update>> {
     let Ok(from) = Version::parse(written) else { return Ok(None) };
-    let offers = sources.offers(Ecosystem::Npm, None, package)?.unwrap_or_else(|| Rc::new(Vec::new()));
+    let offers = sources.offers(Ecosystem::Npm, None, None, package)?.unwrap_or_else(|| Rc::new(Vec::new()));
     let available = offers.iter().map(|offer| offer.version.clone()).collect();
     let to =
-        rules.choose(plugin, &from, available, now, |version| sources.published(Ecosystem::Npm, None, package, &version.to_string()))?;
+        rules.choose(plugin, &from, available, now, |version| sources.published(Ecosystem::Npm, None, None, package, &version.to_string()))?;
     Ok(to.map(|to| Update { ecosystem: Ecosystem::ClaudePlugin, name: plugin.to_owned(), from, to }))
 }
 
@@ -316,9 +324,11 @@ fn of_pin(root: &Path, pin: &Pin, rules: Option<Rules<'_>>, sources: &mut Source
             None => Ok(None),
         })?
     } else {
-        let offers =
-            sources.offers(pin.ecosystem, rules.settings.registry.as_deref(), &pin.name)?.context("the registry does not know it")?;
-        choose(rules, &pin.name, &from, &offers, &|_| true, sources, now)?
+        let auth = registry_auth(pin.ecosystem, rules.settings)?;
+        let offers = sources
+            .offers(pin.ecosystem, rules.settings.registry.as_deref(), auth.as_ref(), &pin.name)?
+            .context("the registry does not know it")?;
+        choose(rules, auth.as_ref(), &pin.name, &from, &offers, &|_| true, sources, now)?
     };
     Ok(to.map(|to| Update { ecosystem: pin.ecosystem, name: pin.name.clone(), from, to }))
 }

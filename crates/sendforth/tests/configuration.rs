@@ -222,6 +222,7 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         json!({"versioning": {"dependencies": {"internal_bump": "minor", "workspace_only": true, "peer_bump": "major"}}}),
         json!({"versioning": {"dependencies": {"internal_bump": "major"}}}),
         json!({"update": {"pins": [{"file": "ci.yml", "pattern": "v(?<version>[\\d.]+)", "ecosystem": "action", "name": "o/r", "url": "https://example.com/{version}", "digest_pattern": "(?<digest>[0-9a-f]{64})"}]}}),
+        json!({"update": {"cargo": {"registry": "https://crates.example.com/index", "token_env": "REGISTRY_TOKEN", "username": "bot"}}}),
         json!({"forge": {"kind": "sourcehut"}}),
         json!({"publish": {"cargo": {"unknown": true}}}),
         json!({"packages": {"a": {"cargo": {"features": "a"}}}}),
@@ -254,5 +255,5 @@ fn the_schema_accepts_what_the_loader_accepts_and_nothing_else() {
         assert_eq!(validator.is_valid(case), loads, "{case}");
         accepted += usize::from(loads);
     }
-    assert_eq!(accepted, 18);
+    assert_eq!(accepted, 19);
 }
