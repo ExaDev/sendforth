@@ -520,9 +520,17 @@ let package = Package(
         commit(origin.path(), &format!("v{}", version()));
         redirect(&mut swift, &address, origin.path());
     }
-    let repository = repository();
-    let output = swift.args(["run", "demo"]).arg(repository.path()).current_dir(scratch.path()).output().unwrap();
-    let said = [output.stdout, output.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
-    assert!(output.status.success(), "{said}");
+    // Build and run in separate invocations: on macOS 15 with Swift 6.1, `swift run` calls `execv` inside `swift-package` right after `URLSession` downloads a remote binary target, and the kernel terminates `swift-package` with SIGKILL before `demo` starts.
+    let mut build = Command::new("swift");
+    if !released() {
+        redirect(&mut build, &address, origin.path());
+    }
+    let built = build.arg("build").current_dir(scratch.path()).output().unwrap();
+    let said = [built.stdout, built.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+    assert!(built.status.success(), "{said}");
     assert!(!said.contains("built for newer"), "the library needs a newer macOS than the package says: {said}");
+    let repository = repository();
+    let output = swift.args(["run", "--skip-build", "demo"]).arg(repository.path()).current_dir(scratch.path()).output().unwrap();
+    let ran = [output.stdout, output.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+    assert!(output.status.success(), "{ran}");
 }
