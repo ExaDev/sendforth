@@ -28,8 +28,12 @@ impl Context<'_> {
     fn scoop(&self) -> Result<String, TapError> {
         let mut architecture = BTreeMap::new();
         let mut programs = Vec::new();
-        for (job, asset) in self.archives(Os::Windows)? {
-            programs = job.programs().into_iter().map(|program| job.target.program(program)).collect();
+        for (job, asset) in self.archives_allowing_tree(Os::Windows)? {
+            programs = if job.build.makes() == crate::config::Makes::Tree {
+                job.tree_launchers()
+            } else {
+                job.programs().into_iter().map(|program| job.target.program(program)).collect()
+            };
             let name = if job.target.arch == Arch::Arm64 { "arm64" } else { "64bit" };
             architecture.insert(
                 name,

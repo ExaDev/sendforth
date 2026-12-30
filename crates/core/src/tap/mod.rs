@@ -378,9 +378,18 @@ impl<'a> Context<'a> {
 
     /// The archives of the build for an operating system, each with the job that made it.
     fn archives(&self, os: Os) -> Result<Vec<(Prepared<'a>, &Asset)>, TapError> {
+        self.archives_with(os, false)
+    }
+
+    /// The archives of the build for an operating system, including directory builds such as `jlink` and `jpackage`.
+    fn archives_allowing_tree(&self, os: Os) -> Result<Vec<(Prepared<'a>, &Asset)>, TapError> {
+        self.archives_with(os, true)
+    }
+
+    fn archives_with(&self, os: Os, allow_tree: bool) -> Result<Vec<(Prepared<'a>, &Asset)>, TapError> {
         let mut archives = Vec::new();
         for job in self.jobs()?.into_iter().filter(|job| job.target.os == os) {
-            if job.build.makes() == Makes::Tree {
+            if !allow_tree && job.build.makes() == Makes::Tree {
                 return Err(self.missing(format!("build.{} makes a directory, and this installs programs", self.build)));
             }
             let name = job.archive().ok_or_else(|| self.missing(format!("build.{} makes no archive", self.build)))?;

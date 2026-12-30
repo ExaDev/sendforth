@@ -187,3 +187,46 @@ fn a_changelog_keeps_its_line_endings() {
     assert!(added.starts_with(head) && added.ends_with(rest) && added.contains("1.1.0"), "{added:?}");
     assert_eq!(added.matches('\n').count(), added.matches("\r\n").count(), "{added:?}");
 }
+
+#[test]
+fn directory_builds_install_into_homebrew_libexec_and_scoop_bin() {
+    let manifest = "[package]\nname='demo'\nversion='1.0.0'\ndescription='Java runtime app.'\nlicense='MIT'";
+    for (kind, jvm, brew_install, scoop_bin) in [
+        (
+            "jlink",
+            "{module = 'demo', main_class = 'demo.Main'}",
+            "  def install\n    libexec.install Dir[\"*\"]\n    bin.install_symlink libexec/\"bin/demo\"\n  end\n",
+            "bin/demo.bat",
+        ),
+        (
+            "jpackage",
+            "{jar = 'lib/demo.jar', package = 'app-image'}",
+            "  def install\n    libexec.install Dir[\"*\"]\n    bin.install_symlink libexec/\"Contents/MacOS/demo\" if OS.mac?\n    bin.install_symlink libexec/\"bin/demo\" if OS.linux?\n  end\n",
+            "demo.exe",
+        ),
+    ] {
+        let config = format!(
+            "[build.demo]\nkind = '{kind}'\ntargets = ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc']\njvm = {jvm}\n[taps.formula.demo]\n[taps.scoop.demo]\n"
+        );
+        let plan = Fixture::new(&[("Cargo.toml", manifest)]).tag(&["v1.0.0"]).touch("feat: x", "src/main.rs").plan(&config);
+        let files = rendered(&plan);
+        let formula = &files[0].text;
+        assert!(formula.contains(brew_install), "{kind}: {formula}");
+        assert!(formula.contains("assert_predicate bin/\"demo\", :exist?"), "{kind}: {formula}");
+        let scoop: serde_json::Value = serde_json::from_str(&files[1].text).unwrap();
+        assert_eq!(scoop["bin"], serde_json::json!([scoop_bin]), "{kind}");
+        assert_eq!(scoop["architecture"]["64bit"]["extract_dir"], "demo-v1.1.0-x86_64-pc-windows-msvc", "{kind}");
+
+        let nix_config = format!(
+            "[build.demo]\nkind = '{kind}'\ntargets = ['x86_64-unknown-linux-gnu']\njvm = {jvm}\n[taps.nix.demo]\n"
+        );
+        let nix_plan = Fixture::new(&[("Cargo.toml", manifest)]).tag(&["v1.0.0"]).touch("feat: x", "src/main.rs").plan(&nix_config);
+        let name = Prepared::new(&nix_plan, "demo", "x86_64-unknown-linux-gnu").unwrap().archive().unwrap();
+        let error = deliveries(&nix_plan, &|tag| {
+            vec![Asset { name: name.clone(), url: format!("https://example.com/{tag}/{name}"), sha256: "ab".repeat(32), size: 1 }]
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("makes a directory, and this installs programs"), "{kind}: {error}");
+    }
+}

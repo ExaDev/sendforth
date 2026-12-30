@@ -23,6 +23,8 @@ pub enum Expression {
     Keyword(&'static str, Box<Expression>),
     /// A method call with parentheses.
     Call(&'static str, Vec<Expression>),
+    /// An indexed constant or call, as `Dir["*"]`.
+    Index(&'static str, Box<Expression>),
 }
 
 /// A statement.
@@ -106,6 +108,7 @@ impl Display for Expression {
                 joined(formatter, arguments)?;
                 formatter.write_str(")")
             }
+            Self::Index(target, index) => write!(formatter, "{target}[{index}]"),
         }
     }
 }

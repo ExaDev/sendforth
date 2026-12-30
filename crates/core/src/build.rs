@@ -363,6 +363,23 @@ impl<'a> Prepared<'a> {
         if names.is_empty() { vec![self.name] } else { names.iter().map(String::as_str).collect() }
     }
 
+    /// The launcher paths inside the archive of a build that makes a directory, such as `jlink` or `jpackage` with `app-image`.
+    #[must_use]
+    pub fn tree_launchers(&self) -> Vec<String> {
+        if self.build.makes() != Makes::Tree {
+            return Vec::new();
+        }
+        let path = match (self.build.kind, self.target.os) {
+            (BuildKind::Jlink, Os::Windows) => format!("bin/{}.bat", self.name),
+            (BuildKind::Jlink, _) => format!("bin/{}", self.name),
+            (BuildKind::Jpackage, Os::Macos) => format!("Contents/MacOS/{}", self.name),
+            (BuildKind::Jpackage, Os::Windows) => format!("{}.exe", self.name),
+            (BuildKind::Jpackage, Os::Linux) => format!("bin/{}", self.name),
+            _ => return Vec::new(),
+        };
+        vec![path]
+    }
+
     /// The archive's format.
     #[must_use]
     pub fn format(&self) -> ArchiveFormat {
