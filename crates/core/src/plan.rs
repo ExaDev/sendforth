@@ -4,7 +4,7 @@ use crate::build::{self, BuildError, Job};
 use crate::change_file::{self, ChangeFile, ChangeFileError, Effect};
 use crate::channel::{ChannelError, DEFAULT, Place, Standing, Tip, Track, TrackKind};
 use crate::commit::{self, Commit, HeaderPatternError, Message, Parser};
-use crate::config::{CommitMode, Config, FirstRelease, ForgeKind, Group, Level, Relation};
+use crate::config::{CommitMode, Config, DependencyPolicy, FirstRelease, ForgeKind, Group, Level, PeerBump, Relation};
 use crate::history::{Commits, History, MissingCommit, Node, Released, Tag};
 use crate::manifest::Files;
 use crate::packages::{Package, Packages, PackagesError};
@@ -600,7 +600,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             state.raise(request.bump, Cause::Plugin { name: plugin.clone(), reason: request.reason.clone() });
         }
     }
-    spread(&packages, &mut states);
+    spread(&packages, &config.versioning.dependencies, &mut states);
     check_unclaimed(config, &history, &states)?;
 
     let subject = config.commit.subject();
@@ -997,13 +997,20 @@ fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Par
 }
 
 /// Carries releases along dependencies and through groups until nothing changes. Bumps only grow, so this ends.
-fn spread(packages: &Packages, states: &mut BTreeMap<&str, State<'_>>) {
+fn spread(packages: &Packages, policy: &DependencyPolicy, states: &mut BTreeMap<&str, State<'_>>) {
     loop {
         let mut changed = false;
         for package in &packages.ordered {
             for (dependency, relation) in &package.dependencies {
                 let Some(theirs) = states.get(dependency.as_str()).and_then(|state| state.bump) else { continue };
-                let bump = if *relation == Relation::Bundles { theirs } else { Bump::Patch };
+                let bump = match relation {
+                    Relation::Bundles => theirs,
+                    Relation::Peer => match policy.peer_bump {
+                        PeerBump::Major => Bump::Major,
+                        PeerBump::Internal => policy.internal_bump.bump(),
+                    },
+                    Relation::Depends | Relation::None => policy.internal_bump.bump(),
+                };
                 if let Some(state) = states.get_mut(package.id.as_str()).filter(|state| !state.settled.contains(dependency)) {
                     changed |= state.raise(bump, Cause::Dependency { package: dependency.clone() });
                 }

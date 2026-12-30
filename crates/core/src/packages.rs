@@ -439,6 +439,7 @@ impl Selection {
                 .find(|(_, other)| other.ecosystem == Ecosystem::Cargo && other.directory == *directory)
                 .map(|(index, _)| (index, Relation::Depends)),
             Reference::Name(ecosystem, name) => named(*ecosystem, name).map(|index| (index, Relation::Depends)),
+            Reference::Peer(ecosystem, name) => named(*ecosystem, name).map(|index| (index, Relation::Peer)),
             Reference::Bundled(ecosystem, name) => named(*ecosystem, name).map(|index| (index, Relation::Bundles)),
             Reference::Development(ecosystem, name) => named(*ecosystem, name)
                 .filter(|index| self.scope == Scope::Every || !self.released.contains_key(index))

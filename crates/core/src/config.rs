@@ -201,6 +201,8 @@ pub struct Versioning {
     pub initial_development: InitialDevelopment,
     /// The version of a package that has never been released.
     pub first_release: FirstRelease,
+    /// Policies for internal and peer dependency bumps and range rewriting.
+    pub dependencies: DependencyPolicy,
 }
 
 impl Default for Versioning {
@@ -211,8 +213,57 @@ impl Default for Versioning {
             rules: Vec::new(),
             initial_development: InitialDevelopment::default(),
             first_release: FirstRelease::default(),
+            dependencies: DependencyPolicy::default(),
         }
     }
+}
+
+/// What bump an internal dependency release gives its dependents.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum InternalBump {
+    /// Release dependents with a patch bump.
+    #[default]
+    Patch,
+    /// Release dependents with a minor bump.
+    Minor,
+}
+
+impl InternalBump {
+    /// The corresponding version bump.
+    #[must_use]
+    pub const fn bump(self) -> Bump {
+        match self {
+            Self::Patch => Bump::Patch,
+            Self::Minor => Bump::Minor,
+        }
+    }
+}
+
+/// What bump a peer dependency release gives its dependents.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeerBump {
+    /// Follow `versioning.dependencies.internal_bump`.
+    #[default]
+    Internal,
+    /// Release dependents with a major bump.
+    Major,
+}
+
+/// Policies for internal and peer dependency releases and range rewriting.
+#[cfg_attr(feature = "bindings", boltffi::data)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DependencyPolicy {
+    /// The bump given to a dependent when an internal dependency releases.
+    pub internal_bump: InternalBump,
+    /// When true, npm range rewriting changes only `workspace:` protocol ranges.
+    pub workspace_only: bool,
+    /// The bump given to a dependent when a peer dependency releases.
+    pub peer_bump: PeerBump,
 }
 
 /// What a commit releases.
@@ -742,9 +793,11 @@ pub struct DependencyRule {
 pub enum Relation {
     /// It does not, whatever the manifests say.
     None,
-    /// A release of the dependency patch-releases the dependent.
+    /// A release of the dependency releases the dependent according to `versioning.dependencies.internal_bump`.
     #[default]
     Depends,
+    /// A peer dependency; releases the dependent with `versioning.dependencies.peer_bump`.
+    Peer,
     /// The dependent ships the dependency's code inside its own, so it takes the dependency's bump.
     Bundles,
 }

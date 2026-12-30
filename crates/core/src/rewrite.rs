@@ -274,8 +274,12 @@ impl Rewriter<'_> {
     }
 
     fn npm_ranges(&self, document: &mut Document, holder: &Node) -> Result<(), RewriteError> {
+        let workspace_only = self.plan.config.versioning.dependencies.workspace_only;
         for kind in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
             for (name, range) in holder.get(kind).into_iter().flat_map(Node::entries) {
+                if workspace_only && !document.scalar(range).is_some_and(|text| text.starts_with("workspace:")) {
+                    continue;
+                }
                 if let Some(release) = self.of(Ecosystem::Npm).find(|release| release.package.published_name == name) {
                     self.range(document, range, release)?;
                 }
