@@ -3,19 +3,89 @@
 use crate::git::Git;
 use crate::http::{Http, check_private};
 use crate::registry::{index_path, wheel_or_source};
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
 use jiff::Timestamp;
-use reqwest::Method;
+use reqwest::{Method, Url};
 use semver::Version;
-use sendforth_core::config::Ecosystem;
+use sendforth_core::config::{Ecosystem, UpdateRules};
 use sendforth_core::manifest::normalise_python;
 use sendforth_core::update::uses::Tags;
 use sendforth_core::version;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::fmt::{self, Debug, Formatter};
 use std::rc::Rc;
 use tempfile::TempDir;
+
+/// A validated credential for one private update registry.
+#[derive(Clone)]
+pub(super) struct RegistryAuth {
+    pub registry: String,
+    pub host: String,
+    pub username: Option<String>,
+    pub token: String,
+}
+
+impl Debug for RegistryAuth {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RegistryAuth")
+            .field("registry", &self.registry)
+            .field("host", &self.host)
+            .field("has_username", &self.username.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RegistryAuth {
+    fn authorization(&self, ecosystem: Ecosystem) -> String {
+        match &self.username {
+            Some(username) => crate::http::basic(username, &self.token),
+            None if ecosystem == Ecosystem::Cargo => self.token.clone(),
+            None => format!("Bearer {}", self.token),
+        }
+    }
+}
+
+/// Reads the credential configured for `rules`, refusing forge tokens and untrusted hosts.
+pub(super) fn registry_auth(ecosystem: Ecosystem, rules: &UpdateRules) -> Result<Option<RegistryAuth>> {
+    if rules.token_env.is_none() && rules.username.is_none() && rules.username_env.is_none() {
+        return Ok(None);
+    }
+    let section = format!("update.{}", ecosystem.as_str().replace('-', "_"));
+    let Some(token_env) = rules.token_env.as_deref() else {
+        bail!("{section}: set `token_env` when configuring registry authentication");
+    };
+    ensure!(
+        !super::managers::CREDENTIALS.contains(&token_env),
+        "{section}: `token_env` cannot name `{token_env}`, which is a credential of the forge"
+    );
+    if let Some(username_env) = rules.username_env.as_deref() {
+        ensure!(
+            !super::managers::CREDENTIALS.contains(&username_env),
+            "{section}: `username_env` cannot name `{username_env}`, which is a credential of the forge"
+        );
+    }
+    let Some(raw) = rules.registry.as_deref() else {
+        bail!("{section}: `token_env` requires `registry` to name the host that may receive it");
+    };
+    let clean = raw.trim_start_matches("sparse+").trim_end_matches('/');
+    let public: &[&str] = match ecosystem {
+        Ecosystem::Cargo => &["index.crates.io"],
+        Ecosystem::Python => &["pypi.org"],
+        Ecosystem::Go => &["proxy.golang.org"],
+        _ => &["registry.npmjs.org"],
+    };
+    crate::registry::check_trusted(clean, public)?;
+    let host = Url::parse(clean)?.host_str().unwrap_or_default().to_owned();
+    let token = std::env::var(token_env).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{token_env}` is not set"))?;
+    let username = match rules.username_env.as_deref() {
+        Some(name) => Some(std::env::var(name).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{name}` is not set"))?),
+        None => rules.username.clone(),
+    };
+    Ok(Some(RegistryAuth { registry: clean.to_owned(), host, username, token }))
+}
 
 /// One version that a registry has.
 #[derive(Clone, Debug)]
@@ -36,7 +106,7 @@ pub(super) struct Sources {
     /// The address of GitHub's API and of its pages.
     api: String,
     server: String,
-    offers: BTreeMap<(Ecosystem, String), Option<Rc<Vec<Offer>>>>,
+    offers: BTreeMap<(Ecosystem, String, String), Option<Rc<Vec<Offer>>>>,
     tags: BTreeMap<String, Rc<Tags>>,
     times: BTreeMap<(String, String), Option<i64>>,
     scratch: TempDir,
@@ -82,17 +152,31 @@ impl Sources {
         crate::digest::of(response).with_context(|| format!("could not hash {url}"))
     }
 
+    fn client(&self, ecosystem: Ecosystem, auth: Option<&RegistryAuth>) -> Result<Http> {
+        match auth {
+            Some(auth) => Http::new(Some(auth.authorization(ecosystem))),
+            None => Ok(self.http.clone()),
+        }
+    }
+
     /// The versions of `name`, withdrawn ones left out, or `None` when the registry does not know it.
-    pub fn offers(&mut self, ecosystem: Ecosystem, registry: Option<&str>, name: &str) -> Result<Option<Rc<Vec<Offer>>>> {
-        let key = (ecosystem, name.to_owned());
+    pub fn offers(
+        &mut self,
+        ecosystem: Ecosystem,
+        registry: Option<&str>,
+        auth: Option<&RegistryAuth>,
+        name: &str,
+    ) -> Result<Option<Rc<Vec<Offer>>>> {
+        let key = (ecosystem, registry.unwrap_or_default().to_owned(), name.to_owned());
         if let Some(known) = self.offers.get(&key) {
             return Ok(known.clone());
         }
+        let client = self.client(ecosystem, auth)?;
         let found = match ecosystem {
-            Ecosystem::Cargo => self.crates(registry.unwrap_or("https://index.crates.io"), name),
-            Ecosystem::Python => self.python(registry.unwrap_or("https://pypi.org/simple"), name),
-            Ecosystem::Go => self.go(registry.unwrap_or("https://proxy.golang.org"), name),
-            _ => self.npm(registry.unwrap_or("https://registry.npmjs.org"), name),
+            Ecosystem::Cargo => self.crates(&client, registry.unwrap_or("https://index.crates.io"), name),
+            Ecosystem::Python => self.python(&client, registry.unwrap_or("https://pypi.org/simple"), name),
+            Ecosystem::Go => self.go(&client, registry.unwrap_or("https://proxy.golang.org"), name),
+            _ => self.npm(&client, registry.unwrap_or("https://registry.npmjs.org"), name),
         };
         let found = found.with_context(|| format!("could not see which versions of {name} there are"))?.map(Rc::new);
         self.offers.insert(key, found.clone());
@@ -100,7 +184,14 @@ impl Sources {
     }
 
     /// When the version that is `written` so was published.
-    pub fn published(&mut self, ecosystem: Ecosystem, registry: Option<&str>, name: &str, written: &str) -> Result<Option<i64>> {
+    pub fn published(
+        &mut self,
+        ecosystem: Ecosystem,
+        registry: Option<&str>,
+        auth: Option<&RegistryAuth>,
+        name: &str,
+        written: &str,
+    ) -> Result<Option<i64>> {
         if ecosystem == Ecosystem::Go {
             #[derive(Deserialize)]
             struct Info {
@@ -112,16 +203,17 @@ impl Sources {
                 return Ok(*known);
             }
             let proxy = registry.unwrap_or("https://proxy.golang.org").trim_end_matches('/');
-            let info: Option<Info> = self.http.get(&format!("{proxy}/{}/@v/{}.info", go_path(name), go_path(written)))?;
+            let client = self.client(ecosystem, auth)?;
+            let info: Option<Info> = client.get(&format!("{proxy}/{}/@v/{}.info", go_path(name), go_path(written)))?;
             let time = info.and_then(|info| seconds(&info.time));
             self.times.insert(key, time);
             return Ok(time);
         }
-        let offers = self.offers(ecosystem, registry, name)?;
+        let offers = self.offers(ecosystem, registry, auth, name)?;
         Ok(offers.and_then(|offers| offers.iter().find(|offer| offer.written == written)?.published))
     }
 
-    fn crates(&self, index: &str, name: &str) -> Result<Option<Vec<Offer>>> {
+    fn crates(&self, client: &Http, index: &str, name: &str) -> Result<Option<Vec<Offer>>> {
         #[derive(Deserialize)]
         struct Line {
             vers: Version,
@@ -130,7 +222,7 @@ impl Sources {
         }
         let index = index.trim_start_matches("sparse+").trim_end_matches('/');
         let url = format!("{index}/{}", index_path(name));
-        let response = match self.http.send(&Method::GET, &url, &Ok) {
+        let response = match client.send(&Method::GET, &url, &Ok) {
             Err(error) if crate::http::is_refused(&error, reqwest::StatusCode::NOT_FOUND) => return Ok(None),
             response => response?,
         };
@@ -149,7 +241,7 @@ impl Sources {
         Ok(Some(lines.into_iter().filter(|line| !line.yanked).map(offer).collect()))
     }
 
-    fn npm(&self, registry: &str, name: &str) -> Result<Option<Vec<Offer>>> {
+    fn npm(&self, client: &Http, registry: &str, name: &str) -> Result<Option<Vec<Offer>>> {
         #[derive(Deserialize)]
         struct Package {
             #[serde(default)]
@@ -160,7 +252,7 @@ impl Sources {
             tags: BTreeMap<String, String>,
         }
         let url = format!("{}/{}", registry.trim_end_matches('/'), name.replace('/', "%2f"));
-        let Some(package) = self.http.get::<Package>(&url)? else { return Ok(None) };
+        let Some(package) = client.get::<Package>(&url)? else { return Ok(None) };
         // What is newer than `latest` was published for those who ask for it by another name.
         let latest = package.tags.get("latest").and_then(|latest| Version::parse(latest).ok());
         let offer = |(written, manifest): (&String, &Value)| {
@@ -173,7 +265,7 @@ impl Sources {
         Ok(Some(package.versions.iter().filter_map(offer).collect()))
     }
 
-    fn python(&self, index: &str, name: &str) -> Result<Option<Vec<Offer>>> {
+    fn python(&self, client: &Http, index: &str, name: &str) -> Result<Option<Vec<Offer>>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
         struct File {
@@ -187,7 +279,7 @@ impl Sources {
             files: Vec<File>,
         }
         let url = format!("{}/{}/", index.trim_end_matches('/'), normalise_python(name));
-        let Some(project) = self.http.get_as::<Project>(&url, "application/vnd.pypi.simple.v1+json")? else { return Ok(None) };
+        let Some(project) = client.get_as::<Project>(&url, "application/vnd.pypi.simple.v1+json")? else { return Ok(None) };
         let mut offers: BTreeMap<String, Offer> = BTreeMap::new();
         // A file is withdrawn when the field holds true or a reason.
         for file in project.files.into_iter().filter(|file| matches!(file.yanked, Value::Null | Value::Bool(false))) {
@@ -203,9 +295,9 @@ impl Sources {
         Ok(Some(offers.into_values().collect()))
     }
 
-    fn go(&self, proxy: &str, name: &str) -> Result<Option<Vec<Offer>>> {
+    fn go(&self, client: &Http, proxy: &str, name: &str) -> Result<Option<Vec<Offer>>> {
         let url = format!("{}/{}/@v/list", proxy.trim_end_matches('/'), go_path(name));
-        let response = match self.http.send(&Method::GET, &url, &Ok) {
+        let response = match client.send(&Method::GET, &url, &Ok) {
             Err(error)
                 if [reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::GONE]
                     .iter()

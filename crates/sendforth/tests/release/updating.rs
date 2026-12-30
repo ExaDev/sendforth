@@ -236,6 +236,59 @@ fn a_pin_with_a_url_rewrites_its_digest_together_with_its_version() {
 }
 
 #[test]
+fn a_private_registry_uses_its_own_credential_only_when_trusted() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let line = crate_lines("secret-crate", &[("1.0.0", 90, ""), ("1.1.0", 30, "")])
+        .into_iter()
+        .map(|entry| format!("{entry}\n"))
+        .collect::<String>();
+    let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&saw);
+    let handle = std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let auth = request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("authorization"))
+                .map(|header| header.value.to_string())
+                .unwrap_or_default();
+            recorded.lock().unwrap().push(auth.clone());
+            if auth == "private-tok" {
+                request.respond(tiny_http::Response::from_string(line.clone())).unwrap();
+            } else {
+                request.respond(tiny_http::Response::from_string("no").with_status_code(401)).unwrap();
+            }
+        }
+    });
+    let manifest = "[package]\nname = 'demo'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\nsecret-crate = '1'\n";
+    let setup = |token_env: &str| {
+        let mut demo = Demo::new();
+        let config = format!("[update]\ndelivery = 'commit'\n[update.cargo]\nregistry = '{base}/index'\ntoken_env = '{token_env}'\n");
+        demo.commit("feat: start", &[("Cargo.toml", manifest), ("src/lib.rs", ""), ("sendforth.toml", &config)]);
+        demo.git(&["push", "--quiet", "origin", "main"]);
+        demo
+    };
+    let forge = setup("GITHUB_TOKEN");
+    assert!(forge.error(&["update", "--dry-run"]).contains("cannot name `GITHUB_TOKEN`"));
+
+    let untrusted = setup("PRIVATE_REG_TOKEN");
+    assert!(untrusted.error(&["update", "--dry-run"]).contains("set SENDFORTH_REGISTRIES"));
+
+    let mut missing = setup("PRIVATE_REG_TOKEN");
+    missing.environment.push(("SENDFORTH_REGISTRIES", "127.0.0.1".to_owned()));
+    assert!(missing.error(&["update", "--dry-run"]).contains("`PRIVATE_REG_TOKEN` is not set"));
+
+    let mut ok_demo = setup("PRIVATE_REG_TOKEN");
+    ok_demo.environment.push(("SENDFORTH_REGISTRIES", "127.0.0.1".to_owned()));
+    ok_demo.environment.push(("PRIVATE_REG_TOKEN", "private-tok".to_owned()));
+    let report = ok_demo.ok(&["update", "--dry-run"]);
+    assert!(report.contains("cargo secret-crate: 1.0.0 -> 1.1.0"), "{report}");
+    assert_eq!(*saw.lock().unwrap(), ["private-tok"]);
+    drop(handle);
+}
+
+#[test]
 fn a_marketplace_takes_the_new_version_of_a_plugin_from_elsewhere() {
     let demo = Demo::new();
     release_action(&demo, &["v1.0.0"], 100);

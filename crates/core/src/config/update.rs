@@ -138,6 +138,15 @@ pub struct UpdateRules {
     /// The address of the registry to ask for versions: a sparse index of crates, an npm registry, a simple index of Python distributions or a Go module proxy. The public one when left out. The package manager keeps to its own configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The environment variable holding the credential for `registry`, which may not be a forge token. The host must be public or listed in `SENDFORTH_REGISTRIES`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// The user name for basic authentication against `registry`. When left out, the credential is sent as a bearer token (or raw token for Cargo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The environment variable holding the user name for basic authentication against `registry`, in place of `username`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
     /// The type of the commits that update only this kind, in place of the setting for every kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_type: Option<String>,
@@ -155,6 +164,9 @@ impl Default for UpdateRules {
             refresh_lockfile: false,
             pin: true,
             registry: None,
+            token_env: None,
+            username: None,
+            username_env: None,
             commit_type: None,
         }
     }

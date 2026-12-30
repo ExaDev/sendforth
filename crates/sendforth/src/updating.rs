@@ -374,8 +374,9 @@ fn apply(root: &Path, unit: &Unit, found: &Found, config: &Config, sources: &mut
     let mut made = Vec::new();
     if let Some(ecosystem) = unit.refreshes {
         let rules = Rules::new(&config.update, ecosystem).context("the lockfile has no rules")?;
+        let auth = sources::registry_auth(ecosystem, rules.settings)?;
         for project in found.refreshes.iter().filter(|project| project.ecosystem == ecosystem) {
-            Manager { root, project, rules, now }.refresh(sources)?;
+            Manager { root, project, rules, auth: auth.as_ref(), now }.refresh(sources)?;
         }
         return Ok(made);
     }
@@ -416,7 +417,8 @@ fn apply(root: &Path, unit: &Unit, found: &Found, config: &Config, sources: &mut
             .map(|change| &change.update)
             .collect();
         let rules = Rules::new(&config.update, project.ecosystem).context("the project has no rules")?;
-        let manager = Manager { root, project, rules, now };
+        let auth = sources::registry_auth(project.ecosystem, rules.settings)?;
+        let manager = Manager { root, project, rules, auth: auth.as_ref(), now };
         manager.update(&own, sources)?;
         made.extend(manager.made());
     }
