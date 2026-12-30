@@ -50,6 +50,9 @@ pub struct Package {
     pub group: Option<String>,
     /// The packages of this repository that it is built from or needs, by id.
     pub dependencies: BTreeMap<String, Relation>,
+    /// Other packages whose release-note entries are folded into this package's notes without adding a dependency bump.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog_include: Vec<String>,
 }
 
 /// Why the packages of a repository cannot be determined.
@@ -166,6 +169,22 @@ impl Packages {
         for (id, dependencies) in selection.dependencies(config, &names)? {
             if let Some(package) = packages.iter_mut().find(|package| package.id == id) {
                 package.dependencies = dependencies;
+            }
+        }
+        let includes: Vec<(String, Vec<String>)> = selection
+            .released
+            .values()
+            .filter(|(.., settings)| !settings.changelog_include.is_empty())
+            .map(|(id, _, settings)| {
+                let context = format!("packages.{id}.changelog_include");
+                let targets =
+                    names.members(&context, &settings.changelog_include)?.into_iter().filter(|target| target != id).collect();
+                Ok((id.clone(), targets))
+            })
+            .collect::<Result<_, PackagesError>>()?;
+        for (id, targets) in includes {
+            if let Some(package) = packages.iter_mut().find(|package| package.id == id) {
+                package.changelog_include = targets;
             }
         }
         let groups = groups(config, repository, &selection, &names)?;
@@ -394,6 +413,7 @@ impl Selection {
                 tag: default_tag(manifest.ecosystem, &manifest.directory, true),
                 group: None,
                 dependencies: BTreeMap::new(),
+                changelog_include: Vec::new(),
             })
             .collect()
     }

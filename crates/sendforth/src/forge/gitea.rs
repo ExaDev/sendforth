@@ -550,6 +550,32 @@ impl Forge for Gitea {
         }
         Ok(found)
     }
+
+    fn commit_author(&self, commit: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            login: String,
+        }
+        #[derive(Deserialize)]
+        struct CommitDetails {
+            author: Option<User>,
+        }
+        let details: Option<CommitDetails> = self.http.get(&format!("{}/git/commits/{commit}", self.api))?;
+        Ok(details.and_then(|found| found.author.map(|user| user.login)))
+    }
+
+    fn pull_author(&self, number: u64) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            login: String,
+        }
+        #[derive(Deserialize)]
+        struct PullAuthor {
+            user: Option<User>,
+        }
+        let pull: Option<PullAuthor> = self.http.get(&format!("{}/pulls/{number}", self.api))?;
+        Ok(pull.and_then(|found| found.user.map(|user| user.login)))
+    }
 }
 
 /// The workflow and the job in the name of a status, which the forge writes as `workflow / job (event)`.

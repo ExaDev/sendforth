@@ -59,6 +59,9 @@ pub struct Line {
     pub scope: Option<String>,
     /// What changed.
     pub text: String,
+    /// The author's forge username, when `notes.contributors` is enabled and known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// The commit's page, or its id when the repository has no web address.
     pub commit: Option<Link>,
     /// The issues and pull requests the commit mentions, other than those its text shows.
@@ -136,6 +139,7 @@ pub fn document_with(plan: &Plan, unit: &Unit<'_>, layout: &[Section]) -> Docume
             scope: None,
             // The name alone does not say what changed in it.
             text: Link { text: format!("{} {}", other.package.name, other.version), url: page(&other.tag) }.to_string(),
+            author: None,
             commit: None,
             references: Vec::new(),
             details: None,
@@ -204,6 +208,7 @@ fn part(settings: &Notes, title: String, entries: Vec<(&Entry, String, Option<St
         let references = entry.references.iter().filter(|number| !text.contains(&format!("#{number}")));
         let line = Line {
             scope,
+            author: settings.contributors.then(|| entry.author_username.clone()).flatten(),
             commit: Some(Link { text: entry.id.chars().take(7).collect(), url: links.map(|links| links.commit(&entry.id)) }),
             references: references
                 .map(|number| Link { text: format!("#{number}"), url: links.map(|links| links.issue(*number)) })
@@ -232,6 +237,9 @@ impl Display for Line {
             write!(formatter, "**{scope}:** ")?;
         }
         formatter.write_str(&self.text)?;
+        if let Some(author) = &self.author {
+            write!(formatter, " by @{author}")?;
+        }
         let links: Vec<String> = self.commit.iter().chain(&self.references).map(ToString::to_string).collect();
         if !links.is_empty() {
             write!(formatter, " ({})", links.join(", "))?;

@@ -318,6 +318,9 @@ pub struct Entry {
     pub id: String,
     /// The author's name.
     pub author: String,
+    /// The author's username on the forge, when `notes.contributors` is enabled and the forge supplied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
     /// The message, taken apart.
     pub message: Message,
     /// The issues and pull requests it mentions.
@@ -609,6 +612,30 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
         ));
     }
     let versions = versions(config, place, &packages.groups, &states, &mut warnings)?;
+    let included: BTreeMap<String, Vec<Entry>> = packages
+        .ordered
+        .iter()
+        .filter(|package| versions.contains_key(package.id.as_str()) && !package.changelog_include.is_empty())
+        .map(|package| {
+            let mut seen: BTreeSet<(String, Option<String>)> = states
+                .get(package.id.as_str())
+                .into_iter()
+                .flat_map(|state| &state.commits)
+                .map(|entry| (entry.id.clone(), entry.file.clone()))
+                .collect();
+            let mut extra = Vec::new();
+            for other in &package.changelog_include {
+                if let Some(state) = states.get(other.as_str()) {
+                    for entry in &state.commits {
+                        if seen.insert((entry.id.clone(), entry.file.clone())) {
+                            extra.push(entry.clone());
+                        }
+                    }
+                }
+            }
+            (package.id.clone(), extra)
+        })
+        .collect();
     let mut plan = Plan {
         track: place.map(|place| place.track.clone()),
         // The full release that follows the prereleases needs their change files too.
@@ -652,6 +679,10 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
                 repository.semver_breaking.iter().filter(|breaking| breaking.package == package.id).map(|breaking| breaking.report.clone()),
             );
         }
+        let mut commits = state.commits;
+        if let Some(extra) = included.get(&package.id) {
+            commits.extend(extra.iter().cloned());
+        }
         plan.releases.push(Release {
             package: package.clone(),
             bump: state.last.is_some().then_some(state.bump).flatten(),
@@ -659,7 +690,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
             version: version.clone(),
             tag,
             causes: state.causes.into_iter().collect(),
-            commits: state.commits,
+            commits,
             added,
         });
     }
@@ -684,7 +715,9 @@ pub fn set_version(
     let commits = Commits::new(&repository.commits);
     let parser = Parser::new(&config.commits)?;
     let standing = Standing::find(config, repository)?;
-    let pending = Pending::read(&repository.files, config, &packages)?;
+    let order = history.since(None);
+    let mut relevant: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut ranges = Vec::with_capacity(packages.ordered.len());
     let mut plan = Plan::empty(repository, config);
     for package in &packages.ordered {
         let last = standing.base(&history, package);
@@ -694,6 +727,13 @@ pub fn set_version(
         }
         let range = history.since(last.as_ref().map(|release| release.commit.as_str()));
         let range = range.into_iter().map(|id| commits.get(id)).collect::<Result<Vec<_>, _>>()?;
+        for commit in &range {
+            relevant.entry(commit.id.as_str()).or_default().insert(package.id.as_str());
+        }
+        ranges.push((package, last, range));
+    }
+    let pending = Pending::read(&repository.files, &repository.commits, &order, &relevant, config, &packages)?;
+    for (package, last, range) in ranges {
         let found = analyse(&packages, package, config, &parser, &pending, &without_reverted(range));
         let tag = package.tag.render(&package.tag_name, version);
         plan.releases.push(Release {
@@ -914,6 +954,7 @@ fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Par
             found.entries.push(Entry {
                 id: commit.id.clone(),
                 author: commit.author.clone(),
+                author_username: None,
                 references: commit::references(&format!(
                     "{}\n{summary}\n{}",
                     commit.message,
@@ -944,6 +985,7 @@ fn analyse(packages: &Packages, package: &Package, config: &Config, parser: &Par
             found.entries.push(Entry {
                 id: commit.id.clone(),
                 author: commit.author.clone(),
+                author_username: None,
                 references: commit::references(&commit.message),
                 message,
                 file: None,

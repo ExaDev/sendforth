@@ -72,3 +72,30 @@ fn a_pull_request_template_writes_the_release_pull_request_body() {
     );
     assert!(body.contains("add a thing"), "{body}");
 }
+
+#[test]
+fn contributors_query_the_forge_only_when_enabled() {
+    let demo = Demo::released("");
+    demo.commit(
+        "chore: add contributor template",
+        &[
+            ("notes.j2", "{{ contributors | join(',') }}|{% for c in commits %}{{ c.author_username or '' }};{% endfor %}"),
+            ("sendforth.toml", "[notes]\ntemplate = 'notes.j2'\n"),
+        ],
+    );
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    let disabled = demo.plan();
+    assert!(
+        demo.github.state().reads.iter().all(|url| !url.contains("/commits/") && !url.contains("/pulls/")),
+        "{:?}",
+        demo.github.state().reads
+    );
+    assert_eq!(disabled["releases"][0]["commits"][0]["author_username"], serde_json::Value::Null);
+
+    let sha = disabled["releases"][0]["commits"][0]["id"].as_str().unwrap().to_owned();
+    demo.github.state().commit_authors.insert(sha, "octocat".to_owned());
+    demo.commit("chore: enable contributors", &[("sendforth.toml", "[notes]\ncontributors = true\ntemplate = 'notes.j2'\n")]);
+    demo.git(&["push", "--quiet", "origin", "main"]);
+    let rendered = demo.ok(&["notes"]);
+    assert!(rendered.starts_with("octocat") && rendered.contains("octocat;"), "{rendered}");
+}

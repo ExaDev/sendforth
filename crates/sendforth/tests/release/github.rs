@@ -30,6 +30,10 @@ pub struct State {
     pub latest: Option<u64>,
     /// Every request that changes something.
     pub changes: Vec<String>,
+    /// Every GET request path seen by the server.
+    pub reads: Vec<String>,
+    /// Login names returned for commit author lookups, keyed by full SHA.
+    pub commit_authors: BTreeMap<String, String>,
     /// Whether to do the next change and then answer as a gateway that timed out.
     pub lose_next_answer: bool,
     /// How many of the next lists of releases leave the newest one out.
@@ -212,6 +216,8 @@ impl State {
     fn answer(&mut self, base: &str, method: &Method, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
         if *method != Method::Get {
             self.changes.push(format!("{method} {url}"));
+        } else {
+            self.reads.push(url.to_owned());
         }
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -396,6 +402,18 @@ impl State {
                     _ => panic!("{method} {url}"),
                 }
             }
+            (Method::Get, ["commits", sha, "pulls"]) => match self.commit_authors.get(*sha) {
+                Some(login) => ok(json!([{ "user": { "login": login } }])),
+                None => ok(json!([])),
+            },
+            (Method::Get, ["commits", sha]) => match self.commit_authors.get(*sha) {
+                Some(login) => ok(json!({ "author": { "login": login } })),
+                None => missing,
+            },
+            (Method::Get, ["pulls", number]) => match self.pulls.iter().find(|pull| is(pull, "number", number)) {
+                Some(pull) => ok(pull.clone()),
+                None => missing,
+            },
             (Method::Get, ["pulls"]) => {
                 let wanted = |name: &str| query.split('&').find_map(|field| field.strip_prefix(name)?.strip_prefix('='));
                 let head = wanted("head").map(|head| head.strip_prefix("o:").unwrap().to_owned());

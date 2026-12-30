@@ -479,6 +479,8 @@ pub struct Notes {
     pub user_facing: Option<UserFacing>,
     /// Whether the notes end with a list of the files to install from: a table for each system, with a link to each installer and archive that the builds make, and the install scripts. A changelog never has one. The files of a build whose tool names them itself are not listed.
     pub downloads: bool,
+    /// Whether to append `by @username` from the forge and populate contributor usernames in templates. Off by default to avoid extra forge requests.
+    pub contributors: bool,
     /// A file, from the repository's root, with a Jinja template that writes the notes in place of the default. `sendforth schema template` shows what it can use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -500,6 +502,7 @@ impl Default for Notes {
             group_by_scope: false,
             user_facing: None,
             downloads: false,
+            contributors: false,
             template: None,
         }
     }
@@ -565,6 +568,9 @@ pub struct PackageSettings {
     /// Files besides the manifest that hold the version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub version_files: Vec<VersionFile>,
+    /// Other packages or globs whose entries are folded into this package's release notes without adding a dependency bump.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changelog_include: Vec<String>,
     /// The build that makes a package which has no manifest in the repository, such as the generated bindings of a crate. For a Python package each of its targets makes at least one wheel, and nothing is published before all are there. For an npm package its files are put together in `path`, with their `package.json`, before `pack` packs them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,

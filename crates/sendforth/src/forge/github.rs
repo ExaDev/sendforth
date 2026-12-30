@@ -600,6 +600,40 @@ impl Forge for GitHub {
         }
         Ok(found)
     }
+
+    fn commit_author(&self, commit: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            login: String,
+        }
+        #[derive(Deserialize)]
+        struct CommitPull {
+            user: Option<User>,
+        }
+        #[derive(Deserialize)]
+        struct CommitDetails {
+            author: Option<User>,
+        }
+        let pulls: Vec<CommitPull> = self.http.get(&format!("{}/commits/{commit}/pulls", self.api))?.unwrap_or_default();
+        if let Some(login) = pulls.into_iter().find_map(|pull| pull.user.map(|user| user.login)) {
+            return Ok(Some(login));
+        }
+        let details: Option<CommitDetails> = self.http.get(&format!("{}/commits/{commit}", self.api))?;
+        Ok(details.and_then(|found| found.author.map(|user| user.login)))
+    }
+
+    fn pull_author(&self, number: u64) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            login: String,
+        }
+        #[derive(Deserialize)]
+        struct PullAuthor {
+            user: Option<User>,
+        }
+        let pull: Option<PullAuthor> = self.http.get(&format!("{}/pulls/{number}", self.api))?;
+        Ok(pull.and_then(|found| found.user.map(|user| user.login)))
+    }
 }
 
 /// Derives the GraphQL endpoint from a REST API base URL.
