@@ -64,20 +64,20 @@ fn a_dependency_release_names_what_was_updated() {
 fn changelog_include_folds_entries_without_a_dependency_bump() {
     let fixture = Fixture::new(&[
         ("packages/app/package.json", r#"{"name":"app","version":"1.0.0"}"#),
-        ("packages/docs/package.json", r#"{"name":"docs","version":"1.0.0"}"#),
+        ("packages/extra/package.json", r#"{"name":"extra","version":"1.0.0"}"#),
     ])
-    .tag(&["app-v1.0.0", "docs-v1.0.0"])
-    .touch("fix: polish guide", "packages/docs/guide.md")
+    .tag(&["app-v1.0.0", "extra-v1.0.0"])
+    .touch("fix: polish extra", "packages/extra/index.js")
     .touch("feat: ship app", "packages/app/index.js");
-    let config = "[packages.app]\nchangelog_include = ['docs']\n[packages.docs]\n";
+    let config = "[packages.app]\nchangelog_include = ['extra']\n[packages.extra]\n";
     let plan = fixture.plan(config);
     let app = plan.releases.iter().find(|release| release.package.id == "app").unwrap();
     assert!(app.causes.iter().all(|cause| !matches!(cause, sendforth_core::plan::Cause::Dependency { .. })));
     assert_eq!(app.bump, Some(sendforth_core::version::Bump::Minor));
     let app_unit = plan.units().into_iter().find(|unit| unit.name == "app").unwrap();
     let rendered = document(&plan, &app_unit).unwrap().to_string();
-    assert!(rendered.contains("ship app") && rendered.contains("polish guide"), "{rendered}");
-    assert_eq!(rendered.matches("polish guide").count(), 1);
+    assert!(rendered.contains("ship app") && rendered.contains("polish extra"), "{rendered}");
+    assert_eq!(rendered.matches("polish extra").count(), 1);
 }
 
 #[test]
