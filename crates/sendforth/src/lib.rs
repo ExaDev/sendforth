@@ -49,4 +49,5 @@ pub mod tapping;
 pub mod tracking;
 pub mod tui;
 pub mod updating;
+pub mod versioning;
 mod windows;

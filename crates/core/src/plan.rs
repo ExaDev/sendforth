@@ -668,6 +668,48 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
     Ok(plan)
 }
 
+/// Builds a plan that sets the packages in `targets` directly to `version`, carrying each package's unreleased commits for changelog generation.
+///
+/// # Errors
+///
+/// Fails when the packages cannot be determined, a commit's details are missing, or a change file cannot be read.
+pub fn set_version(
+    repository: &Repository,
+    config: &Config,
+    targets: &BTreeSet<String>,
+    version: &Version,
+) -> Result<Plan, PlanError> {
+    let packages = Packages::find(config, &repository.name, &repository.files)?;
+    let history = History::new(&repository.head, &repository.graph, &repository.tags);
+    let commits = Commits::new(&repository.commits);
+    let parser = Parser::new(&config.commits)?;
+    let standing = Standing::find(config, repository)?;
+    let pending = Pending::read(&repository.files, config, &packages)?;
+    let mut plan = Plan::empty(repository, config);
+    for package in &packages.ordered {
+        let last = standing.base(&history, package);
+        if !targets.contains(&package.id) {
+            plan.unchanged.push(Unchanged { package: package.clone(), last });
+            continue;
+        }
+        let range = history.since(last.as_ref().map(|release| release.commit.as_str()));
+        let range = range.into_iter().map(|id| commits.get(id)).collect::<Result<Vec<_>, _>>()?;
+        let found = analyse(&packages, package, config, &parser, &pending, &without_reverted(range));
+        let tag = package.tag.render(&package.tag_name, version);
+        plan.releases.push(Release {
+            package: package.clone(),
+            previous: last,
+            version: version.clone(),
+            bump: None,
+            tag,
+            causes: Vec::new(),
+            commits: found.entries,
+            added: Vec::new(),
+        });
+    }
+    Ok(plan)
+}
+
 /// Refuses to start a package's versions afresh when the repository's plain version tags belong to nobody. That happens when a repository that released one thing gains a second package, which changes the default tag format.
 fn check_unclaimed(config: &Config, history: &History<'_>, states: &BTreeMap<&str, State<'_>>) -> Result<(), PlanError> {
     let plain = TagFormat::known("v{version}");
