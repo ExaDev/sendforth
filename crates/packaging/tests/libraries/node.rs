@@ -183,6 +183,21 @@ fn node_loads_the_library_in_each_way_that_the_process_allows() {
 
 #[test]
 #[ignore = "needs a release's files and two versions of Node.js; a workflow has them"]
+fn node_runs_an_operation_for_a_program_that_is_no_file() {
+    let (project, repository) = (project(), repository());
+    for node in nodes() {
+        let mut command = Command::new(&node.program);
+        // Only a program in a file has its own path before the arguments.
+        command.args(["--input-type=module", "--eval", PLAN, "--", "no file"]).arg(repository.path()).current_dir(project.path());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["plans"][0]["plan"]["releases"][0]["tag"], "v1.3.0", "{}: {answer}", node.loader);
+    }
+}
+
+#[test]
+#[ignore = "needs a release's files and two versions of Node.js; a workflow has them"]
 fn node_goes_on_while_an_operation_runs() {
     let (project, free) = (project(), repository());
     for node in nodes() {
