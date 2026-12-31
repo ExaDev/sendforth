@@ -216,11 +216,16 @@ jobs:
           get() { curl --fail --silent --show-error --location --retry 5 --output "$1" "$2" && echo "$3  $1" | sha256sum --check --quiet -; }
           get zig.zip https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
           get graalvm.zip https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.5.5.0.3/graalvm-community-jdk-25i5-25.0.5.0.3_windows-x64_bin.zip b02c3b162129fa8cbfa7ebd0fcc1ae6eba2fc736bf3bef8e40e5ace3e9d9a0d6
-          unzip -q zig.zip && mv zig-x86_64-windows-0.16.0 zig
-          unzip -q graalvm.zip && mv graalvm-community-* graalvm
+          python -m zipfile -e zig.zip .
+          mv zig-x86_64-windows-0.16.0 zig
+          python -m zipfile -e graalvm.zip .
+          mv graalvm-community-* graalvm
+          test -f "$HOME/tools/zig/zig.exe"
+          test -f "$HOME/tools/graalvm/bin/javac.exe"
           echo "$(cygpath -w "$HOME/tools/zig")" >> "$GITHUB_PATH"
           echo "GRAALVM_HOME=$(cygpath -w "$HOME/tools/graalvm")" >> "$GITHUB_ENV"
           npm install --global --force --silent bun@1.5.0 deno@2.9.10
+          echo "$(cygpath -w "$(npm prefix -g)")" >> "$GITHUB_PATH"
           python -m pip install --quiet poetry==2.5.3
       - run: |
           tests=(
