@@ -313,11 +313,7 @@ impl Operation for Change {
             }
         };
         let effect = change_file::Effect { bump, kind: input.kind, ..change_file::Effect::default() };
-        let change = ChangeFile {
-            targets: packages.into_iter().map(|name| (name, effect.clone())).collect(),
-            summary,
-            details,
-        };
+        let change = ChangeFile { targets: packages.into_iter().map(|name| (name, effect.clone())).collect(), summary, details };
         let text = change_file::write(&change)?;
         let slug = slug(&change.summary);
         ensure!(!slug.is_empty(), "the summary has no letter or digit to name the file with");

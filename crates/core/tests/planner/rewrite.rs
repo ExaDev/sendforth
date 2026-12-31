@@ -202,10 +202,7 @@ fn workspace_only_rewrites_only_workspace_protocol_npm_ranges() {
             "packages/b/package.json",
             "{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": { \"a\": \"workspace:^1.0.0\" }\n}\n",
         ),
-        (
-            "packages/c/package.json",
-            "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": { \"a\": \"^1.0.0\" }\n}\n",
-        ),
+        ("packages/c/package.json", "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": { \"a\": \"^1.0.0\" }\n}\n"),
     ])
     .tag(&["a-v1.0.0", "b-v1.0.0", "c-v1.0.0"])
     .touch("feat: x", "packages/a/index.js");

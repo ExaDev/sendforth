@@ -154,11 +154,8 @@ impl Npm {
             return Ok(());
         }
         let known = known.unwrap_or_default();
-        let tag = tag_override
-            .map(str::to_owned)
-            .or(channel)
-            .or_else(|| configured("tag"))
-            .unwrap_or_else(|| tag(&release.version, &known.tags));
+        let tag =
+            tag_override.map(str::to_owned).or(channel).or_else(|| configured("tag")).unwrap_or_else(|| tag(&release.version, &known.tags));
         let sha512 = Sha512::digest(&tarball);
         manifest.extend([
             ("_id".to_owned(), format!("{name}@{version}").into()),
@@ -254,14 +251,7 @@ impl Registry for Npm {
         true
     }
 
-    fn publish_tagged(
-        &self,
-        plan: &Plan,
-        release: &Release,
-        files: &[PathBuf],
-        tag: Option<&str>,
-        report: &mut Report,
-    ) -> Result<()> {
+    fn publish_tagged(&self, plan: &Plan, release: &Release, files: &[PathBuf], tag: Option<&str>, report: &mut Report) -> Result<()> {
         files.iter().try_for_each(|file| self.upload_with_tag(plan, release, file, tag, report))
     }
 
