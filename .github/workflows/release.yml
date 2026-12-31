@@ -223,6 +223,7 @@ jobs:
           curl --fail --location --output sendforth.pkg "https://github.com/ExaDev/sendforth/releases/download/$TAG/sendforth-$TAG-$processor-apple-darwin.pkg"
           sudo installer -pkg sendforth.pkg -target /
           test "sendforth ${TAG#v}" = "$(/usr/local/bin/sendforth --version)"
+          codesign --verify --strict /usr/local/bin/sendforth
           /usr/local/bin/sendforth plan --directory source
       - if: runner.os != 'Windows'
         run: |

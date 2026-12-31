@@ -15,7 +15,7 @@
 | Cargo | `cargo install sendforth --locked` |
 | Linux and macOS, without a package manager | `curl -fsSL https://github.com/ExaDev/sendforth/releases/latest/download/install.sh \| sh` |
 | Windows, without a package manager | `irm https://github.com/ExaDev/sendforth/releases/latest/download/install.ps1 \| iex` |
-| Debian, Fedora, Alpine, macOS and Windows | The `.deb`, `.rpm`, `.apk`, `.pkg` and `.msi` files of a [release](https://github.com/ExaDev/sendforth/releases). They are not signed, and macOS and Windows warn about theirs. |
+| Debian, Fedora, Alpine, macOS and Windows | The `.deb`, `.rpm`, `.apk`, `.pkg` and `.msi` files of a [release](https://github.com/ExaDev/sendforth/releases). No certificate signs them, and macOS and Windows warn about theirs. |
 | Any other | The archive for your platform from a [release](https://github.com/ExaDev/sendforth/releases). |
 
 The scripts install for you alone: into `~/.local/bin`, or `%LOCALAPPDATA%\Programs\sendforth` on Windows. `SENDFORTH_INSTALL_DIR` names another directory. They check the program before they unpack it, and change no settings.
