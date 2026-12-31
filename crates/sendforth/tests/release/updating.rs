@@ -272,7 +272,7 @@ fn a_private_registry_uses_its_own_credential_only_when_trusted() {
             }
         }
     });
-    let manifest = "[package]\nname = 'demo'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\nsecret-crate = '1'\n";
+    let manifest = "[package]\nname = 'demo'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\nsecret-crate = '=1.0.0'\n";
     let setup = |token_env: &str| {
         let mut demo = Demo::new();
         let config = format!("[update]\ndelivery = 'commit'\n[update.cargo]\nregistry = '{base}/index'\ntoken_env = '{token_env}'\n");

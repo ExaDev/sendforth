@@ -25,6 +25,22 @@ pub(super) struct Work<'a> {
     pub prepare: &'a dyn Fn(&mut Command),
 }
 
+/// Resolves `program` on `PATH`, accepting `.exe`, `.cmd` and `.bat` on Windows.
+fn resolve(program: &str) -> OsString {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            for extension in ["exe", "cmd", "bat"] {
+                let candidate = directory.join(format!("{program}.{extension}"));
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+    OsString::from(program)
+}
+
 /// Bun's name for a platform. See <https://bun.sh/docs/bundler/executables>.
 fn bun_target(target: &Target) -> String {
     let system = match target.os {
@@ -90,7 +106,7 @@ impl Work<'_> {
         for name in self.job.programs() {
             let entry = self.entry(name, if is_bun { "index.ts" } else { "main.ts" })?;
             let file = self.scratch.join(target.program(name));
-            let mut command = Command::new(if is_bun { "bun" } else { "deno" });
+            let mut command = Command::new(resolve(if is_bun { "bun" } else { "deno" }));
             if is_bun {
                 command.args(["build", "--compile", &format!("--target={}", bun_target(target)), "--outfile"]).arg(&file);
             } else {
@@ -231,14 +247,24 @@ impl Work<'_> {
 
     /// A program of the JDK that `JAVA_HOME` names, or of the one on the path.
     fn jdk(name: &str) -> Command {
-        match std::env::var_os("JAVA_HOME") {
-            Some(home) if !home.is_empty() => {
-                let file = Path::new(&home).join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() });
-                // GraalVM's `native-image` is a script on Windows, and not every JDK has it.
-                Command::new(if file.is_file() { file.into_os_string() } else { name.into() })
+        if let Some(home) = std::env::var_os("JAVA_HOME").filter(|home| !home.is_empty()) {
+            let bin = Path::new(&home).join("bin");
+            #[cfg(windows)]
+            for extension in ["exe", "cmd", "bat"] {
+                let candidate = bin.join(format!("{name}.{extension}"));
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
             }
-            _ => Command::new(name),
+            #[cfg(not(windows))]
+            {
+                let candidate = bin.join(name);
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            }
         }
+        Command::new(resolve(name))
     }
 
     /// The directory of a runtime with the application's modules in it, and one launcher.
