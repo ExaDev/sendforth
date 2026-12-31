@@ -704,12 +704,7 @@ pub fn plan(repository: &Repository, config: &Config) -> Result<Plan, PlanError>
 /// # Errors
 ///
 /// Fails when the packages cannot be determined, a commit's details are missing, or a change file cannot be read.
-pub fn set_version(
-    repository: &Repository,
-    config: &Config,
-    targets: &BTreeSet<String>,
-    version: &Version,
-) -> Result<Plan, PlanError> {
+pub fn set_version(repository: &Repository, config: &Config, targets: &BTreeSet<String>, version: &Version) -> Result<Plan, PlanError> {
     let packages = Packages::find(config, &repository.name, &repository.files)?;
     let history = History::new(&repository.head, &repository.graph, &repository.tags);
     let commits = Commits::new(&repository.commits);

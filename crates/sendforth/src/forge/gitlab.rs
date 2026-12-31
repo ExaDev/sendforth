@@ -654,8 +654,7 @@ impl Forge for GitLab {
         struct Entry {
             author: Option<User>,
         }
-        let requests: Vec<Entry> =
-            self.http.get(&format!("{}/repository/commits/{commit}/merge_requests", self.api))?.unwrap_or_default();
+        let requests: Vec<Entry> = self.http.get(&format!("{}/repository/commits/{commit}/merge_requests", self.api))?.unwrap_or_default();
         Ok(requests.into_iter().find_map(|request| request.author.map(|user| user.username)))
     }
 

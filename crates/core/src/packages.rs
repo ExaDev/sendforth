@@ -177,8 +177,7 @@ impl Packages {
             .filter(|(.., settings)| !settings.changelog_include.is_empty())
             .map(|(id, _, settings)| {
                 let context = format!("packages.{id}.changelog_include");
-                let targets =
-                    names.members(&context, &settings.changelog_include)?.into_iter().filter(|target| target != id).collect();
+                let targets = names.members(&context, &settings.changelog_include)?.into_iter().filter(|target| target != id).collect();
                 Ok((id.clone(), targets))
             })
             .collect::<Result<_, PackagesError>>()?;

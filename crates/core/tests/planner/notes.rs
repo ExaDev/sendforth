@@ -89,10 +89,8 @@ fn contributors_appear_when_enabled_and_in_template_data() {
     plan.releases[0].commits[0].author_username = Some("alice".to_owned());
     let default_notes = document(&plan, &plan.units()[0]).unwrap().to_string();
     assert!(default_notes.contains("add thing by @alice ("), "{default_notes}");
-    plan.templates.notes = Some(sendforth_core::template::Template {
-        file: "notes.j2".to_owned(),
-        text: "{{ contributors | join(', ') }}".to_owned(),
-    });
+    plan.templates.notes =
+        Some(sendforth_core::template::Template { file: "notes.j2".to_owned(), text: "{{ contributors | join(', ') }}".to_owned() });
     let templated = sendforth_core::template::notes(&plan, &plan.units()[0]).unwrap();
     assert_eq!(templated, "alice");
     plan.config.notes.contributors = false;

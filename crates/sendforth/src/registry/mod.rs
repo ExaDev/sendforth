@@ -98,14 +98,7 @@ pub(crate) trait Registry {
     }
 
     /// Publishes a version using an explicit dist-tag override when the registry supports dist-tags.
-    fn publish_tagged(
-        &self,
-        plan: &Plan,
-        release: &Release,
-        files: &[PathBuf],
-        tag: Option<&str>,
-        report: &mut Report,
-    ) -> Result<()> {
+    fn publish_tagged(&self, plan: &Plan, release: &Release, files: &[PathBuf], tag: Option<&str>, report: &mut Report) -> Result<()> {
         let _ = tag;
         self.publish(plan, release, files, report)
     }
@@ -418,10 +411,7 @@ impl PublishInput {
                 return Ok(report);
             }
             (Purpose::Snapshot, tag) => {
-                ensure!(
-                    self.registry != Kind::Plugins,
-                    "a snapshot plan can only be published to a registry that supports dist-tags"
-                );
+                ensure!(self.registry != Kind::Plugins, "a snapshot plan can only be published to a registry that supports dist-tags");
                 let registry = open(&plan.config, self.registry, plan.url.as_deref())?;
                 ensure!(
                     registry.supports_dist_tags(),
