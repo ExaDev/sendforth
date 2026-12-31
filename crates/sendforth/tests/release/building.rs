@@ -264,7 +264,7 @@ fn jpackage_makes_an_application_and_an_installer() {
     runs(&unpacked(&demo, &made[0]).join(launcher));
 
     #[cfg(target_os = "linux")]
-    for (package, check) in [("deb", &["dpkg", "--info"][..]), ("rpm", &["rpm", "-qlp", "--nosignature"])] {
+    for (package, check) in [("deb", &["dpkg", "--info"][..]), ("rpm", &["rpm", "-qip", "--nosignature"])] {
         demo.git(&["reset", "--quiet", "--hard"]);
         let made = built(&demo, &[], &configuration(package), &target);
         let file = format!("demo-v0.1.0-{target}.{package}");
