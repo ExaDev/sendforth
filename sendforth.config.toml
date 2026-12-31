@@ -20,11 +20,13 @@ tag = "v{version}"
 
 [packages."python:sendforth"]
 path = "crates/sendforth"
+sources = ["crates/packaging/src/**"]
 build = "library"
 
 # Its files are put together from what the build made on every platform.
 [packages."npm:sendforth"]
 path = "library/npm"
+sources = ["crates/packaging/src/**"]
 build = "library"
 
 [publish.cargo]
