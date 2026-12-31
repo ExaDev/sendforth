@@ -148,7 +148,7 @@ sendforth is a library too. Every package below holds the program's own code, so
 | Swift on macOS | `.package(url: "https://github.com/ExaDev/sendforth", from: "<version>")` |
 | Java and Kotlin | The `.jar` file of a [release](https://github.com/ExaDev/sendforth/releases). It is a Gradle plugin and a Maven plugin as well, with a task or goal for each operation. |
 | Python | `pip install sendforth` |
-| Node.js | Built and tested in CI for Node.js 22 or later (not yet published to npm; will install with `npm install sendforth`). No method blocks the event loop. |
+| Node.js | `npm install sendforth`, for Node.js 22 or later. No method blocks the event loop. |
 | Rust | `cargo add sendforth` |
 | .NET and Ruby | The `.nupkg` and `.gem` files of a release. |
 | Any other | The `libsendforth` file for your platform. `sendforth_call` takes the name of an operation and its input as JSON, and returns JSON, which you give to `sendforth_free`. |

@@ -74,6 +74,30 @@ fn the_workflows_make_the_installers_and_install_them() {
 }
 
 #[test]
+fn every_registry_of_the_configuration_has_a_job_that_publishes_and_one_that_installs() {
+    let text = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    let workflow: Value = serde_saphyr::from_str(&text).unwrap();
+    let runs = |job: &Value| job["steps"].as_array().unwrap().iter().filter_map(|step| step["run"].as_str()).collect::<Vec<_>>().join("\n");
+    let publish = serde_json::to_value(load(&root(), &Source::Search).unwrap().config.publish).unwrap();
+    for registry in publish.as_object().unwrap().keys() {
+        let installs = match registry.as_str() {
+            "cargo" => "cargo install",
+            "npm" => "npm install",
+            "python" => "pip install",
+            other => panic!("say here what installs a package from {other}"),
+        };
+        let jobs = workflow["jobs"].as_object().unwrap();
+        let publishes = |job: &Value| job["steps"].is_array() && runs(job).contains(&format!("publish {registry} "));
+        let (publisher, _) = jobs.iter().find(|(_, job)| publishes(job)).unwrap_or_else(|| panic!("no job publishes to {registry}"));
+        let tried = jobs.values().any(|job| {
+            let after = job["needs"].as_array().is_some_and(|needs| needs.iter().any(|need| need == publisher));
+            after && runs(job).contains(installs)
+        });
+        assert!(tried, "no job installs what {publisher} published");
+    }
+}
+
+#[test]
 fn the_macos_programs_are_signed_without_a_certificate() {
     let macos = load(&root(), &Source::Search).unwrap().config.build["sendforth"].macos.clone().unwrap();
     assert_eq!((macos.signature, macos.notarise), (sendforth_core::config::MacSignature::AdHoc, false));
