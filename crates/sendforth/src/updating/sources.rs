@@ -102,6 +102,8 @@ pub(super) struct Offer {
     pub built: bool,
 }
 
+type OfferCache = BTreeMap<(Ecosystem, String, String), Option<Rc<Vec<Offer>>>>;
+
 /// Everything that was asked, so that nothing is asked twice.
 pub(super) struct Sources {
     http: Http,
@@ -109,7 +111,7 @@ pub(super) struct Sources {
     /// The address of GitHub's API and of its pages.
     api: String,
     server: String,
-    offers: BTreeMap<(Ecosystem, String, String), Option<Rc<Vec<Offer>>>>,
+    offers: OfferCache,
     tags: BTreeMap<String, Rc<Tags>>,
     times: BTreeMap<(String, String), Option<i64>>,
     scratch: TempDir,
