@@ -1,6 +1,6 @@
 //! What would stop the installers, the lists of components, the signatures and the images of a release, found before anything is made.
 
-use crate::config::{ArchiveFormat, Build, BuildTarget, ForgeKind, MacFormat, MacSignature, Makes};
+use crate::config::{ArchiveFormat, Build, BuildKind, BuildTarget, ForgeKind, MacFormat, MacSignature, Makes};
 use crate::image::{PreparedImage, targets};
 use crate::install::{self, InstallScript};
 use crate::manifest::Files;
@@ -23,6 +23,12 @@ pub fn obstacles(files: &Files, plan: &Plan) -> Vec<Obstacle> {
         let release = plan.releases.iter().find(|release| Some(&release.package.id) == package.as_ref());
         if let Some(release) = release.filter(|release| msi && !wix::holds(&release.version)) {
             let problem = format!("Windows Installer cannot hold the version {}: its numbers end at 255.255.65535", release.version);
+            found.push(Obstacle { file: place.clone(), problem });
+        }
+        let macos_jpackage = build.kind == BuildKind::Jpackage
+            && build.targets.iter().any(|entry| Target::parse(entry.triple()).is_ok_and(|target| target.os == Os::Macos));
+        if let Some(release) = release.filter(|release| macos_jpackage && release.version.major == 0) {
+            let problem = format!("jpackage on macOS cannot hold the version {}: its first number must be at least 1", release.version);
             found.push(Obstacle { file: place.clone(), problem });
         }
         if build.install_scripts.is_some() && !plan.has_release_pages() {

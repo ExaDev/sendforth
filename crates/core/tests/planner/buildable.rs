@@ -72,6 +72,22 @@ fn what_would_stop_a_build_is_found_before_it_starts() {
     assert!(obstacles(&fixture.repository().files, &fixture.plan(&large))[0].problem.contains("cannot hold the version 2026.2.0"));
     assert!(wrong("[sign.sigstore]\nlog = false\n").contains("worth nothing without the log"));
     assert!(wrong("[sign.services]\nfulcio = 'https://example.com'\n").contains("needs `rekor` or `timestamp`"));
+    let jpackage = |first: &str| {
+        format!(
+            "[versioning]\nfirst_release = '{first}'\n[build.demo]\nkind = 'jpackage'\ntargets = ['aarch64-apple-darwin']\njvm = {{jar = 'lib/demo.jar', main_class = 'demo.Main'}}\n"
+        )
+    };
+    let zero = Fixture::new(&[("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'")]).touch("feat: x", "a.rs");
+    assert!(
+        obstacles(&zero.repository().files, &zero.plan(&jpackage("0.1.0")))
+            .iter()
+            .any(|obstacle| obstacle.problem.contains("jpackage on macOS cannot hold the version 0.1.0"))
+    );
+    assert!(
+        !obstacles(&zero.repository().files, &zero.plan(&jpackage("1.0.0")))
+            .iter()
+            .any(|obstacle| obstacle.problem.contains("jpackage on macOS"))
+    );
 }
 
 const IMAGE: &str = "[build.demo]\ntargets = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin']\n[images.demo]\nnames = ['ghcr.io/{repository}']\n";

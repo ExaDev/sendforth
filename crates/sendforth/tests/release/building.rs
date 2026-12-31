@@ -248,12 +248,12 @@ fn jpackage_makes_an_application_and_an_installer() {
     let target = crate::host();
     let configuration = |package: &str| {
         format!(
-            "[build.demo]\nkind = 'jpackage'\n{COMPILE}targets = ['{target}']\njvm = {{jar = 'lib/demo.jar', main_class = 'demo.Main', package = '{package}'}}\n"
+            "[versioning]\nfirst_release = '1.0.0'\n[build.demo]\nkind = 'jpackage'\n{COMPILE}targets = ['{target}']\njvm = {{jar = 'lib/demo.jar', main_class = 'demo.Main', package = '{package}'}}\n"
         )
     };
     let made = built(&demo, JAVA, &configuration("app-image"), &target);
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-    assert_eq!(made, [format!("demo-v0.1.0-{target}.{extension}")]);
+    assert_eq!(made, [format!("demo-v1.0.0-{target}.{extension}")]);
     let launcher = if cfg!(target_os = "macos") {
         "Contents/MacOS/demo"
     } else if cfg!(windows) {
@@ -267,16 +267,16 @@ fn jpackage_makes_an_application_and_an_installer() {
     for (package, check) in [("deb", &["dpkg", "--info"][..]), ("rpm", &["rpm", "-qip", "--nosignature"])] {
         demo.git(&["reset", "--quiet", "--hard"]);
         let made = built(&demo, &[], &configuration(package), &target);
-        let file = format!("demo-v0.1.0-{target}.{package}");
+        let file = format!("demo-v1.0.0-{target}.{package}");
         assert!(made.contains(&file), "{package}: {made:?}");
         let text = output(Command::new(check[0]).args(&check[1..]).arg(demo.path().join("dist").join(file)));
-        assert!(text.contains("0.1.0"), "{package}: {text}");
+        assert!(text.contains("1.0.0"), "{package}: {text}");
     }
     #[cfg(target_os = "macos")]
     for (package, check) in [("dmg", &["hdiutil", "verify"][..]), ("pkg", &["xar", "-tf"])] {
         demo.git(&["reset", "--quiet", "--hard"]);
         let made = built(&demo, &[], &configuration(package), &target);
-        let file = format!("demo-v0.1.0-{target}.{package}");
+        let file = format!("demo-v1.0.0-{target}.{package}");
         assert!(made.contains(&file), "{package}: {made:?}");
         output(Command::new(check[0]).args(&check[1..]).arg(demo.path().join("dist").join(file)));
     }
@@ -284,7 +284,7 @@ fn jpackage_makes_an_application_and_an_installer() {
     {
         demo.git(&["reset", "--quiet", "--hard"]);
         let made = built(&demo, &[], &configuration("msi"), &target);
-        let file = format!("demo-v0.1.0-{target}.msi");
+        let file = format!("demo-v1.0.0-{target}.msi");
         assert!(made.contains(&file), "msi: {made:?}");
     }
 }
