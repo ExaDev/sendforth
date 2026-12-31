@@ -319,7 +319,7 @@ pub struct Entry {
     /// The author's name.
     pub author: String,
     /// The author's username on the forge, when `notes.contributors` is enabled and the forge supplied one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub author_username: Option<String>,
     /// The message, taken apart.
     pub message: Message,
