@@ -161,6 +161,8 @@ fn call() -> Function {
         vec![("operation".to_owned(), name("operation")), ("input".to_owned(), name("JSON").send("stringify", [name("input")]))],
     );
     let module = Expression::Type(Type::Own("URL".to_owned())).call([text("./worker.js"), name("import.meta.url")]);
+    // A worker takes over the flags of its process, and Node.js refuses `--input-type` for a file. So the worker starts from text that imports the file. A list of flags of its own would lose `--permission` and `--no-experimental-ffi`.
+    let program = Expression::Joined(vec![text("import("), name("JSON").send("stringify", [module]), text(")")]);
     let answered = Expression::Function(
         vec!["answer".to_owned()],
         vec![Statement::Do(name("resolve").call([name("JSON").send("parse", [name("answer").member("output")])]))],
@@ -168,8 +170,10 @@ fn call() -> Function {
     let steps = vec![
         bind(
             &["worker"],
-            Expression::Type(Type::From("node:worker_threads", "Worker"))
-                .call([module, Expression::Map(Type::Any, vec![("workerData".to_owned(), given)])]),
+            Expression::Type(Type::From("node:worker_threads", "Worker")).call([
+                program,
+                Expression::Map(Type::Any, vec![("eval".to_owned(), Expression::Flag(true)), ("workerData".to_owned(), given)]),
+            ]),
         ),
         on("message", answered),
         on("error", name("reject")),
