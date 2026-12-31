@@ -273,8 +273,8 @@ fn of_package(package: &str, written: &str, plugin: &str, rules: Rules<'_>, sour
     let Ok(from) = Version::parse(written) else { return Ok(None) };
     let offers = sources.offers(Ecosystem::Npm, None, None, package)?.unwrap_or_else(|| Rc::new(Vec::new()));
     let available = offers.iter().map(|offer| offer.version.clone()).collect();
-    let to =
-        rules.choose(plugin, &from, available, now, |version| sources.published(Ecosystem::Npm, None, None, package, &version.to_string()))?;
+    let to = rules
+        .choose(plugin, &from, available, now, |version| sources.published(Ecosystem::Npm, None, None, package, &version.to_string()))?;
     Ok(to.map(|to| Update { ecosystem: Ecosystem::ClaudePlugin, name: plugin.to_owned(), from, to }))
 }
 

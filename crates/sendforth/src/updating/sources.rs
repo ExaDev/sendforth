@@ -79,9 +79,12 @@ pub(super) fn registry_auth(ecosystem: Ecosystem, rules: &UpdateRules) -> Result
     };
     crate::registry::check_trusted(clean, public)?;
     let host = Url::parse(clean)?.host_str().unwrap_or_default().to_owned();
-    let token = std::env::var(token_env).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{token_env}` is not set"))?;
+    let token =
+        std::env::var(token_env).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{token_env}` is not set"))?;
     let username = match rules.username_env.as_deref() {
-        Some(name) => Some(std::env::var(name).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{name}` is not set"))?),
+        Some(name) => {
+            Some(std::env::var(name).ok().filter(|value| !value.is_empty()).with_context(|| format!("{section}: `{name}` is not set"))?)
+        }
         None => rules.username.clone(),
     };
     Ok(Some(RegistryAuth { registry: clean.to_owned(), host, username, token }))
