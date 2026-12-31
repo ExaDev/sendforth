@@ -217,9 +217,7 @@ fn directory_builds_install_into_homebrew_libexec_and_scoop_bin() {
         assert_eq!(scoop["bin"], serde_json::json!([scoop_bin]), "{kind}");
         assert_eq!(scoop["architecture"]["64bit"]["extract_dir"], "demo-v1.1.0-x86_64-pc-windows-msvc", "{kind}");
 
-        let nix_config = format!(
-            "[build.demo]\nkind = '{kind}'\ntargets = ['x86_64-unknown-linux-gnu']\njvm = {jvm}\n[taps.nix.demo]\n"
-        );
+        let nix_config = format!("[build.demo]\nkind = '{kind}'\ntargets = ['x86_64-unknown-linux-gnu']\njvm = {jvm}\n[taps.nix.demo]\n");
         let nix_plan = Fixture::new(&[("Cargo.toml", manifest)]).tag(&["v1.0.0"]).touch("feat: x", "src/main.rs").plan(&nix_config);
         let name = Prepared::new(&nix_plan, "demo", "x86_64-unknown-linux-gnu").unwrap().archive().unwrap();
         let error = deliveries(&nix_plan, &|tag| {

@@ -82,7 +82,8 @@ fn bun_makes_a_program_of_a_script() {
     let demo = Demo::new();
     let target = crate::host();
     let script = "const text: string = \"demo runs\";\nconsole.log(text);\n";
-    let configuration = format!("[build.demo]\nkind = 'bun'\nentry = 'src/{{name}}.ts'\narguments = ['--minify']\ntargets = ['{target}']\n");
+    let configuration =
+        format!("[build.demo]\nkind = 'bun'\nentry = 'src/{{name}}.ts'\narguments = ['--minify']\ntargets = ['{target}']\n");
     let made = built(&demo, &[("src/demo.ts", script)], &configuration, &target);
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
     assert_eq!(made, [format!("demo-v0.1.0-{target}.{extension}")]);
@@ -215,10 +216,8 @@ const COMPILE: &str = "run = ['\"%JAVA_HOME%\\\\bin\\\\javac.exe\" -d classes sr
 
 fn java() -> Demo {
     let mut demo = Demo::new();
-    let home = std::env::var("JAVA_HOME_21_X64")
-        .or_else(|_| std::env::var("JAVA_HOME_21_ARM64"))
-        .or_else(|_| std::env::var("JAVA_HOME"))
-        .unwrap();
+    let home =
+        std::env::var("JAVA_HOME_21_X64").or_else(|_| std::env::var("JAVA_HOME_21_ARM64")).or_else(|_| std::env::var("JAVA_HOME")).unwrap();
     demo.environment.push(("JAVA_HOME", home));
     demo
 }

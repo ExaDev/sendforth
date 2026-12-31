@@ -98,7 +98,11 @@ impl Context<'_> {
             }
             for (condition, programs) in &systems {
                 for launcher in programs.iter().map(String::as_str).filter(|launcher| !shared.contains(launcher)) {
-                    install.push(Statement::CallIf("bin.install_symlink", vec![Expression::Path("libexec", launcher.to_owned())], condition));
+                    install.push(Statement::CallIf(
+                        "bin.install_symlink",
+                        vec![Expression::Path("libexec", launcher.to_owned())],
+                        condition,
+                    ));
                 }
             }
         } else {
@@ -132,7 +136,10 @@ impl Context<'_> {
             None => match first {
                 Some(program) => {
                     let name = program.rsplit('/').next().unwrap_or(program);
-                    Statement::Call("assert_predicate", vec![Expression::Path("bin", name.to_owned()), Expression::Symbol("exist?".to_owned())])
+                    Statement::Call(
+                        "assert_predicate",
+                        vec![Expression::Path("bin", name.to_owned()), Expression::Symbol("exist?".to_owned())],
+                    )
                 }
                 None => Statement::Gap,
             },

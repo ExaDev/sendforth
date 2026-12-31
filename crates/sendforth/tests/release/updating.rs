@@ -199,6 +199,13 @@ fn the_limit_holds_back_further_pull_requests_and_a_pin_is_a_dependency_too() {
     assert!(demo.ok(&["update"]).contains("1 pull requests are open, which is the limit"));
 }
 
+/// Runs a command that exits 1 with its problems printed in the report on standard output.
+fn reported_problem(demo: &Demo, arguments: &[&str]) -> String {
+    let output = demo.run(arguments);
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn a_pin_with_a_url_rewrites_its_digest_together_with_its_version() {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -218,7 +225,11 @@ fn a_pin_with_a_url_rewrites_its_digest_together_with_its_version() {
     let old = "0".repeat(64);
     demo.commit(
         "chore: pin tools",
-        &[("inline", &format!("act 1.0.0 {old}\n")), ("split", &format!("VERSION=1.0.0\nSHA256={old}\n")), (WORKFLOW, "on: push\njobs: {}\n")],
+        &[
+            ("inline", &format!("act 1.0.0 {old}\n")),
+            ("split", &format!("VERSION=1.0.0\nSHA256={old}\n")),
+            (WORKFLOW, "on: push\njobs: {}\n"),
+        ],
     );
     demo.git(&["push", "--quiet", "origin", "main"]);
     release_action(&demo, &["v1.1.0"], 30);
@@ -231,7 +242,7 @@ fn a_pin_with_a_url_rewrites_its_digest_together_with_its_version() {
     let (bad_demo, _) = user(bad_config);
     bad_demo.commit("chore: pin", &[("split", &format!("VERSION=1.0.0\nSHA256={old}\n")), (WORKFLOW, "on: push\njobs: {}\n")]);
     bad_demo.git(&["push", "--quiet", "origin", "main"]);
-    let output = bad_demo.error(&["update"]);
+    let output = reported_problem(&bad_demo, &["update"]);
     assert!(output.contains("`digest_pattern` needs `url`"), "{output}");
 }
 
@@ -270,14 +281,14 @@ fn a_private_registry_uses_its_own_credential_only_when_trusted() {
         demo
     };
     let forge = setup("GITHUB_TOKEN");
-    assert!(forge.error(&["update", "--dry-run"]).contains("cannot name `GITHUB_TOKEN`"));
+    assert!(reported_problem(&forge, &["update", "--dry-run"]).contains("cannot name `GITHUB_TOKEN`"));
 
     let untrusted = setup("PRIVATE_REG_TOKEN");
-    assert!(untrusted.error(&["update", "--dry-run"]).contains("set SENDFORTH_REGISTRIES"));
+    assert!(reported_problem(&untrusted, &["update", "--dry-run"]).contains("set SENDFORTH_REGISTRIES"));
 
     let mut missing = setup("PRIVATE_REG_TOKEN");
     missing.environment.push(("SENDFORTH_REGISTRIES", "127.0.0.1".to_owned()));
-    assert!(missing.error(&["update", "--dry-run"]).contains("`PRIVATE_REG_TOKEN` is not set"));
+    assert!(reported_problem(&missing, &["update", "--dry-run"]).contains("`PRIVATE_REG_TOKEN` is not set"));
 
     let mut ok_demo = setup("PRIVATE_REG_TOKEN");
     ok_demo.environment.push(("SENDFORTH_REGISTRIES", "127.0.0.1".to_owned()));
