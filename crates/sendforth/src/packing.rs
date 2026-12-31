@@ -456,6 +456,7 @@ mod tests {
                 tag: TagFormat::try_from("v{version}".to_owned()).unwrap(),
                 group: None,
                 dependencies: BTreeMap::new(),
+                changelog_include: Vec::new(),
             },
             previous: None,
             version: Version::new(0, 2, 0),
