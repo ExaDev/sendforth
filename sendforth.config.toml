@@ -50,9 +50,10 @@ files = ["LICENSE", "README.md"]
 
 [build.sendforth.install_scripts]
 
-# No certificate signs these two.
+# No certificate signs these two. An ad hoc signature names nobody, but it lets macOS see that a program is as it was built.
 [build.sendforth.macos]
 formats = ["pkg"]
+signature = "ad-hoc"
 identifier = "io.exadev.sendforth"
 
 [build.sendforth.windows.msi]

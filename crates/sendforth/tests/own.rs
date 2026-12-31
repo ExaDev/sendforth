@@ -72,3 +72,9 @@ fn the_workflows_make_the_installers_and_install_them() {
         assert!(installed.contains(part), "nothing in the release workflow runs {part}");
     }
 }
+
+#[test]
+fn the_macos_programs_are_signed_without_a_certificate() {
+    let macos = load(&root(), &Source::Search).unwrap().config.build["sendforth"].macos.clone().unwrap();
+    assert_eq!((macos.signature, macos.notarise), (sendforth_core::config::MacSignature::AdHoc, false));
+}
