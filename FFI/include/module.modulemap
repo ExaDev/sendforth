@@ -1,0 +1,4 @@
+module SendforthFFI {
+    header "ffi.h"
+    export *
+}

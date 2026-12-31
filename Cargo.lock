@@ -2775,7 +2775,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "packaging"
-version = "0.0.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "sendforth"
-version = "0.0.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3864,7 +3864,7 @@ dependencies = [
 
 [[package]]
 name = "sendforth-core"
-version = "0.0.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "boltffi",
