@@ -142,10 +142,15 @@ pub(super) fn survey(
     Ok(found)
 }
 
+/// Rules and optional credential used when querying one registry.
+struct Lookup<'a> {
+    rules: Rules<'a>,
+    auth: Option<&'a RegistryAuth>,
+}
+
 /// The newest offer that the rules take.
 fn choose(
-    rules: Rules<'_>,
-    auth: Option<&RegistryAuth>,
+    lookup: &Lookup<'_>,
     name: &str,
     from: &Version,
     offers: &[Offer],
@@ -153,11 +158,11 @@ fn choose(
     sources: &mut Sources,
     now: i64,
 ) -> Result<Option<Version>> {
-    let registry = rules.settings.registry.as_deref();
+    let registry = lookup.rules.settings.registry.as_deref();
     let written = |version: &Version| offers.iter().find(|offer| offer.version == *version).map(|offer| offer.written.clone());
     let available = offers.iter().filter(|offer| usable(offer)).map(|offer| offer.version.clone()).collect();
-    rules.choose(name, from, available, now, |version| match written(version) {
-        Some(written) => sources.published(rules.ecosystem, registry, auth, name, &written),
+    lookup.rules.choose(name, from, available, now, |version| match written(version) {
+        Some(written) => sources.published(lookup.rules.ecosystem, registry, lookup.auth, name, &written),
         None => Ok(None),
     })
 }
@@ -204,7 +209,7 @@ fn in_project(root: &Path, project: &Project, rules: Rules<'_>, sources: &mut So
                 // Without a wheel, reading what a version needs means running its code.
                 (!is_locked || offer.built) && (allowed || (policy != RangePolicy::Never && requirement.moved(&offer.version).is_some()))
             };
-            let chosen = choose(rules, auth.as_ref(), name, &from, &offers, &usable, sources, now);
+            let chosen = choose(&Lookup { rules, auth: auth.as_ref() }, name, &from, &offers, &usable, sources, now);
             match chosen {
                 // A range that allows the version already, with no lockfile that holds another one, leaves nothing to change.
                 Ok(Some(to)) if is_locked || policy == RangePolicy::Always || requirement.allows(&to) != Some(true) => {
@@ -328,7 +333,7 @@ fn of_pin(root: &Path, pin: &Pin, rules: Option<Rules<'_>>, sources: &mut Source
         let offers = sources
             .offers(pin.ecosystem, rules.settings.registry.as_deref(), auth.as_ref(), &pin.name)?
             .context("the registry does not know it")?;
-        choose(rules, auth.as_ref(), &pin.name, &from, &offers, &|_| true, sources, now)?
+        choose(&Lookup { rules, auth: auth.as_ref() }, &pin.name, &from, &offers, &|_| true, sources, now)?
     };
     Ok(to.map(|to| Update { ecosystem: pin.ecosystem, name: pin.name.clone(), from, to }))
 }
