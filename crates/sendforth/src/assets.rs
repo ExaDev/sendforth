@@ -5,7 +5,7 @@ use crate::forge::{Content, Forge, Published};
 use crate::images;
 use crate::operation::{Context, Effect, Operation};
 use crate::promoting;
-use crate::releasing::{StepInput, content, has_list, is_latest, moving_tags, page_tag};
+use crate::releasing::{StepInput, check_tagged, content, has_list, is_latest, moving_tags, page_tag};
 use crate::scripting;
 use crate::steps::{FAILURE_TITLE, Report, Session};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -366,6 +366,8 @@ impl Operation for Finalise {
                 }
                 return Ok(());
             } else {
+                // Before any tag moves and any hook says that the release is out.
+                check_tagged(session, &plan)?;
                 for unit in plan.units() {
                     push_moving_tags(session, &plan, &unit)?;
                 }

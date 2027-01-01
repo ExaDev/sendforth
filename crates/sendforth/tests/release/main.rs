@@ -624,6 +624,32 @@ fn a_release_has_the_title_files_and_hook_that_its_settings_ask_for() {
 }
 
 #[test]
+fn without_release_pages_no_hook_says_that_a_release_is_out_before_its_tag_is() {
+    let demo = Demo::released(
+        "[release]\nenabled = false\n[hooks]\nbefore_tag = ['git config --get demo.ready']\nreleased = ['git config demo.released yes']\n",
+    );
+    let is_told = || !demo.git(&["config", "--default", "", "--get", "demo.released"]).is_empty();
+    demo.plan();
+    demo.error(&["release", "--plan", "plan.json"]);
+    demo.ok(&["finalise", "--plan", "plan.json", "--dry-run"]);
+    let error = demo.error(&["finalise", "--plan", "plan.json"]);
+    assert!(error.contains("the tag v1.3.0 is not on the remote; `sendforth release` makes it"), "{error}");
+    assert!(!is_told());
+
+    // A tag of that name which something else made is no release of this plan.
+    demo.git(&["push", "--quiet", "origin", "v1.2.0^{commit}:refs/tags/v1.3.0"]);
+    let error = demo.error(&["finalise", "--plan", "plan.json"]);
+    assert!(error.contains("the tag v1.3.0 exists and is not this release"), "{error}");
+    assert!(!is_told());
+    demo.git(&["push", "--quiet", "origin", ":refs/tags/v1.3.0"]);
+
+    demo.git(&["config", "demo.ready", "yes"]);
+    demo.step("release");
+    demo.step("finalise");
+    assert!(is_told() && demo.github.state().releases.is_empty());
+}
+
+#[test]
 fn an_actions_major_tag_moves_forward_and_never_back() {
     let demo = Demo::new();
     demo.commit(

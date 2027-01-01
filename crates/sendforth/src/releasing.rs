@@ -340,6 +340,30 @@ pub(crate) fn is_proposal(git: &Git, plan: &Plan) -> Result<bool> {
     Ok(plan.change_files.iter().any(|path| committed(git, path).is_some()))
 }
 
+/// Checks that `tag`, which is at `commit` on the remote, was made for this plan.
+fn check_is_planned(git: &Git, plan: &Plan, tag: &str, commit: &str) -> Result<()> {
+    ensure!(
+        commit == plan.head || git.planned_at("origin", tag)?.as_ref() == Some(&plan.head),
+        "the tag {tag} exists and is not this release: it is at {commit}, which was not made from {}",
+        plan.head
+    );
+    Ok(())
+}
+
+/// Checks that `release` has pushed every tag of the plan. Where a release has no page, its tag alone shows that it was made. A dry run passes over a tag that is not there, because the steps before it have made nothing.
+pub(crate) fn check_tagged(session: &Session, plan: &Plan) -> Result<()> {
+    let tags = all_tags(plan);
+    let references: Vec<String> = tags.iter().map(|tag| format!("refs/tags/{tag}")).collect();
+    let remote = session.git.remote("origin", &references)?;
+    for (tag, reference) in tags.iter().zip(&references) {
+        match remote.get(reference) {
+            Some(commit) => check_is_planned(&session.git, plan, tag, commit)?,
+            None => ensure!(session.report.dry_run, "the tag {tag} is not on the remote; `sendforth release` makes it"),
+        }
+    }
+    Ok(())
+}
+
 /// Makes and pushes the tags, with the release commit where there is one. Returns whether the tags exist now, which they do not when the release was only proposed.
 fn tag(session: &mut Session, forge: Option<&dyn Forge>) -> Result<bool> {
     let plan = session.plan.clone();
@@ -355,11 +379,7 @@ fn tag(session: &mut Session, forge: Option<&dyn Forge>) -> Result<bool> {
     if missing.is_empty() {
         for tag in there {
             let commit = remote.get(&format!("refs/tags/{tag}")).cloned().unwrap_or_default();
-            ensure!(
-                commit == plan.head || git.planned_at("origin", tag)?.as_ref() == Some(&plan.head),
-                "the tag {tag} exists and is not this release: it is at {commit}, which was not made from {}",
-                plan.head
-            );
+            check_is_planned(&git, &plan, tag, &commit)?;
             session.report.already(format!("push the tag {tag}"));
         }
         return Ok(true);
