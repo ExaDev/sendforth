@@ -221,13 +221,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      # npm serves a version some time after it has accepted it.
-      - run: |
-          for _ in {1..80}; do npm view "sendforth@${TAG#v}" version 2> error | grep . && break; sleep 15; done
-          npm view "sendforth@${TAG#v}" version | grep --line-regexp --fixed-strings "${TAG#v}"
+      # npm serves a version some time after it has accepted it, and can list one before every server has its file. So only an installation shows that it is there.
       - run: |
           npm init --yes > /dev/null
-          npm install "sendforth@${TAG#v}"
+          for _ in {1..80}; do npm install --prefer-online "sendforth@${TAG#v}" && break; sleep 15; done
+          npm ls "sendforth@${TAG#v}"
           npm audit signatures
           node --input-type=module --eval 'import { Repository } from "sendforth"; console.log((await new Repository({ directory: "source" }).plan()).releases);'
 
