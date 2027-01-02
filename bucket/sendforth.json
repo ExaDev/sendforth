@@ -1,18 +1,18 @@
 {
-    "version": "0.5.1",
+    "version": "0.5.2",
     "description": "Release your repository: versions from commits, tags, GitHub releases, registries, Homebrew and Scoop",
     "homepage": "https://github.com/ExaDev/sendforth",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ExaDev/sendforth/releases/download/v0.5.1/sendforth-v0.5.1-x86_64-pc-windows-msvc.zip",
-            "hash": "c979ecbbde5dcedb6ea6e99b99cbc134215964fceaf3d0cfa816f7e2ebf7de61",
-            "extract_dir": "sendforth-v0.5.1-x86_64-pc-windows-msvc"
+            "url": "https://github.com/ExaDev/sendforth/releases/download/v0.5.2/sendforth-v0.5.2-x86_64-pc-windows-msvc.zip",
+            "hash": "8604db7e638a3559435207588a95a02fa65723e9997558bb7baeb0f58bbbffb6",
+            "extract_dir": "sendforth-v0.5.2-x86_64-pc-windows-msvc"
         },
         "arm64": {
-            "url": "https://github.com/ExaDev/sendforth/releases/download/v0.5.1/sendforth-v0.5.1-aarch64-pc-windows-msvc.zip",
-            "hash": "b078fba46a7063358c96695cea87e3a75c9f9b42d8349a10bc2164bb7277238f",
-            "extract_dir": "sendforth-v0.5.1-aarch64-pc-windows-msvc"
+            "url": "https://github.com/ExaDev/sendforth/releases/download/v0.5.2/sendforth-v0.5.2-aarch64-pc-windows-msvc.zip",
+            "hash": "816d74032d3e66b6e9f72b190bc6b067913c351095d8cc9d0e0485028b5dfbc9",
+            "extract_dir": "sendforth-v0.5.2-aarch64-pc-windows-msvc"
         }
     },
     "bin": [
